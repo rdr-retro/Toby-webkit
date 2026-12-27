@@ -148,7 +148,7 @@ impl Parser {
                 None | Some('>') => break,
                 Some('/') => {
                     if self.peek_at(1) == Some('>') {
-                        self.pos += 2;
+                        self.pos += 1;
                         break;
                     }
                     self.pos += 1;
@@ -175,7 +175,7 @@ impl Parser {
     fn take_text(&mut self) -> String {
         let start = self.pos;
         while let Some(c) = self.peek() {
-            if c == '<' {
+            if c == '<' && self.pos > start {
                 break;
             }
             self.pos += 1;
@@ -185,141 +185,87 @@ impl Parser {
 
     fn take_raw_close(&mut self, tag: &str) -> String {
         let start = self.pos;
-        let lower: String = self.chars[start..].iter().collect::<String>().to_lowercase();
-        let needle = format!("</{}", tag.to_lowercase());
-        let Some(offset) = lower.find(&needle) else {
-            self.pos = self.chars.len();
-            return self.chars[start..].iter().collect();
-        };
-        let mut i = start + offset;
-        while i < self.chars.len() && self.chars[i] != '>' {
-            i += 1;
-        }
-        if i < self.chars.len() {
-            i += 1;
-        }
-        let text: String = self.chars[start..i - if i > start && self.chars[i - 1] == '>' { 1 } else { 0 }]
-            .iter()
-            .collect();
-        self.pos = i;
-        text
-    }
-
-    fn skip_bang(&mut self) {
-        if self.eat_str("<![CDATA[") {
-            let start = self.pos;
-            while let Some(c) = self.peek() {
-                if self.eat_str("]]>") {
-                    break;
-                }
-                let _ = c;
-                self.pos += 1;
+        let needle: Vec<_> = format!("</{tag}").chars().collect();
+        while self.pos < self.chars.len() {
+            if self.chars[self.pos..].get(..needle.len()).is_some_and(|part|
+                part.iter().zip(&needle).all(|(a,b)| a.eq_ignore_ascii_case(b)))
+                && self.peek_at(needle.len()).is_some_and(|c| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
+            {
+                let text = self.chars[start..self.pos].iter().collect();
+                self.skip_to_end();
+                return text;
             }
-            let _ = start;
-            return;
-        }
-        while let Some(c) = self.peek() {
             self.pos += 1;
-            if c == '>' {
-                break;
-            }
         }
+        self.chars[start..].iter().collect()
     }
 
-    fn parse_element(&mut self) -> Element {
-        let _ = self.eat('<');
-        let tag = self.read_name().to_ascii_lowercase();
-        let attrs = self.read_attrs();
-        let mut el = Element { tag: tag.clone(), attrs, children: Vec::new() };
+    fn skip_to_end(&mut self) {
+        while self.peek().is_some() && !self.eat('>') {
+            self.pos += 1;
+        }
+    }
+}
 
-        if self.peek() == Some('/') && self.peek_at(1) == Some('>') {
-            self.pos += 2;
-            return el;
-        }
-        let _ = self.eat('>');
-        if matches!(tag.as_str(), "script" | "style") {
-            let text = self.take_raw_close(&tag);
-            el.children.push(Node::Text(text));
-            return el;
-        }
-        if is_void(&tag) {
-            return el;
-        }
-
-        loop {
-            if self.pos >= self.chars.len() {
-                break;
-            }
-            if self.eat_str("</") {
-                let close = self.read_name();
-                let _ = self.eat('>');
-                if close == tag {
-                    break;
-                }
-                continue;
-            }
-            if self.eat_str("<!--") {
-                while let Some(c) = self.peek() {
-                    if self.eat_str("-->") {
-                        break;
-                    }
-                    let _ = c;
-                    self.pos += 1;
-                }
-                continue;
-            }
-            if self.peek() == Some('<') && self.peek_at(1) == Some('!') {
-                self.skip_bang();
-                continue;
-            }
-            if self.peek() == Some('<') && self.peek_at(1).is_some_and(|c| c.is_alphabetic()) {
-                let child = self.parse_element();
-                el.children.push(Node::Element(child));
-            } else {
-                let text = self.take_text();
-                if !text.is_empty() {
-                    el.children.push(Node::Text(text));
-                }
-            }
-        }
-        el
+fn close_to(stack: &mut Vec<Element>, index: usize) {
+    while stack.len() > index {
+        let child = stack.pop().unwrap();
+        stack.last_mut().unwrap().children.push(Node::Element(child));
     }
 }
 
 fn parse_document(src: &str) -> Element {
     let mut p = Parser::new(src);
-    let mut root = Element { tag: "#document".into(), attrs: Vec::new(), children: Vec::new() };
-    while p.pos < p.chars.len() {
-        if p.peek() == Some('<') {
-            if p.eat_str("<!--") {
-                while let Some(c) = p.peek() {
-                    if p.eat_str("-->") {
-                        break;
-                    }
-                    let _ = c;
-                    p.pos += 1;
+    let mut stack = vec![Element { tag: "#document".into(), attrs: vec![], children: vec![] }];
+    while p.peek().is_some() {
+        if p.eat_str("<!--") {
+            while p.peek().is_some() && !p.eat_str("-->") {
+                p.pos += 1;
+            }
+        } else if p.eat_str("<!") || p.eat_str("<?") {
+            p.skip_to_end();
+        } else if p.eat_str("</") {
+            let name = p.read_name();
+            p.skip_to_end();
+            if let Some(i) = stack.iter().rposition(|e| e.tag.eq_ignore_ascii_case(&name)) {
+                close_to(&mut stack, i.max(1));
+            }
+        } else if p.peek() == Some('<') && p.peek_at(1).is_some_and(|c| c.is_ascii_alphabetic()) {
+            p.pos += 1;
+            let tag = p.read_name().to_ascii_lowercase();
+            let attrs = p.read_attrs();
+            p.eat('>');
+            if is_block(&tag) || tag == "li" {
+                if let Some(i) = stack.iter().rposition(|e| e.tag == "p") {
+                    close_to(&mut stack, i);
                 }
+            }
+            if tag == "li" {
+                if let Some(i) = stack.iter().rposition(|e| matches!(e.tag.as_str(), "li" | "ul" | "ol")) {
+                    if stack[i].tag == "li" {
+                        close_to(&mut stack, i);
+                    }
+                }
+            }
+            let mut el = Element { tag, attrs, children: vec![] };
+            if matches!(el.tag.as_str(), "style" | "script" | "title" | "textarea") {
+                let mut text = p.take_raw_close(&el.tag);
+                if matches!(el.tag.as_str(), "title" | "textarea") {
+                    text = decode_entities(&text);
+                }
+                el.children.push(Node::Text(text));
+            } else if !is_void(&el.tag) && stack.len() < 96 {
+                // Bound the depth of subsequent recursive DOM walks.
+                stack.push(el);
                 continue;
             }
-            if p.peek_at(1) == Some('!') {
-                p.skip_bang();
-                continue;
-            }
-            if p.peek_at(1) == Some('/') {
-                p.pos += 2;
-                let _ = p.read_name();
-                let _ = p.eat('>');
-                continue;
-            }
-            root.children.push(Node::Element(p.parse_element()));
+            stack.last_mut().unwrap().children.push(Node::Element(el));
         } else {
-            let text = p.take_text();
-            if !text.is_empty() {
-                root.children.push(Node::Text(text));
-            }
+            stack.last_mut().unwrap().children.push(Node::Text(p.take_text()));
         }
     }
-    root
+    close_to(&mut stack, 1);
+    stack.pop().unwrap()
 }
 
 fn is_void(tag: &str) -> bool {
@@ -381,17 +327,17 @@ fn collapse_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut pending_space = false;
     for c in input.chars() {
-        if c.is_whitespace() {
+        if c.is_ascii_whitespace() {
             pending_space = true;
         } else {
-            if pending_space && !out.is_empty() {
+            if pending_space {
                 out.push(' ');
             }
             pending_space = false;
             out.push(c);
         }
     }
-    if pending_space && !out.is_empty() {
+    if pending_space {
         out.push(' ');
     }
     out
@@ -745,8 +691,13 @@ impl Builder {
 
     fn push_text(&mut self, text: &str, style: &Style) {
         let text = collapse_text(text);
+        let text = if self.text.is_empty() || self.text.ends_with([' ', '\n']) {
+            text.trim_start_matches(' ')
+        } else {
+            &text
+        };
         if !text.is_empty() {
-            self.push(&text, style);
+            self.push(text, style);
         }
     }
 
@@ -770,17 +721,18 @@ impl Builder {
     fn finish(self) -> (String, Vec<TextRun>, Vec<(usize, usize, String)>) {
         let raw = self.text;
         let chars: Vec<char> = raw.chars().collect();
-        let start = chars.iter().take_while(|c| c.is_whitespace()).count();
-        let end = chars.iter().rev().take_while(|c| c.is_whitespace()).count();
+        let start = chars.iter().take_while(|c| c.is_ascii_whitespace()).count();
+        let end = chars.iter().rev().take_while(|c| c.is_ascii_whitespace()).count();
         let total = chars.len();
-        let trimmed: String = chars[start..total - end].iter().collect();
-        let shift = start as isize;
+        let stop = (total - end).max(start);
+        let trimmed: String = chars[start..stop].iter().collect();
+        let shift = |i: usize| i.clamp(start, stop) - start;
         let runs = self
             .runs
             .into_iter()
             .filter_map(|r| {
-                let s = (r.start as isize - shift) as usize;
-                let e = (r.end as isize - shift) as usize;
+                let s = shift(r.start);
+                let e = shift(r.end);
                 if e <= s {
                     None
                 } else {
@@ -792,8 +744,8 @@ impl Builder {
             .links
             .into_iter()
             .filter_map(|(s, e, url)| {
-                let s = (s as isize - shift) as usize;
-                let e = (e as isize - shift) as usize;
+                let s = shift(s);
+                let e = shift(e);
                 if e > s { Some((s, e, url)) } else { None }
             })
             .collect();
@@ -1042,7 +994,7 @@ fn percent_decode(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&input[i + 1..i + 3], 16) {
+            if let Some(b) = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
                 out.push(b);
                 i += 3;
                 continue;
@@ -1103,5 +1055,21 @@ mod tests {
         assert_eq!(resolve_url("http://example.com/a/b", "c"), "http://example.com/a/c");
         assert_eq!(resolve_url("http://example.com/a/b", "/c"), "http://example.com/c");
         assert_eq!(resolve_url("http://example.com/a/b", "#x"), "#x");
+    }
+
+    #[test]
+    fn text_boundaries_and_raw_unicode() {
+        let page = render_html("<title>Espa\u{f1}a &amp; <3</TITLE><script>'\u{1f600}</scriptx>'</SCRIPT><P>2 < 3 <b>y</B> 4</P>", "", 0, 1.);
+        assert_eq!(page.title, "Espa\u{f1}a & <3");
+        assert_eq!(page.text, "2 < 3 y 4");
+        assert!(page.runs.iter().all(|r| r.start < r.end && r.end <= 9));
+        assert_eq!(percent_decode("%\u{1f600}"), "%\u{1f600}");
+    }
+
+    #[test]
+    fn empty_blocks_and_implicit_closes() {
+        assert_eq!(render_html("<p> </p><br>", "", 0, 1.).text, "");
+        let page = render_html("<p style='display:none'>hidden<p>visible", "", 0, 1.);
+        assert_eq!(page.text, "visible");
     }
 }
