@@ -320,7 +320,7 @@ impl Parser {
         self.enter()?;
         let node = self.stmt()?;
         self.depth -= 1;
-        Ok(Rc::new(node))
+        Ok(node)
     }
     fn block(&mut self) -> Parse<Tree> {
         if self.op() != "{" {
@@ -347,14 +347,14 @@ impl Parser {
         }
         Ok(Decl(kind, entries))
     }
-    fn stmt(&mut self) -> Parse<Node> {
+    fn stmt(&mut self) -> Parse<Tree> {
         if self.t().kind == Kind::Id
             && self.tokens[self.i + 1].text == ":"
             && self.tokens[self.i + 1].kind == Kind::Punct
         {
             let label = self.id()?;
             self.need(":")?;
-            return Ok(Label(label, self.statement()?));
+            return Ok(Rc::new(Label(label, self.statement()?)));
         }
         if self.eat("switch") {
             self.need("(")?;
@@ -376,22 +376,22 @@ impl Parser {
                 }
                 cases.push((key, statements));
             }
-            return Ok(Switch(value, cases));
+            return Ok(Rc::new(Switch(value, cases)));
         }
         if self.eat(";") {
-            return Ok(Empty);
+            return Ok(Rc::new(Empty));
         }
         if self.eat("{") {
             let mut body = vec![];
             while !self.eat("}") {
                 body.push(self.statement()?);
             }
-            return Ok(Block(body));
+            return Ok(Rc::new(Block(body)));
         }
         if self.eat("function") {
             let name = self.id()?;
             let fun = self.function(name.clone(), self.tokens[self.i - 2].offset)?;
-            return Ok(Decl("function".into(), vec![(name, fun)]));
+            return Ok(Rc::new(Decl("function".into(), vec![(name, fun)])));
         }
         if self.eat("if") {
             self.need("(")?;
@@ -403,7 +403,7 @@ impl Parser {
             } else {
                 Rc::new(Empty)
             };
-            return Ok(Cond(cond, yes, no));
+            return Ok(Rc::new(Cond(cond, yes, no)));
         }
         if self.eat("try") {
             let body = self.block()?;
@@ -422,7 +422,7 @@ impl Parser {
             } else {
                 Rc::new(Empty)
             };
-            return Ok(Try(body, name, catch, finally));
+            return Ok(Rc::new(Try(body, name, catch, finally)));
         }
         if self.eat("do") {
             let body = self.statement()?;
@@ -431,7 +431,7 @@ impl Parser {
             let cond = self.expr(1)?;
             self.need(")")?;
             self.eat(";");
-            return Ok(Do(body, cond));
+            return Ok(Rc::new(Do(body, cond)));
         }
         let for_loop = self.eat("for");
         if for_loop || self.eat("while") {
@@ -445,7 +445,7 @@ impl Parser {
                     if self.eat("in") {
                         let object = self.expr(1)?;
                         self.need(")")?;
-                        return Ok(ForIn(name, object, self.statement()?));
+                        return Ok(Rc::new(ForIn(name, object, self.statement()?)));
                     }
                 }
                 self.i = save;
@@ -474,7 +474,7 @@ impl Parser {
                 self.expr(1)?
             };
             self.need(")")?;
-            return Ok(Loop(init, cond, next, self.statement()?));
+            return Ok(Rc::new(Loop(init, cond, next, self.statement()?)));
         }
         let st = if matches!(self.op(), "const" | "var" | "let") {
             self.declarations()?
@@ -500,10 +500,10 @@ impl Parser {
         } else {
             let expr = self.expr(1)?;
             self.end()?;
-            return Ok(Block(vec![expr]));
+            return Ok(expr);
         };
         self.end()?;
-        Ok(st)
+        Ok(Rc::new(st))
     }
     fn params(&mut self) -> Parse<Vec<String>> {
         let mut args = vec![];

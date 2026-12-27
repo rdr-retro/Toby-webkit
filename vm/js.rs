@@ -356,3 +356,40 @@ fn dynamic_links_render_in_webview() {
     assert_eq!(p.text, "Open docs", "{:?}", p.script_log);
     assert_eq!(p.links[0].2, "https://example.org/docs");
 }
+
+#[test]
+fn conditional_chains_preserve_side_effects_and_type_conversions() {
+    let source = r#"<script>
+    let n=3;
+    function change(){n=4;return false}
+    const a=n===1?'a':n===2?'b':change()?'c':n===4?'d':'e';
+    const b=n===3?missing:n>=4?'yes':missing;
+    n='4';
+    const c=n===4?'strict':n==4?'loose':'none';
+    document.title=a+'/'+b+'/'+c;
+    </script>"#;
+    let page = super::render_with_scripts(source, "", 1., true);
+    assert_eq!(page.title, "d/yes/loose", "{:?}", page.script_log);
+}
+
+#[test]
+fn immediate_operands_resolve_local_names_and_lazy_arguments_in_order() {
+    let source = r#"<script>
+    let x=9;
+    function add(a,b,c){return a+b+c}
+    function calc(x){return (x++, x*=2, add(x,arguments.length,x++))}
+    document.title=calc(1,2)+'/'+x;
+    </script>"#;
+    let page = super::render_with_scripts(source, "", 1., true);
+    assert_eq!(page.title, "10/9", "{:?}", page.script_log);
+}
+
+#[test]
+fn bitwise_casts_truncate_then_wrap_and_handle_nonfinite_values() {
+    let source = r#"<script>
+    const numbers=[-3.9|0,4294967295|0,4294967298|0,1e30|0,1/0|0,0/0|0];
+    document.title=numbers.join('/');
+    </script>"#;
+    let page = super::render_with_scripts(source, "", 1., true);
+    assert_eq!(page.title, "-3/-1/2/0/0/0", "{:?}", page.script_log);
+}

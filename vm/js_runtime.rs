@@ -55,7 +55,14 @@ impl V {
         }
     }
     fn int(&self) -> i32 {
-        (self.number().trunc() % 4294967296.) as i64 as i32
+        let n = self.number();
+        // Within the exact integer range a narrowing cast already wraps
+        // modulo 2^32. Larger magnitudes need the remainder before casting.
+        if n.abs() <= 9_007_199_254_740_991. {
+            n as i64 as i32
+        } else {
+            (n.trunc() % 4294967296.) as i64 as i32
+        }
     }
 }
 
@@ -635,15 +642,56 @@ impl<'a> Vm<'a> {
         }
         Err(Error("cannot convert object to primitive"))
     }
+    #[inline]
+    fn name(&mut self, k: &str, env: usize) -> Res {
+        match k {
+            "true" => return Ok(Bool(true)),
+            "false" => return Ok(Bool(false)),
+            "null" => return Ok(Null),
+            "undefined" => return Ok(U),
+            "arguments" => {
+                let i = self.scope(env, k).ok_or(Error("unbound identifier"))?;
+                if let Some(args) = self.state.heap[i].lazy_args.take() {
+                    let array = self.array(args)?;
+                    self.put(i, "arguments".into(), array)?;
+                }
+                return Ok(self.state.heap[i].props[k].clone());
+            }
+            _ => {}
+        }
+        let mut current = Some(env);
+        while let Some(id) = current {
+            let obj = &self.state.heap[id];
+            if let Some(value) = obj.props.get(k) {
+                return Ok(value.clone());
+            }
+            current = obj.parent;
+        }
+        Err(Error("unbound identifier"))
+    }
+    // Read immediate operands in the instruction that uses them. Nested
+    // expressions and loop bodies still require a separate guarded dispatch.
+    #[inline]
+    fn operand(&mut self, t: &Tree, env: usize) -> Res {
+        match t.as_ref() {
+            N::Num(n) => Ok(Num(*n)),
+            N::Name(k) => self.name(k, env),
+            _ => self.eval(t, env),
+        }
+    }
     fn property_key(&mut self, node: &Tree, env: usize) -> Res<String> {
-        let value = self.eval(node, env)?;
+        if let N::Text(name) = node.as_ref() {
+            self.charge(name.len())?;
+            return Ok(name.clone());
+        }
+        let value = self.operand(node, env)?;
         Ok(self.primitive(value, true)?.string())
     }
     fn reference(&mut self, t: &Tree, env: usize) -> Res<(usize, String)> {
         match t.as_ref() {
             N::Name(k) => Ok((self.scope(env, k).unwrap_or(GLOBAL), k.clone())),
             N::Get(base, key) => {
-                let obj = self.eval(base, env)?;
+                let obj = self.operand(base, env)?;
                 let k = self.property_key(key, env)?;
                 if let Obj(id) = obj {
                     Ok((id, k))
@@ -654,11 +702,16 @@ impl<'a> Vm<'a> {
             _ => Err(Error("invalid assignment")),
         }
     }
-    fn eval(&mut self, t: &Tree, env: usize) -> Res {
+    #[inline]
+    fn tick(&mut self) -> Res<()> {
         self.steps = self.steps.checked_sub(1).ok_or(Error("step budget"))?;
         if self.steps % 4096 == 0 && self.started.elapsed().as_secs() >= 6 {
             return Err(Error("time budget"));
         }
+        Ok(())
+    }
+    fn eval(&mut self, t: &Tree, env: usize) -> Res {
+        self.tick()?;
         if self.depth >= 384 {
             return Err(Error("call depth"));
         }
@@ -693,24 +746,7 @@ impl<'a> Vm<'a> {
                 let (pattern, flags) = raw[1..].rsplit_once('/').ok_or(Error("invalid pattern"))?;
                 self.regexp(pattern, flags)
             }
-            N::Name(k) => match k.as_str() {
-                "true" => Ok(Bool(true)),
-                "false" => Ok(Bool(false)),
-                "null" => Ok(Null),
-                "undefined" => Ok(U),
-                "arguments" => {
-                    let i = self.scope(env, k).ok_or(Error("unbound identifier"))?;
-                    if let Some(args) = self.state.heap[i].lazy_args.take() {
-                        let array = self.array(args)?;
-                        self.put(i, "arguments".into(), array)?;
-                    }
-                    Ok(self.state.heap[i].props[k].clone())
-                }
-                _ => self
-                    .scope(env, k)
-                    .map(|id| self.state.heap[id].props[k].clone())
-                    .ok_or(Error("unbound identifier")),
-            },
+            N::Name(k) => self.name(k, env),
             N::Array(items) => {
                 let vals = self.values(items, env)?;
                 self.array(vals)
@@ -751,17 +787,17 @@ impl<'a> Vm<'a> {
                 Ok(Obj(id))
             }
             N::Get(base, key) => {
-                let obj = self.eval(base, env)?;
+                let obj = self.operand(base, env)?;
                 let k = self.property_key(key, env)?;
                 self.get(&obj, &k)
             }
             N::Call(callee, args) => {
                 let (f, receiver) = if let N::Get(base, key) = callee.as_ref() {
-                    let obj = self.eval(base, env)?;
+                    let obj = self.operand(base, env)?;
                     let k = self.property_key(key, env)?;
                     (self.get(&obj, &k)?, obj)
                 } else {
-                    (self.eval(callee, env)?, Obj(GLOBAL))
+                    (self.operand(callee, env)?, Obj(GLOBAL))
                 };
                 let a = self.values(args, env)?;
                 if f == Native("eval") && matches!(callee.as_ref(),N::Name(k) if k=="eval") {
@@ -771,13 +807,7 @@ impl<'a> Vm<'a> {
             }
             N::Unary(op, x) => self.unary(op, x, env),
             N::Binary(op, l, r) => self.binary(op, l, r, env),
-            N::Cond(c, y, n) => {
-                if self.eval(c, env)?.truth() {
-                    self.eval(y, env)
-                } else {
-                    self.eval(n, env)
-                }
-            }
+            N::Cond(..) => self.conditional(t, env),
             N::Block(b) => self.statements(b, env),
             N::Decl(kind, entries) => {
                 let mut scope=env;
@@ -799,7 +829,7 @@ impl<'a> Vm<'a> {
                 }
                 Ok(U)
             }
-            N::Return(x) => Err(Flow::Return(self.eval(x, env)?)),
+            N::Return(x) => Err(Flow::Return(self.operand(x, env)?)),
             N::Throw(x) => Err(Flow::Throw(self.eval(x, env)?)),
             N::Break(s) => Err(Flow::Break(s.clone())),
             N::Continue => Err(Flow::Continue),
@@ -917,6 +947,60 @@ impl<'a> Vm<'a> {
             }
         }
     }
+    // A chain comparing an unchanged number to literals has no getters,
+    // conversions or calls between branches. Resolve its binding only once.
+    fn numeric_test<'t>(
+        &mut self,
+        test: &'t Tree,
+        env: usize,
+        cached: &mut Option<(&'t str, f64)>,
+    ) -> Option<bool> {
+        let N::Binary(op, l, r) = test.as_ref() else {
+            return None;
+        };
+        let (N::Name(key), N::Num(rhs)) = (l.as_ref(), r.as_ref()) else {
+            return None;
+        };
+        let lhs = match *cached {
+            Some((k, x)) if k == key => x,
+            _ if key == "arguments" => return None,
+            _ => match self.name(key, env) {
+                Ok(Num(x)) => x,
+                _ => return None,
+            },
+        };
+        *cached = Some((key, lhs));
+        Some(match op.as_str() {
+            "==" | "===" => lhs == *rhs,
+            "!=" | "!==" => lhs != *rhs,
+            "<" => lhs < *rhs,
+            ">" => lhs > *rhs,
+            "<=" => lhs <= *rhs,
+            ">=" => lhs >= *rhs,
+            _ => return None,
+        })
+    }
+    fn conditional(&mut self, tree: &Tree, env: usize) -> Res {
+        let mut current = tree;
+        let mut cached = None;
+        while let N::Cond(test, yes, no) = current.as_ref() {
+            let select = match self.numeric_test(test, env, &mut cached) {
+                Some(value) => value,
+                None => {
+                    cached = None;
+                    self.eval(test, env)?.truth()
+                }
+            };
+            if select {
+                return self.operand(yes, env);
+            }
+            current = no;
+            if matches!(current.as_ref(), N::Cond(..)) {
+                self.tick()?;
+            }
+        }
+        self.operand(current, env)
+    }
     fn loop_body(&mut self, body: &Tree, env: usize,boundary:usize) -> Res<bool> {
         let outcome=self.eval(body,env);
         self.reclaim(boundary,&outcome);
@@ -926,8 +1010,13 @@ impl<'a> Vm<'a> {
             Err(e) => Err(e),
         }
     }
+    // Fuse only bounded lists of immediate operands into a call or array.
     fn values(&mut self, items: &[Tree], env: usize) -> Res<Vec<V>> {
-        items.iter().map(|x| self.eval(x, env)).collect()
+        if items.len() <= 8 {
+            items.iter().map(|x| self.operand(x, env)).collect()
+        } else {
+            items.iter().map(|x| self.eval(x, env)).collect()
+        }
     }
     fn unary(&mut self, op: &str, x: &Tree, env: usize) -> Res {
         if matches!(op, "++" | "--" | "post++" | "post--") {
@@ -967,7 +1056,7 @@ impl<'a> Vm<'a> {
             self.state.heap[i].props.remove(&k);
             return Ok(Bool(true));
         }
-        let v = self.eval(x, env)?;
+        let v = self.operand(x, env)?;
         Ok(match op {
             "!" => Bool(!v.truth()),
             "~" => Num((!v.int()) as f64),
@@ -990,6 +1079,24 @@ impl<'a> Vm<'a> {
         })
     }
     fn binary(&mut self, op: &str, l: &Tree, r: &Tree, env: usize) -> Res {
+        // Evaluate sequences iteratively. Each expression is independently
+        // budgeted, without adding one interpreter frame per comma.
+        if op == "," {
+            let mut cursor = l;
+            let mut rest = Vec::new();
+            while let N::Binary(next, a, b) = cursor.as_ref() {
+                if next != "," {
+                    break;
+                }
+                rest.push(b);
+                cursor = a;
+            }
+            self.eval(cursor, env)?;
+            for item in rest.into_iter().rev() {
+                self.eval(item, env)?;
+            }
+            return self.eval(r, env);
+        }
         if op.ends_with('=') && !matches!(op, "===" | "!==" | "==" | "!=" | "<=" | ">=") {
             let (id, key) = self.reference(l, env)?;
             let old = if op == "=" {
@@ -997,7 +1104,7 @@ impl<'a> Vm<'a> {
             } else {
                 self.get(&Obj(id), &key)?
             };
-            let v = self.eval(r, env)?;
+            let v = self.operand(r, env)?;
             let v = if op == "=" {
                 v
             } else {
@@ -1005,19 +1112,20 @@ impl<'a> Vm<'a> {
             };
             return self.put(id, key, v);
         }
-        let a = self.eval(l, env)?;
+        let a = self.operand(l, env)?;
         match op {
             "&&" if !a.truth() => return Ok(a),
             "||" if a.truth() => return Ok(a),
             "??" if !matches!(a, Null | U) => return Ok(a),
-            "&&" | "||" | "??" | "," => return self.eval(r, env),
+            "&&" | "||" | "??" => return self.operand(r, env),
             _ => {}
         }
-        let b = self.eval(r, env)?;
+        let b = self.operand(r, env)?;
         self.compute(op, a, b)
     }
     fn compute(&mut self, op: &str, a: V, b: V) -> Res {
-        let (a, b) = if matches!(op, "===" | "!==" | "instanceof" | "in")
+        let (a, b) = if (!matches!(a, Obj(_)) && !matches!(b, Obj(_)))
+            || matches!(op, "===" | "!==" | "instanceof" | "in")
             || matches!(op, "==" | "!=")
                 && (matches!(a, Obj(_) | Null | U) && matches!(b, Obj(_) | Null | U))
         {
