@@ -81,7 +81,7 @@ class Page:
                 self.cookies.append(decode(p[0]))
             elif kind == "run":
                 self.runs.append((int(p[0]), int(p[1]), *p[2:]))
-            elif kind in ("box", "text"):
+            elif kind in ("box", "text", "choice"):
                 self.tree.add(kind, p)
             elif kind == "form":
                 self.forms.append((p[0] == "1", decode(p[1]), []))
@@ -224,6 +224,7 @@ class Browser:
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.history, self.pos, self.job = [], -1, None
         self.inputs = {}
+        self.selects = {}
         self.photos = []
         self.buttons = []
         self.link_items = {}
@@ -408,6 +409,8 @@ class Browser:
             return
         try:
             values = {k: v.get() for (i, k), v in self.inputs.items() if i == index}
+            values.update({k: v.options[v.current()] for (i, k), v in self.selects.items()
+                           if i == index and v.current() >= 0})
             self.go(*self.page.request(index, values, button))
         except ValueError as exc:
             self.status.set(str(exc))
@@ -417,6 +420,7 @@ class Browser:
             child.destroy()
         self.canvas.delete("all")
         self.inputs = {}
+        self.selects = {}
         self.photos = []
         self.buttons = []
         self.link_items = {}
@@ -439,11 +443,17 @@ class Browser:
     def _reflow(self, keep=True):
         focus = self.root.focus_get()
         saved = {}
+        choices = {}
         if keep:
+            choices = {k: v.options[v.current()] for k, v in self.selects.items() if v.current() >= 0}
             for key, entry in self.inputs.items():
                 saved[key] = (entry.get(), entry.index("insert"), entry is focus)
         self._clear()
         self.fragment = Painter(self).render(self.viewport()[0])
+        for key, value in choices.items():
+            field = self.selects.get(key)
+            if field is not None and value in field.options:
+                field.current(field.options.index(value))
         for key, (value, cursor, focused) in saved.items():
             entry = self.inputs.get(key)
             if entry is not None:
@@ -488,6 +498,14 @@ def self_test(browser):
     saved = MozillaCookieJar(str(browser.jar))
     saved.load(ignore_discard=True)
     assert [(c.name, c.value, c.domain, c.secure) for c in saved] == [("lang", "es", "example.org", True)]
+    choices = Page(b"<form><select name=lang><option value=en>English<option value=es selected>Spanish</select></form>",
+                   "200", "https://example.org/", "text/html")
+    browser.draw(choices)
+    assert browser.selects[0, "lang"].get() == "Spanish"
+    browser.selects[0, "lang"].current(0)
+    browser._reflow()
+    browser.submit(0)
+    assert sent[-1] == ("https://example.org/?lang=en", None)
     visual_test(browser)
     print("OK: JS, widgets, GET, POST, links, location, session, layout, SVG")
 

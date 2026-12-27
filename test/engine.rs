@@ -240,6 +240,12 @@ fn paint(page: web::Page) {
     for item in page.visuals {
         match item {
             web::Visual::Text(depth, text) => println!("text\t{depth}\t{}", hex(&text)),
+            web::Visual::Choice(label, value, selected) => println!(
+                "choice\t{}\t{}\t{}",
+                hex(&label),
+                hex(&value),
+                selected as u8
+            ),
             web::Visual::Box {
                 depth,
                 tag,

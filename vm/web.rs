@@ -290,6 +290,10 @@ fn parse_document(src: &str) -> Element {
                     }
                 }
             }
+            if tag == "option" && stack.last().is_some_and(|e| e.tag == "option") {
+                let top = stack.len() - 1;
+                close_to(&mut stack, top);
+            }
             let mut el = Element {
                 handle: None,
                 tag,
@@ -712,6 +716,7 @@ pub(crate) struct Widget {
 #[derive(Debug, Clone)]
 pub(crate) enum Visual {
     Text(usize, String),
+    Choice(String, String, bool),
     Box {
         depth: usize,
         tag: String,
@@ -725,6 +730,28 @@ pub(crate) enum Visual {
         view: [f32; 4],
         polygons: Vec<Vec<(f32, f32)>>,
     },
+}
+
+fn select_choices(el: &Element) -> Vec<(String, String, bool)> {
+    let mut list = Vec::new();
+    for child in &el.children {
+        let Node::Element(option) = child else {
+            continue;
+        };
+        if option.attr("disabled").is_some() {
+            continue;
+        }
+        if option.tag == "optgroup" {
+            list.extend(select_choices(option));
+        }
+        if option.tag == "option" {
+            let text = collapse_text(&option.text()).trim().to_owned();
+            let caption = option.attr("label").unwrap_or(&text).to_owned();
+            let value = option.attr("value").unwrap_or(&text).to_owned();
+            list.push((caption, value, option.attr("selected").is_some()));
+        }
+    }
+    list
 }
 
 fn paths(el: &Element, out: &mut Vec<Vec<(f32, f32)>>) {
@@ -1029,6 +1056,17 @@ fn render_node<'a>(
             builder.center |= el.tag == "center" || el.attr("align") == Some("center");
             match el.tag.as_str() {
                 "svg" => {}
+                "select" => {
+                    let choices = select_choices(el);
+                    if let Some((caption, _, _)) =
+                        choices.iter().rev().find(|c| c.2).or(choices.first())
+                    {
+                        builder.push_text(caption, &style);
+                    }
+                    for (label, value, selected) in choices {
+                        builder.visuals.push(Visual::Choice(label, value, selected));
+                    }
+                }
                 "br" => builder.newline(),
                 "hr" => builder.blank(),
                 "input" | "button" | "textarea" => {
@@ -1565,12 +1603,28 @@ impl GetForm {
             if el.tag == "input" && kind == "hidden" {
                 self.fields
                     .push((name.into(), el.attr("value").unwrap_or("").into()));
-            } else if self.query.is_empty()
-                && (el.tag == "textarea"
-                    || el.tag == "input" && matches!(kind.as_str(), "text" | "search"))
+            } else if el.tag == "select" {
+                let choices = select_choices(el);
+                if let Some((_, value, _)) = choices.iter().rev().find(|c| c.2).or(choices.first())
+                {
+                    self.fields.push((name.into(), value.clone()));
+                }
+            } else if el.tag == "textarea"
+                || el.tag == "input"
+                    && matches!(
+                        kind.as_str(),
+                        "text" | "search" | "email" | "url" | "tel" | "number"
+                    )
             {
-                self.query = name.into();
-                self.fields.push((name.into(), String::new()));
+                if self.query.is_empty() {
+                    self.query = name.into();
+                }
+                let value = if el.tag == "textarea" {
+                    el.text()
+                } else {
+                    el.attr("value").unwrap_or("").into()
+                };
+                self.fields.push((name.into(), value));
             }
         }
         for child in &el.children {
@@ -2001,6 +2055,23 @@ mod tests {
         assert_eq!(page.runs[1].color, Some(0xffaabbcc));
         assert_eq!(parse_color("#abcde\u{e1}"), None);
         assert_eq!(parse_color("#abcdef12"), Some(0x12abcdef));
+    }
+
+    #[test]
+    fn selected_choice_and_multiple_fields() {
+        let page=render_html("<form><input name=q><select name=lang><option>First<option value=es selected>Spanish<option disabled>Other</select><input name=mode value=all></form>", "https://a.org/",0,1.);
+        assert_eq!(
+            page.forms[0].submit("go"),
+            "https://a.org/?q=go&lang=es&mode=all"
+        );
+        assert!(page.text.contains("Spanish") && !page.text.contains("First"));
+        assert_eq!(
+            page.visuals
+                .iter()
+                .filter(|v| matches!(v, Visual::Choice(..)))
+                .count(),
+            2
+        );
     }
 
     #[test]

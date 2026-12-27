@@ -1,7 +1,7 @@
 """Flow layout for ASTEROID's styled visual tree using native font metrics."""
 import re
 import tkinter as tk
-from tkinter import font as tkfont
+from tkinter import font as tkfont, ttk
 
 
 def decode(token):
@@ -26,6 +26,7 @@ class Node:
     """One element. Collapsible whitespace stays in the tree until line breaking."""
     def __init__(self, p=None):
         self.children = []
+        self.choices = []
         if p is None:
             self.tag, self.display, self.flt, self.align = "#document", "Block", "None", "Left"
             self.url = self.label = self.kind = ""
@@ -64,6 +65,9 @@ class Tree:
         self.images = {}
 
     def add(self, kind, p):
+        if kind == "choice":
+            self.parents[-1].choices.append((decode(p[0]), decode(p[1]), p[2] == "1"))
+            return
         depth = int(p[0])
         del self.parents[depth+1:]
         if kind == "text":
@@ -102,6 +106,7 @@ class Layout:
         self.images = {}
         self.measures = {}
         self.fragments = 0
+        self.boxes = 0
 
     def font(self, n):
         key = (max(1, round(n.size)), n.bold, n.italic, n.under, n.strike, n.pre)
@@ -131,6 +136,9 @@ class Layout:
 
     def layout(self, n, available, shrink=False, forced=None):
         """Resolve the content width before measuring descendants and height after."""
+        self.boxes += 1
+        if self.boxes > 75000:
+            raise ValueError("Demasiadas cajas en una vista")
         mt, mr, mb, ml = n.margin
         pt, pr, pb, pl = (x + n.bw for x in n.padding)
         dx, dy = pl + pr, pt + pb
@@ -149,10 +157,13 @@ class Layout:
         cap = extent if width is None else width
         fit = width is None and (shrink or not n.block or n.flt != "None")
         box = Fragment(n)
-        if n.tag in ("input", "textarea", "button"):
+        if n.tag in ("input", "textarea", "button", "select"):
             f = self.font(n)
             intrinsic = self.measure(f, n.label or n.value) if is_button(n) else 150
             natural_h = f.metrics("linespace")
+            if n.tag == "select":
+                intrinsic = max((self.measure(f, caption) for caption, _, _ in n.choices), default=0) + 32
+                natural_h = max(18, natural_h)
             if n.tag == "textarea":
                 natural_h *= 2
         elif n.tag in ("img", "svg"):
@@ -378,7 +389,16 @@ class Painter(Layout):
         b, c = self.browser, self.canvas
         if n.kind == "hidden" or w < 1 or h < 1:
             return
-        if is_button(n):
+        if n.tag == "select":
+            widget = ttk.Combobox(c, values=[label for label, _, _ in n.choices],
+                                  font=self.font(n), state="disabled" if n.kind == "disabled" else "readonly")
+            if n.choices:
+                widget.initial = max((i for i, choice in enumerate(n.choices) if choice[2]), default=0)
+                widget.current(widget.initial)
+                widget.options = [value for _, value, _ in n.choices]
+                if n.kind != "disabled":
+                    b.selects[n.form, n.name] = widget
+        elif is_button(n):
             def command():
                 if n.kind == "submit":
                     b.submit(n.form, (n.name, n.value))
@@ -387,6 +407,9 @@ class Painter(Layout):
                         if form == n.form:
                             entry.delete(0, "end")
                             entry.insert(0, entry.initial)
+                    for (form, key), selector in b.selects.items():
+                        if form == n.form:
+                            selector.current(selector.initial)
             widget = Button(c, command, n, w, h, self.font(n), fg, bg, backdrop)
             b.buttons.append(widget)
         else:
@@ -427,7 +450,7 @@ class Painter(Layout):
         bg = blend(n.bg, backdrop)
         fg = blend(n.fg, bg)
         outline = None
-        control = n.tag in ("input", "textarea", "button")
+        control = n.tag in ("input", "textarea", "button", "select")
         if w > 0 and h > 0 and not (control and is_button(n)) and (n.bg[:2] != "00" or n.bw or control):
             stroke = blend(n.stroke, bg) if n.bw else ""
             outline = rounded(c, left+n.bw/2, top+n.bw/2, w-n.bw, h-n.bw,

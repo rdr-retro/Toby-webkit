@@ -72,7 +72,7 @@ impl Style {
                 self.background = Some(0xffcbd1d9);
                 self.margin = [8. * d, 0., 8. * d, 0.]
             }
-            "input" | "button" | "textarea" => {
+            "input" | "button" | "textarea" | "select" => {
                 let btn =
                     t == "button" || matches!(el.attr("type"), Some("submit" | "button" | "reset"));
                 self.display = Display::InlineBlock;
@@ -86,7 +86,7 @@ impl Style {
                 g.radius = 7. * d;
                 g.border_box = btn || el.attr("type") == Some("search");
                 g.line = None;
-                if !btn {
+                if !btn && t != "select" {
                     let cols = el
                         .attr("size")
                         .or_else(|| el.attr("cols"))
