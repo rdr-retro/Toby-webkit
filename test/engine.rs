@@ -119,7 +119,7 @@ fn main() -> Result<(), String> {
         }
         return Ok(());
     }
-    if url == "--paint" {
+    if matches!(url.as_str(), "--paint" | "--paint-static") {
         use std::io::Read;
         let mut bytes = vec![];
         std::io::stdin()
@@ -132,7 +132,19 @@ fn main() -> Result<(), String> {
         let base = args.next().ok_or("Base URL")?;
         let mime = args.next().unwrap_or_default();
         let html = web::decode_html(&bytes, &mime);
-        paint(web::render_with_scripts(&html, &base, 1., true));
+        let mut dimension = |default| {
+            args.next()
+                .and_then(|v| v.parse::<u16>().ok())
+                .unwrap_or(default)
+                .max(1) as f32
+        };
+        paint(web::render_viewport(
+            &html,
+            &base,
+            1.,
+            url == "--paint",
+            (dimension(1100), dimension(680)),
+        ));
         return Ok(());
     }
     let page = web::load_page(&url, 1., true)?;
@@ -225,6 +237,77 @@ fn paint(page: web::Page) {
     for cookie in page.effects.cookies {
         println!("cookie\t{}", hex(&cookie));
     }
+    for item in page.visuals {
+        match item {
+            web::Visual::Text(depth, text) => println!("text\t{depth}\t{}", hex(&text)),
+            web::Visual::Box {
+                depth,
+                tag,
+                style: s,
+                url,
+                label,
+                kind,
+                form,
+                name,
+                value,
+                view,
+                polygons,
+            } => {
+                let g = &s.layout;
+                let list = |values: &[f32]| {
+                    values
+                        .iter()
+                        .map(f32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                let dims = list(&[
+                    s.width.unwrap_or(-1.),
+                    s.height.unwrap_or(-1.),
+                    g.width_pct.unwrap_or(-1.),
+                    g.height_pct.unwrap_or(-1.),
+                    g.min_width,
+                    g.max_width.unwrap_or(-1.),
+                    g.max_pct.unwrap_or(-1.),
+                    g.radius,
+                    g.line.unwrap_or(-1.),
+                    if s.border_style { s.border_width } else { 0. },
+                    g.gap,
+                ]);
+                let flags = [
+                    s.bold,
+                    s.underline,
+                    s.strike,
+                    g.italic,
+                    g.pre,
+                    g.border_box,
+                    g.column,
+                    g.auto_margin[3],
+                    g.auto_margin[1],
+                ]
+                .map(|b| if b { '1' } else { '0' })
+                .iter()
+                .collect::<String>();
+                let paths = polygons
+                    .into_iter()
+                    .map(|points| {
+                        list(
+                            &points
+                                .into_iter()
+                                .flat_map(|(x, y)| [x, y])
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(";");
+                println!("box\t{depth}\t{}\t{:?}\t{:?}\t{:?}\t{}\t{flags}\t{:08x}\t{:08x}\t{:08x}\t{:08x}\t{}\t{}\t{dims}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{paths}",
+                    hex(&tag),s.display,s.float,s.align,s.size,s.color,s.background.unwrap_or(0),
+                    s.border_color,g.fill.unwrap_or(s.color),list(&s.margin),list(&s.padding),
+                    g.justify,g.items,g.valign,hex(&url),hex(&label),hex(&kind),
+                    form.map_or(-1,|i|i as i64),hex(&name),hex(&value),list(&view));
+            }
+        }
+    }
     for r in page.runs {
         println!(
             "run\t{}\t{}\t{:06x}\t{}\t{}\t{}\t{}\t{}",
@@ -258,7 +341,9 @@ fn paint(page: web::Page) {
         );
     }
     for (s, e, st) in &page.blocks {
-        let hex_bg = st.background.map_or("ffffff".to_string(), |c| format!("{:06x}", c & 0xffffff));
+        let hex_bg = st
+            .background
+            .map_or("ffffff".to_string(), |c| format!("{:06x}", c & 0xffffff));
         let hex_border = format!("{:06x}", st.border_color & 0xffffff);
         let align = match st.align {
             web::Align::Center => "center",

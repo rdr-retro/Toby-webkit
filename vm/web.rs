@@ -1,7 +1,17 @@
-//! Portable text renderer for WebView and the standalone test browser.
+//! Portable WebView DOM, computed styles, visual tree and accessible text.
+#[path = "css_box.rs"]
+mod css_box;
+#[path = "css_selectors.rs"]
+mod css_selectors;
+#[path = "css_values.rs"]
+mod css_values;
+#[path = "svg.rs"]
+mod svg;
+#[cfg(test)]
+use css_values::color as parse_color;
 #[path = "js.rs"]
 mod js;
-#[path="js_session.rs"]
+#[path = "js_session.rs"]
 mod session;
 pub(crate) use session::Session;
 
@@ -9,8 +19,9 @@ use crate::gui::TextRun;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Page {
-    pub effects:ScriptEffects,
-    pub scripts: (usize,usize),
+    pub visuals: Vec<Visual>,
+    pub effects: ScriptEffects,
+    pub scripts: (usize, usize),
     pub script_log: Vec<String>,
     pub forms: Vec<GetForm>,
     pub widgets: Vec<Widget>,
@@ -25,7 +36,7 @@ pub(crate) struct Page {
 
 #[derive(Debug, Clone)]
 struct Element {
-    handle:Option<String>,
+    handle: Option<String>,
     tag: String,
     attrs: Vec<(String, String)>,
     children: Vec<Node>,
@@ -68,7 +79,10 @@ struct Parser {
 
 impl Parser {
     fn new(src: &str) -> Self {
-        Self { chars: src.chars().collect(), pos: 0 }
+        Self {
+            chars: src.chars().collect(),
+            pos: 0,
+        }
     }
 
     fn peek(&self) -> Option<char> {
@@ -194,9 +208,16 @@ impl Parser {
         let start = self.pos;
         let needle: Vec<_> = format!("</{tag}").chars().collect();
         while self.pos < self.chars.len() {
-            if self.chars[self.pos..].get(..needle.len()).is_some_and(|part|
-                part.iter().zip(&needle).all(|(a,b)| a.eq_ignore_ascii_case(b)))
-                && self.peek_at(needle.len()).is_some_and(|c| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
+            if self.chars[self.pos..]
+                .get(..needle.len())
+                .is_some_and(|part| {
+                    part.iter()
+                        .zip(&needle)
+                        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                })
+                && self
+                    .peek_at(needle.len())
+                    .is_some_and(|c| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
             {
                 let text = self.chars[start..self.pos].iter().collect();
                 self.skip_to_end();
@@ -217,13 +238,22 @@ impl Parser {
 fn close_to(stack: &mut Vec<Element>, index: usize) {
     while stack.len() > index {
         let child = stack.pop().unwrap();
-        stack.last_mut().unwrap().children.push(Node::Element(child));
+        stack
+            .last_mut()
+            .unwrap()
+            .children
+            .push(Node::Element(child));
     }
 }
 
 fn parse_document(src: &str) -> Element {
     let mut p = Parser::new(src);
-    let mut stack = vec![Element { handle:None,tag: "#document".into(), attrs: vec![], children: vec![] }];
+    let mut stack = vec![Element {
+        handle: None,
+        tag: "#document".into(),
+        attrs: vec![],
+        children: vec![],
+    }];
     while p.peek().is_some() {
         if p.eat_str("<!--") {
             while p.peek().is_some() && !p.eat_str("-->") {
@@ -234,7 +264,10 @@ fn parse_document(src: &str) -> Element {
         } else if p.eat_str("</") {
             let name = p.read_name();
             p.skip_to_end();
-            if let Some(i) = stack.iter().rposition(|e| e.tag.eq_ignore_ascii_case(&name)) {
+            if let Some(i) = stack
+                .iter()
+                .rposition(|e| e.tag.eq_ignore_ascii_case(&name))
+            {
                 close_to(&mut stack, i.max(1));
             }
         } else if p.peek() == Some('<') && p.peek_at(1).is_some_and(|c| c.is_ascii_alphabetic()) {
@@ -248,13 +281,21 @@ fn parse_document(src: &str) -> Element {
                 }
             }
             if tag == "li" {
-                if let Some(i) = stack.iter().rposition(|e| matches!(e.tag.as_str(), "li" | "ul" | "ol")) {
+                if let Some(i) = stack
+                    .iter()
+                    .rposition(|e| matches!(e.tag.as_str(), "li" | "ul" | "ol"))
+                {
                     if stack[i].tag == "li" {
                         close_to(&mut stack, i);
                     }
                 }
             }
-            let mut el = Element { handle:None,tag, attrs, children: vec![] };
+            let mut el = Element {
+                handle: None,
+                tag,
+                attrs,
+                children: vec![],
+            };
             if matches!(el.tag.as_str(), "style" | "script" | "title" | "textarea") {
                 let mut text = p.take_raw_close(&el.tag);
                 if matches!(el.tag.as_str(), "title" | "textarea") {
@@ -268,7 +309,11 @@ fn parse_document(src: &str) -> Element {
             }
             stack.last_mut().unwrap().children.push(Node::Element(el));
         } else {
-            stack.last_mut().unwrap().children.push(Node::Text(p.take_text()));
+            stack
+                .last_mut()
+                .unwrap()
+                .children
+                .push(Node::Text(p.take_text()));
         }
     }
     close_to(&mut stack, 1);
@@ -278,8 +323,20 @@ fn parse_document(src: &str) -> Element {
 fn is_void(tag: &str) -> bool {
     matches!(
         tag,
-        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta"
-            | "param" | "source" | "track" | "wbr"
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
     )
 }
 
@@ -310,7 +367,10 @@ fn decode_entities(input: &str) -> String {
             "apos" => out.push('\''),
             "nbsp" => out.push('\u{a0}'),
             _ => {
-                if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                if let Some(hex) = entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                {
                     if let Some(c) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
                         out.push(c);
                         continue;
@@ -354,28 +414,55 @@ fn collapse_text(input: &str) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Align { Left, Center, Right, Justify }
+pub(crate) enum Align {
+    Left,
+    Center,
+    Right,
+    Justify,
+}
 
 impl Default for Align {
-    fn default() -> Self { Align::Left }
+    fn default() -> Self {
+        Align::Left
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Display { Block, Inline, None }
+pub(crate) enum Display {
+    Block,
+    Inline,
+    InlineBlock,
+    Flex,
+    InlineFlex,
+    Table,
+    Row,
+    Cell,
+    None,
+}
 
 impl Default for Display {
-    fn default() -> Self { Display::Inline }
+    fn default() -> Self {
+        Display::Inline
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Float { None, Left, Right }
+pub(crate) enum Float {
+    None,
+    Left,
+    Right,
+}
 
 impl Default for Float {
-    fn default() -> Self { Float::None }
+    fn default() -> Self {
+        Float::None
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Style {
+    pub(crate) layout: css_box::Geometry,
+    pub(crate) viewport: (f32, f32),
     pub(crate) color: u32,
     pub(crate) size: f32,
     pub(crate) bold: bool,
@@ -397,7 +484,27 @@ pub(crate) struct Style {
 
 impl Default for Style {
     fn default() -> Self {
-        Self { color: 0xff000000, size: 16.0, bold: false, underline: false, strike: false, align: Align::Left, display: Display::Inline, float: Float::None, display_none: false, background: None, margin: [0.; 4], padding: [0.; 4], border_width: 0., border_color: 0xff000000, border_style: false, width: None, height: None }
+        Self {
+            layout: Default::default(),
+            viewport: (1100., 680.),
+            color: 0xff000000,
+            size: 16.0,
+            bold: false,
+            underline: false,
+            strike: false,
+            align: Align::Left,
+            display: Display::Inline,
+            float: Float::None,
+            display_none: false,
+            background: None,
+            margin: [0.; 4],
+            padding: [0.; 4],
+            border_width: 0.,
+            border_color: 0xff000000,
+            border_style: false,
+            width: None,
+            height: None,
+        }
     }
 }
 
@@ -410,9 +517,15 @@ struct Rule {
 
 fn parse_decls(input: &str) -> Vec<(String, String, bool)> {
     let mut out = Vec::new();
-    for part in input.split(';') {
-        let Some((key, value)) = part.split_once(':') else { continue };
-        let key = key.trim().to_ascii_lowercase();
+    for part in css_values::split(input, ';') {
+        let Some((key, value)) = part.split_once(':') else {
+            continue;
+        };
+        let key = if key.trim().starts_with("--") {
+            key.trim().to_owned()
+        } else {
+            key.trim().to_ascii_lowercase()
+        };
         if key.is_empty() {
             continue;
         }
@@ -455,233 +568,16 @@ fn find_close_brace(input: &str, open: usize) -> Option<usize> {
     None
 }
 
-fn compound_matches(el: &Element, selector: &str) -> bool {
-    let end = selector.find(['#', '.']).unwrap_or(selector.len());
-    let tag = &selector[..end];
-    if !tag.is_empty() && tag != "*" && !tag.eq_ignore_ascii_case(&el.tag) {
-        return false;
-    }
-    let mut rest = &selector[end..];
-    while !rest.is_empty() {
-        let marker = rest.as_bytes()[0];
-        rest = &rest[1..];
-        let end = rest.find(['#', '.']).unwrap_or(rest.len());
-        let name = &rest[..end];
-        if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')) {
-            return false;
-        }
-        if marker == b'#' && el.attr("id") != Some(name) || marker == b'.' && !el.class(name) {
-            return false;
-        }
-        rest = &rest[end..];
-    }
-    !selector.is_empty()
-}
-
-// Keep every matching ancestor so a later child combinator can disambiguate.
-fn matches_selector(path: &[&Element], selector: &[String]) -> bool {
-    let mut matched = vec![false; path.len()];
-    let mut direct = false;
-    for (n, part) in selector.iter().enumerate() {
-        if part == ">" {
-            if n == 0 || direct { return false; }
-            direct = true;
-            continue;
-        }
-        let (mut previous, mut ancestor) = (false, false);
-        for (i, el) in path.iter().enumerate() {
-            let eligible = n == 0 || if direct { previous } else { ancestor };
-            previous = matched[i];
-            ancestor |= previous;
-            matched[i] = eligible && compound_matches(el, part);
-        }
-        direct = false;
-    }
-    !direct && matched.last() == Some(&true)
-}
-
-fn parse_size(value: &str, parent: f32, density: f32) -> Option<f32> {
-    let value = value.trim();
-    if let Some(n) = value.strip_suffix("px") {
-        return n.parse::<f32>().ok().map(|v| v * density);
-    }
-    if let Some(n) = value.strip_suffix("pt") {
-        return n.parse::<f32>().ok().map(|v| v * density * 96.0 / 72.0);
-    }
-    if let Some(n) = value.strip_suffix("em") {
-        return n.parse::<f32>().ok().map(|v| v * parent);
-    }
-    if let Some(n) = value.strip_suffix('%') {
-        return n.parse::<f32>().ok().map(|v| v / 100.0 * parent);
-    }
-    value.parse::<f32>().ok().map(|v| v * density)
-}
-
-fn parse_color(value: &str) -> Option<u32> {
-    let value = value.trim();
-    if let Some(hex) = value.strip_prefix('#') {
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
-        let digits = match hex.len() {
-            3 | 4 => hex.chars().flat_map(|c| [c,c]).collect::<String>(),
-            6 | 8 => hex.to_string(),
-            _ => return None,
-        };
-        let rgba = u32::from_str_radix(&digits, 16).ok()?;
-        return Some(if digits.len() == 8 { rgba.rotate_right(8) } else { rgba | 0xff000000 });
-    }
-    if let Some(rest) = value
-        .strip_prefix("rgb")
-        .and_then(|r| r.strip_prefix('('))
-        .and_then(|r| r.strip_suffix(')'))
-    {
-        let mut parts = rest.split(',');
-        let r = parts.next()?.trim().parse::<u8>().ok()? as u32;
-        let g = parts.next()?.trim().parse::<u8>().ok()? as u32;
-        let b = parts.next()?.trim().parse::<u8>().ok()? as u32;
-        if parts.next().is_some() { return None; }
-        return Some(0xff000000 | (r << 16) | (g << 8) | b);
-    }
-    let named = match value.to_ascii_lowercase().as_str() {
-        "black" => 0xff000000,
-        "silver" => 0xffc0c0c0,
-        "gray" | "grey" => 0xff808080,
-        "white" => 0xffffffff,
-        "maroon" => 0xff800000,
-        "red" => 0xffff0000,
-        "purple" => 0xff800080,
-        "fuchsia" | "magenta" => 0xffff00ff,
-        "green" => 0xff008000,
-        "lime" => 0xff00ff00,
-        "olive" => 0xff808000,
-        "yellow" => 0xffffff00,
-        "navy" => 0xff000080,
-        "blue" => 0xff0000ff,
-        "teal" => 0xff008080,
-        "aqua" | "cyan" => 0xff00ffff,
-        _ => return None,
-    };
-    Some(named)
-}
-
-
-
-fn apply_decls(style: &mut Style, decls: &[(String, String, bool)], density: f32, inherited: f32, priority: bool) {
+fn apply_decls(
+    style: &mut Style,
+    decls: &[(String, String, bool)],
+    density: f32,
+    inherited: f32,
+    priority: bool,
+) {
     for (key, value, important) in decls {
-        if *important != priority { continue; }
-        match key.as_str() {
-            "color" => {
-                if let Some(c) = parse_color(value) {
-                    style.color = c;
-                }
-            }
-            "background" | "background-color" => {
-                if let Some(c) = parse_color(value) {
-                    style.background = Some(c);
-                }
-            }
-            "font-size" => {
-                if let Some(size) = parse_size(value, inherited, density).filter(|n| n.is_finite() && *n >= 0.) {
-                    style.size = size;
-                }
-            }
-            "font-weight" => {
-                if value.eq_ignore_ascii_case("bold") {
-                    style.bold = true;
-                } else if value.eq_ignore_ascii_case("normal") {
-                    style.bold = false;
-                }
-            }
-            "text-decoration" => {
-                let v = value.to_ascii_lowercase();
-                if v == "none" {
-                    style.underline = false;
-                    style.strike = false;
-                } else {
-                    style.underline |= v.contains("underline");
-                    style.strike |= v.contains("line-through");
-                }
-            }
-            "text-align" => {
-                style.align = match value.to_ascii_lowercase().as_str() {
-                    "center" => Align::Center,
-                    "right" => Align::Right,
-                    "justify" => Align::Justify,
-                    _ => Align::Left,
-                };
-            }
-            "display" => {
-                style.display = match value.to_ascii_lowercase().as_str() {
-                    "none" => Display::None,
-                    "block" => Display::Block,
-                    _ => Display::Inline,
-                };
-                style.display_none = style.display == Display::None;
-            }
-            "float" => {
-                style.float = match value.to_ascii_lowercase().as_str() {
-                    "left" => Float::Left,
-                    "right" => Float::Right,
-                    _ => Float::None,
-                };
-            }
-            "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
-                if let Some(sz) = parse_size(value, inherited, density).filter(|n| n.is_finite() && *n >= 0.) {
-                    let idx = match key.as_str() {
-                        "margin-top" => 0, "margin-right" => 1, "margin-bottom" => 2, "margin-left" => 3,
-                        _ => { style.margin = [sz; 4]; continue; }
-                    };
-                    style.margin[idx] = sz;
-                }
-            }
-            "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
-                if let Some(sz) = parse_size(value, inherited, density).filter(|n| n.is_finite() && *n >= 0.) {
-                    let idx = match key.as_str() {
-                        "padding-top" => 0, "padding-right" => 1, "padding-bottom" => 2, "padding-left" => 3,
-                        _ => { style.padding = [sz; 4]; continue; }
-                    };
-                    style.padding[idx] = sz;
-                }
-            }
-            "border" | "border-width" => {
-                if key == "border" {
-                    let parts: Vec<&str> = value.split_whitespace().collect();
-                    for part in parts {
-                        if let Some(sz) = parse_size(part, inherited, density).filter(|n| n.is_finite() && *n >= 0.) {
-                            style.border_width = sz;
-                            style.border_style = true;
-                        } else if let Some(c) = parse_color(part) {
-                            style.border_color = c;
-                        } else {
-                            let v = part.to_ascii_lowercase();
-                            if v != "none" && v != "hidden" && v != "dotted" && v != "dashed" {
-                                style.border_style = true;
-                            }
-                        }
-                    }
-                } else if let Some(sz) = parse_size(value, inherited, density).filter(|n| n.is_finite() && *n >= 0.) {
-                    style.border_width = sz;
-                    style.border_style = true;
-                }
-            }
-            "border-color" => {
-                if let Some(c) = parse_color(value) {
-                    style.border_color = c;
-                }
-            }
-            "border-style" => {
-                style.border_style = !value.eq_ignore_ascii_case("none") && !value.eq_ignore_ascii_case("hidden");
-            }
-            "width" => {
-                if let Some(sz) = parse_size(value, inherited, density).filter(|n| n.is_finite() && *n >= 0.) {
-                    style.width = Some(sz);
-                }
-            }
-            "height" => {
-                if let Some(sz) = parse_size(value, inherited, density).filter(|n| n.is_finite() && *n >= 0.) {
-                    style.height = Some(sz);
-                }
-            }
-            _ => {}
+        if *important == priority {
+            style.property(key, value, density, inherited);
         }
     }
 }
@@ -693,6 +589,14 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &[Rule], density: f32
     // text-decoration. Non-inherited (border, margin, padding, background,
     // display, width, height) reset to defaults.
     let mut style = Style {
+        layout: css_box::Geometry {
+            line: parent.layout.line,
+            italic: parent.layout.italic,
+            fill: parent.layout.fill,
+            pre: parent.layout.pre,
+            ..Default::default()
+        },
+        viewport: parent.viewport,
         color: parent.color,
         size: parent.size,
         bold: parent.bold,
@@ -729,11 +633,21 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &[Rule], density: f32
         style.display = Display::Block;
     }
 
-    let matching: Vec<_> = rules.iter().filter(|r| matches_selector(path, &r.selector)).collect();
+    style.initial_box(el, density);
+    let matching: Vec<_> = rules
+        .iter()
+        .filter(|r| css_selectors::matches(path, &r.selector))
+        .collect();
     let inline = parse_decls(el.attr("style").unwrap_or(""));
     for priority in [false, true] {
         for rule in &matching {
-            apply_decls(&mut style, &rule.declarations, density, parent.size, priority);
+            apply_decls(
+                &mut style,
+                &rule.declarations,
+                density,
+                parent.size,
+                priority,
+            );
         }
         apply_decls(&mut style, &inline, density, parent.size, priority);
     }
@@ -743,15 +657,48 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &[Rule], density: f32
 fn is_block(tag: &str) -> bool {
     matches!(
         tag,
-        "address" | "article" | "aside" | "blockquote" | "body" | "div" | "dl" | "dt"
-            | "dd" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2"
-            | "h3" | "h4" | "h5" | "h6" | "header" | "hr" | "html" | "li" | "main" | "nav"
-            | "ol" | "p" | "pre" | "section" | "table" | "tbody" | "td" | "tfoot" | "th"
-            | "thead" | "tr" | "ul"
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "body"
+            | "div"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hr"
+            | "html"
+            | "li"
+            | "main"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "table"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+            | "ul"
     )
 }
 
-#[derive(Debug,Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct Widget {
     pub start: usize,
     pub kind: String,
@@ -760,7 +707,102 @@ pub(crate) struct Widget {
     pub form: Option<usize>,
 }
 
+/// Preorder, with nesting explicitly encoded. Text leaves inherit their
+/// containing element's computed style without duplicating its box.
+#[derive(Debug, Clone)]
+pub(crate) enum Visual {
+    Text(usize, String),
+    Box {
+        depth: usize,
+        tag: String,
+        style: Style,
+        url: String,
+        label: String,
+        kind: String,
+        form: Option<usize>,
+        name: String,
+        value: String,
+        view: [f32; 4],
+        polygons: Vec<Vec<(f32, f32)>>,
+    },
+}
+
+fn paths(el: &Element, out: &mut Vec<Vec<(f32, f32)>>) {
+    if el.tag == "path" {
+        out.extend(svg::polygons(el.attr("d").unwrap_or("")));
+    }
+    for child in &el.children {
+        if let Node::Element(c) = child {
+            paths(c, out);
+        }
+    }
+}
+
+impl Visual {
+    fn element(el: &Element, depth: usize, style: &Style, base: &str, form: Option<usize>) -> Self {
+        let tag = el.tag.clone();
+        let attr = |k| el.attr(k).unwrap_or("");
+        let url = match tag.as_str() {
+            "a" => el.attr("href"),
+            "img" => el.attr("src"),
+            _ => None,
+        }
+        .filter(|u| !u.is_empty())
+        .map(|u| resolve_url(base, u))
+        .unwrap_or_default();
+        let kind = if el.attr("disabled").is_some() {
+            "disabled".to_owned()
+        } else {
+            el.attr("type")
+                .unwrap_or(if tag == "button" { "submit" } else { "text" })
+                .to_ascii_lowercase()
+        };
+        let value = if tag == "textarea" {
+            el.text()
+        } else {
+            attr("value").to_string()
+        };
+        let mut view = [0., 0., 24., 24.];
+        let mut polygons = vec![];
+        let label = match tag.as_str() {
+            "button" => collapse_text(&el.text()).trim().to_owned(),
+            "input" if matches!(kind.as_str(), "button" | "submit" | "reset") => {
+                el.attr("value").unwrap_or("Submit").into()
+            }
+            "img" => attr("alt").into(),
+            "svg" => {
+                let coords = attr("viewbox")
+                    .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                    .filter_map(|s| s.parse::<f32>().ok().filter(|n| n.is_finite()))
+                    .take(4)
+                    .collect::<Vec<_>>();
+                if coords.len() == 4 && coords[2] > 0. && coords[3] > 0. {
+                    view.copy_from_slice(&coords);
+                }
+                paths(el, &mut polygons);
+                String::new()
+            }
+            _ => attr("placeholder").into(),
+        };
+        Self::Box {
+            depth,
+            tag,
+            style: style.clone(),
+            url,
+            label,
+            kind,
+            form,
+            name: attr("name").into(),
+            value,
+            view,
+            polygons,
+        }
+    }
+}
+
 struct Builder {
+    visuals: Vec<Visual>,
+    scripting: bool,
     forms: Vec<GetForm>,
     current: Option<usize>,
     widgets: Vec<Widget>,
@@ -777,7 +819,22 @@ struct Builder {
 
 impl Builder {
     fn new() -> Self {
-        Self { forms: vec![], current: None, widgets: vec![], centered: vec![], center: false, offset: 0, text: String::new(), runs: Vec::new(), links: Vec::new(), background: None, blocks: Vec::new(), open_blocks: Vec::new() }
+        Self {
+            visuals: vec![],
+            scripting: false,
+            forms: vec![],
+            current: None,
+            widgets: vec![],
+            centered: vec![],
+            center: false,
+            offset: 0,
+            text: String::new(),
+            runs: Vec::new(),
+            links: Vec::new(),
+            background: None,
+            blocks: Vec::new(),
+            open_blocks: Vec::new(),
+        }
     }
 
     fn push(&mut self, text: &str, style: &Style) {
@@ -785,7 +842,9 @@ impl Builder {
             return;
         }
         let start = self.offset;
-        if self.center { self.centered.push(start); }
+        if self.center {
+            self.centered.push(start);
+        }
         self.text.push_str(text);
         self.offset += text.chars().count();
         let end = self.offset;
@@ -833,11 +892,15 @@ impl Builder {
         }
     }
 
-    fn finish(mut self, title: String, scripts: (usize,usize)) -> Page {
+    fn finish(mut self, title: String, scripts: (usize, usize)) -> Page {
         let raw = self.text;
         let chars: Vec<char> = raw.chars().collect();
         let start = chars.iter().take_while(|c| c.is_ascii_whitespace()).count();
-        let end = chars.iter().rev().take_while(|c| c.is_ascii_whitespace()).count();
+        let end = chars
+            .iter()
+            .rev()
+            .take_while(|c| c.is_ascii_whitespace())
+            .count();
         let total = chars.len();
         let stop = (total - end).max(start);
         let trimmed: String = chars[start..stop].iter().collect();
@@ -851,7 +914,11 @@ impl Builder {
                 if e <= s {
                     None
                 } else {
-                    Some(TextRun { start: s, end: e, ..r })
+                    Some(TextRun {
+                        start: s,
+                        end: e,
+                        ..r
+                    })
                 }
             })
             .collect();
@@ -861,10 +928,16 @@ impl Builder {
             .filter_map(|(s, e, url)| {
                 let s = shift(s);
                 let e = shift(e);
-                if e > s { Some((s, e, url)) } else { None }
+                if e > s {
+                    Some((s, e, url))
+                } else {
+                    None
+                }
             })
             .collect();
-        for w in &mut self.widgets { w.start = shift(w.start); }
+        for w in &mut self.widgets {
+            w.start = shift(w.start);
+        }
         let centered = self.centered.into_iter().map(shift).collect();
         let blocks = self
             .blocks
@@ -872,11 +945,28 @@ impl Builder {
             .filter_map(|(s, e, style)| {
                 let s = shift(s);
                 let e = shift(e);
-                if e > s { Some((s, e, style)) } else { None }
+                if e > s {
+                    Some((s, e, style))
+                } else {
+                    None
+                }
             })
             .collect();
-        Page { effects:ScriptEffects::default(), scripts, script_log: vec![], title, text: trimmed, runs, links, forms: self.forms, widgets: self.widgets,
-            centered, blocks, background: self.background }
+        Page {
+            visuals: self.visuals,
+            effects: ScriptEffects::default(),
+            scripts,
+            script_log: vec![],
+            title,
+            text: trimmed,
+            runs,
+            links,
+            forms: self.forms,
+            widgets: self.widgets,
+            centered,
+            blocks,
+            background: self.background,
+        }
     }
 }
 
@@ -890,7 +980,10 @@ fn render_node<'a>(
     density: f32,
 ) {
     match node {
-        Node::Text(text) => builder.push_text(text, parent),
+        Node::Text(text) => {
+            builder.visuals.push(Visual::Text(path.len(), text.clone()));
+            builder.push_text(text, parent)
+        }
         Node::Element(el) => {
             if el.tag == "#document" {
                 for child in &el.children {
@@ -898,7 +991,16 @@ fn render_node<'a>(
                 }
                 return;
             }
-            if matches!(el.tag.as_str(), "script" | "style" | "title" | "head") {
+            if matches!(
+                el.tag.as_str(),
+                "script" | "style" | "title" | "head" | "meta" | "link" | "template" | "base"
+            ) || builder.scripting && el.tag == "noscript"
+                || el.attr("hidden").is_some()
+                || el.tag == "input"
+                    && el
+                        .attr("type")
+                        .is_some_and(|s| s.eq_ignore_ascii_case("hidden"))
+            {
                 return;
             }
             path.push(el);
@@ -912,13 +1014,21 @@ fn render_node<'a>(
                     builder.background = Some(bg);
                 }
             }
-            let previous = (builder.current,builder.center);
+            let previous = (builder.current, builder.center);
             if el.tag == "form" {
                 builder.current = Some(builder.forms.len());
                 builder.forms.push(GetForm::new(el, base));
             }
+            builder.visuals.push(Visual::element(
+                el,
+                path.len() - 1,
+                &style,
+                base,
+                builder.current,
+            ));
             builder.center |= el.tag == "center" || el.attr("align") == Some("center");
             match el.tag.as_str() {
+                "svg" => {}
                 "br" => builder.newline(),
                 "hr" => builder.blank(),
                 "input" | "button" | "textarea" => {
@@ -931,22 +1041,46 @@ fn render_node<'a>(
                         let label = match kind.as_str() {
                             "submit" if el.tag == "button" => content.as_str(),
                             "submit" | "button" | "reset" => el.attr("value").unwrap_or("Submit"),
-                            _ => el.attr("placeholder").or_else(|| el.attr("aria-label"))
-                                .or_else(|| el.attr("title")).unwrap_or(name),
+                            _ => el
+                                .attr("placeholder")
+                                .or_else(|| el.attr("aria-label"))
+                                .or_else(|| el.attr("title"))
+                                .unwrap_or(name),
                         };
-                        if el.attr("disabled").is_none() && matches!(kind.as_str(),"text"|"search"|"submit") {
-                            builder.widgets.push(Widget { start: builder.offset, kind, name: name.into(),
-                                value: if el.tag=="textarea" {content.clone()} else {value.into()}, form: builder.current });
+                        if el.attr("disabled").is_none()
+                            && matches!(kind.as_str(), "text" | "search" | "submit")
+                        {
+                            builder.widgets.push(Widget {
+                                start: builder.offset,
+                                kind,
+                                name: name.into(),
+                                value: if el.tag == "textarea" {
+                                    content.clone()
+                                } else {
+                                    value.into()
+                                },
+                                form: builder.current,
+                            });
                         }
                         builder.push_text(&format!("[ {label} ] "), &style);
                     }
                 }
                 "img" => {
                     if let Some(src) = el.attr("src") {
-                        builder.widgets.push(Widget {start: builder.offset, kind:"image".into(),
-                            name:String::new(),value:resolve_url(base,src),form:None});
+                        builder.widgets.push(Widget {
+                            start: builder.offset,
+                            kind: "image".into(),
+                            name: String::new(),
+                            value: resolve_url(base, src),
+                            form: None,
+                        });
                     }
-                    builder.push(el.attr("alt").filter(|s| !s.is_empty()).unwrap_or("\u{fffc}"), &style);
+                    builder.push(
+                        el.attr("alt")
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("\u{fffc}"),
+                        &style,
+                    );
                 }
                 "a" => {
                     let href = el
@@ -974,7 +1108,14 @@ fn render_node<'a>(
                     }
                 }
                 _ => {
-                    let block = is_block(&el.tag) || matches!(el.tag.as_str(),"center"|"form"|"tr");
+                    let block = matches!(
+                        style.display,
+                        Display::Block
+                            | Display::Flex
+                            | Display::Table
+                            | Display::Row
+                            | Display::Cell
+                    );
                     if block {
                         builder.open_blocks.push((builder.offset, style.clone()));
                         builder.blank();
@@ -990,30 +1131,267 @@ fn render_node<'a>(
                     }
                 }
             }
-            (builder.current,builder.center) = previous;
+            (builder.current, builder.center) = previous;
             path.pop();
         }
     }
 }
 
-fn collect_css(root: &Node, out: &mut Vec<String>) {
+struct CssSource {
+    text: String,
+    base: String,
+}
+
+fn collect_css(
+    root: &Node,
+    base: &str,
+    out: &mut Vec<CssSource>,
+    seen: &mut Vec<String>,
+    depth: usize,
+) {
     match root {
         Node::Text(_) => {}
         Node::Element(el) => {
             if el.tag.eq_ignore_ascii_case("style") {
-                out.push(el.text());
+                let text = el.text();
+                css_imports(&text, base, out, seen, depth);
+                out.push(CssSource {
+                    text,
+                    base: base.to_string(),
+                });
             } else if el.tag.eq_ignore_ascii_case("link") {
                 let rel = el.attr("rel").unwrap_or("").to_ascii_lowercase();
                 if rel.split_whitespace().any(|r| r == "stylesheet") {
-                    // External stylesheets are intentionally deferred; the
-                    // text still renders without their layout rules.
+                    if let Some(href) = el.attr("href") {
+                        let url = resolve_url(base, href);
+                        fetch_css(&url, out, seen, depth);
+                    }
                 }
             }
             for child in &el.children {
-                collect_css(child, out);
+                collect_css(child, base, out, seen, depth);
             }
         }
     }
+}
+
+fn extract_css_url(head: &str) -> Option<String> {
+    let head = head.trim();
+    if let Some(pos) = head.find("url(") {
+        let rest = head[pos + 4..].trim_start();
+        let (quote, rest) = if let Some(r) = rest.strip_prefix('"') {
+            ('"', r)
+        } else if let Some(r) = rest.strip_prefix('\'') {
+            ('\'', r)
+        } else {
+            ('\0', rest)
+        };
+        let end = rest
+            .find(if quote == '\0' { ')' } else { quote })
+            .unwrap_or(rest.len());
+        let value = &rest[..end];
+        let value = value.replace("\\\"", "\"").replace("\\'", "'");
+        return Some(value);
+    }
+    let token = head.split_whitespace().next()?;
+    Some(
+        token
+            .trim_matches(|c| matches!(c, ';' | ',' | ')' | '"' | '\''))
+            .to_string(),
+    )
+}
+
+fn css_imports(
+    css: &str,
+    base: &str,
+    out: &mut Vec<CssSource>,
+    seen: &mut Vec<String>,
+    depth: usize,
+) {
+    let mut rest = css;
+    while let Some(pos) = rest.find("@import") {
+        let after = &rest[pos + 7..];
+        let Some(semi) = after.find(';') else { break };
+        let head = &after[..semi];
+        if let Some(url) = extract_css_url(head) {
+            let resolved = resolve_url(base, &url);
+            fetch_css(&resolved, out, seen, depth);
+        }
+        rest = &after[semi..];
+    }
+}
+
+fn fetch_css(url: &str, out: &mut Vec<CssSource>, seen: &mut Vec<String>, depth: usize) {
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || url.chars().any(|c| c.is_control() || c == '\\')
+        || seen.len() >= 16
+        || seen.iter().any(|u| u == url)
+        || depth > 4
+    {
+        return;
+    }
+    seen.push(url.to_string());
+    let response = match crate::android::http_request("GET", url, &[], b"", true, 5000, 15000) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let ok = response.status == 200
+        || response.status == 203
+        || response.status == 204
+        || response.status == 206;
+    if !ok {
+        return;
+    }
+    let css_type = response
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    if css_type.contains("text/html") || css_type.contains("application/json") {
+        return;
+    }
+    let text = String::from_utf8_lossy(&response.body).into_owned();
+    if text.len() > 1_500_000 {
+        return;
+    }
+    if depth < 4 {
+        css_imports(&text, url, out, seen, depth + 1);
+    }
+    out.push(CssSource {
+        text,
+        base: url.to_string(),
+    });
+}
+
+fn strip_css_imports(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(pos) = rest.find("@import") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 7..];
+        let Some(semi) = after.find(';') else {
+            out.push_str(after);
+            return out;
+        };
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn root_variables(sources: &[CssSource], viewport: (f32, f32)) -> Vec<(String, String)> {
+    let mut vars = Vec::new();
+    for source in sources {
+        for rule in css_selectors::stylesheet(&strip_css_imports(&source.text), viewport) {
+            let root = rule
+                .selector
+                .iter()
+                .any(|part| part.contains(":root") || part == "html");
+            if !root {
+                continue;
+            }
+            for (key, value, _) in &rule.declarations {
+                if let Some(name) = key.strip_prefix("--") {
+                    if !name.is_empty() {
+                        vars.push((name.to_string(), value.clone()));
+                    }
+                }
+            }
+        }
+    }
+    vars
+}
+
+fn matching_paren(input: &str, open: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut depth = 1usize;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            b'\'' | b'"' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn resolve_variables(input: &str, vars: &[(String, String)]) -> String {
+    resolve_bounded(input, vars, 0, &mut 16384)
+}
+
+fn resolve_bounded(
+    input: &str,
+    vars: &[(String, String)],
+    level: usize,
+    budget: &mut usize,
+) -> String {
+    if level > 16 || *budget == 0 {
+        return String::new();
+    }
+    *budget -= 1;
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("var(") {
+        out.push_str(&rest[..pos]);
+        let open = pos + 3;
+        let Some(close) = matching_paren(rest, open + 1) else {
+            out.push_str("var(");
+            rest = &rest[pos + 4..];
+            continue;
+        };
+        let inner = &rest[open + 1..close];
+        let mut depth = 0usize;
+        let mut split = None;
+        for (i, ch) in inner.char_indices() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 && split.is_none() => {
+                    split = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let (name, fallback) = match split {
+            Some(i) => (&inner[..i], Some(&inner[i + 1..])),
+            None => (inner, None),
+        };
+        let name = name.trim();
+        let lookup = name.strip_prefix("--").unwrap_or(name);
+        let value = vars
+            .iter()
+            .rev()
+            .find(|(k, _)| k == lookup)
+            .map(|(_, v)| v.as_str())
+            .or(fallback)
+            .unwrap_or("");
+        out.push_str(&resolve_bounded(value, vars, level + 1, budget));
+        if out.len() > 4_000_000 {
+            return String::new();
+        }
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn find_tag_text(root: &Node, tag: &str) -> Option<String> {
@@ -1032,25 +1410,41 @@ fn find_tag_text(root: &Node, tag: &str) -> Option<String> {
         }
     }
 }
-#[derive(Clone,Debug,Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ScriptEffects {
-    pub navigation:Option<String>,
-    pub cookies:Vec<String>,
+    pub navigation: Option<String>,
+    pub cookies: Vec<String>,
 }
 
-fn same_origin_url(base:&str,href:&str)->Option<String>{
-    if href.len()>8192 || href.contains('\\') || href.chars().any(|c|c.is_control()||c.is_whitespace()) {return None;}
-    let host=base.strip_prefix("https://")?.split(['/', '?', '#']).next()?;
-    if host.is_empty() || !host.bytes().all(|b|b.is_ascii_alphanumeric()||b".-:".contains(&b)) {return None;}
-    let target=resolve_url(base,href);
-    if !target.starts_with(&format!("https://{host}/")){return None;}
+fn same_origin_url(base: &str, href: &str) -> Option<String> {
+    if href.len() > 8192
+        || href.contains('\\')
+        || href.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let host = base
+        .strip_prefix("https://")?
+        .split(['/', '?', '#'])
+        .next()?;
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
+    {
+        return None;
+    }
+    let target = resolve_url(base, href);
+    if !target.starts_with(&format!("https://{host}/")) {
+        return None;
+    }
     Some(target.split('#').next()?.to_string())
 }
 
 fn resolve_url(base: &str, href: &str) -> String {
     let href = href.trim();
     if href.starts_with('?') {
-        return format!("{}{}",base.split(['?', '#']).next().unwrap_or(base),href);
+        return format!("{}{}", base.split(['?', '#']).next().unwrap_or(base), href);
     }
     if href.is_empty()
         || href.starts_with('#')
@@ -1076,12 +1470,15 @@ fn resolve_url(base: &str, href: &str) -> String {
         None => (rest, "/"),
     };
     if href.starts_with("//") {
-        return format!("{}{}", &base[..scheme_end+1], href);
+        return format!("{}{}", &base[..scheme_end + 1], href);
     }
     if href.starts_with('/') {
         return format!("{}{}{}", &base[..scheme_end + 3], origin, href);
     }
-    let dir = path.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_else(|| "/".to_string());
+    let dir = path
+        .rsplit_once('/')
+        .map(|(d, _)| format!("{d}/"))
+        .unwrap_or_else(|| "/".to_string());
     let combined = format!("{dir}{href}");
     let normalized = normalize_relative_path(&combined);
     format!("{}{}{}", &base[..scheme_end + 3], origin, normalized)
@@ -1105,43 +1502,6 @@ fn normalize_relative_path(path: &str) -> String {
         joined
     }
 }
-fn parse_stylesheet(css: &str) -> Vec<Rule> {
-    let mut rules = Vec::new();
-    let mut clean = String::new();
-    let mut tail = css;
-    while let Some((before, comment)) = tail.split_once("/*") {
-        clean.push_str(before);
-        tail = comment.split_once("*/").map_or("", |(_, after)| after);
-    }
-    clean.push_str(tail);
-    let mut rest = clean.as_str();
-    while let Some(open) = rest.find('{') {
-        let selector = rest[..open].trim();
-        let Some(end) = find_close_brace(rest, open) else { break };
-        let body = &rest[open + 1..end];
-        if selector.starts_with('@') {
-            rest = &rest[end + 1..];
-            continue;
-        }
-        for part in selector.split(',') {
-            let selector = part.trim();
-            if selector.is_empty() {
-                continue;
-            }
-            let parts: Vec<String> = selector.replace('>', " > ").split_whitespace().map(str::to_owned).collect();
-            let types = parts.iter().filter(|p| !p.starts_with(['#', '.', '*', '>'])).count();
-            rules.push(Rule {
-                selector: parts,
-                declarations: parse_decls(body),
-                specificity: (selector.matches('#').count() as u32, selector.matches('.').count() as u32, types as u32),
-            });
-        }
-        rest = &rest[end + 1..];
-    }
-    rules.sort_by_key(|r| r.specificity);
-    rules
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct GetForm {
     pub action: String,
@@ -1155,7 +1515,9 @@ fn encode_field(value: &str) -> String {
     for b in value.bytes() {
         match b {
             b' ' => out.push('+'),
-            b'*' | b'-' | b'.' | b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => out.push(b as char),
+            b'*' | b'-' | b'.' | b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => {
+                out.push(b as char)
+            }
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -1165,61 +1527,129 @@ fn encode_field(value: &str) -> String {
 impl GetForm {
     fn new(el: &Element, base: &str) -> Self {
         let action = el.attr("action").filter(|v| !v.is_empty()).unwrap_or(base);
-        let post = el.attr("method").is_some_and(|s| s.eq_ignore_ascii_case("post"));
-        let mut form = Self { action: resolve_url(base, action), post, fields: vec![], query: String::new() };
+        let post = el
+            .attr("method")
+            .is_some_and(|s| s.eq_ignore_ascii_case("post"));
+        let mut form = Self {
+            action: resolve_url(base, action),
+            post,
+            fields: vec![],
+            query: String::new(),
+        };
         form.controls(el);
         form
     }
 
     pub fn submit(&self, input: &str) -> String {
-        let params = self.fields.iter().map(|(key, value)| {
-            let value = if key == &self.query { input } else { value };
-            format!("{}={}", encode_field(key), encode_field(value))
-        }).collect::<Vec<_>>().join("&");
-        format!("{}?{params}", self.action.split(['?', '#']).next().unwrap_or(""))
+        let params = self
+            .fields
+            .iter()
+            .map(|(key, value)| {
+                let value = if key == &self.query { input } else { value };
+                format!("{}={}", encode_field(key), encode_field(value))
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        format!(
+            "{}?{params}",
+            self.action.split(['?', '#']).next().unwrap_or("")
+        )
     }
 
     fn controls(&mut self, el: &Element) {
-        if let Some(name) = el.attr("name").filter(|n| !n.is_empty() && el.attr("disabled").is_none()) {
+        if let Some(name) = el
+            .attr("name")
+            .filter(|n| !n.is_empty() && el.attr("disabled").is_none())
+        {
             let kind = el.attr("type").unwrap_or("text").to_ascii_lowercase();
             if el.tag == "input" && kind == "hidden" {
-                self.fields.push((name.into(), el.attr("value").unwrap_or("").into()));
-            } else if self.query.is_empty() && (el.tag == "textarea" ||
-                el.tag == "input" && matches!(kind.as_str(), "text" | "search")) {
+                self.fields
+                    .push((name.into(), el.attr("value").unwrap_or("").into()));
+            } else if self.query.is_empty()
+                && (el.tag == "textarea"
+                    || el.tag == "input" && matches!(kind.as_str(), "text" | "search"))
+            {
                 self.query = name.into();
                 self.fields.push((name.into(), String::new()));
             }
         }
         for child in &el.children {
-            if let Node::Element(e) = child { self.controls(e); }
+            if let Node::Element(e) = child {
+                self.controls(e);
+            }
         }
     }
 }
 
-pub(crate) fn render_html(html: &str, base: &str, _width: i32, density: f32) -> Page {
-    render_with_scripts(html, base, density, false)
+pub(crate) fn render_html(html: &str, base: &str, width: i32, density: f32) -> Page {
+    render_viewport(
+        html,
+        base,
+        density,
+        false,
+        (if width > 1 { width as f32 } else { 1100. }, 680.),
+    )
 }
 
 pub(crate) fn render_with_scripts(html: &str, base: &str, density: f32, enabled: bool) -> Page {
+    render_viewport(html, base, density, enabled, (1100., 680.))
+}
+
+pub(crate) fn render_viewport(
+    html: &str,
+    base: &str,
+    density: f32,
+    enabled: bool,
+    viewport: (f32, f32),
+) -> Page {
     let mut root = Node::Element(parse_document(html));
     let mut title = find_tag_text(&root, "title").unwrap_or_default();
     let mut log = Vec::new();
-    let mut effects=ScriptEffects::default();
-    let scripts = if enabled { js::run(&mut root, &mut title, &mut log,base,&mut effects) } else { (0,0) };
-    let mut css = Vec::new();
-    collect_css(&root, &mut css);
-    let rules = parse_stylesheet(&css.join("\n"));
+    let mut effects = ScriptEffects::default();
+    let scripts = if enabled {
+        js::run(&mut root, &mut title, &mut log, base, &mut effects)
+    } else {
+        (0, 0)
+    };
+    let mut sources = Vec::new();
+    let mut seen = Vec::new();
+    collect_css(&root, base, &mut sources, &mut seen, 0);
+    let vars = root_variables(&sources, viewport);
+    let css: String = sources
+        .iter()
+        .map(|source| resolve_variables(&source.text, &vars))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let rules = css_selectors::stylesheet(&strip_css_imports(&css), viewport);
     let mut builder = Builder::new();
-    render_node(&root, &mut Vec::new(), &mut builder, &Style::default(), &rules, base, density);
-    let mut page=builder.finish(title, scripts);
-    page.effects=effects;
-    page.script_log=log;
+    builder.scripting = enabled;
+    render_node(
+        &root,
+        &mut Vec::new(),
+        &mut builder,
+        &Style {
+            viewport,
+            ..Style::default()
+        },
+        &rules,
+        base,
+        density,
+    );
+    let mut page = builder.finish(title, scripts);
+    page.effects = effects;
+    page.script_log = log;
     page
 }
 
 pub(crate) fn empty_page(title: &str) -> Page {
     Page {
-        effects:ScriptEffects::default(), scripts: (0,0), script_log: vec![], forms: vec![], widgets: vec![], centered: vec![],
+        visuals: vec![],
+        effects: ScriptEffects::default(),
+        scripts: (0, 0),
+        script_log: vec![],
+        forms: vec![],
+        widgets: vec![],
+        centered: vec![],
         blocks: vec![],
         title: title.to_string(),
         text: String::new(),
@@ -1243,7 +1673,7 @@ pub(crate) fn load_page(url: &str, density: f32, enabled: bool) -> Result<Page, 
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(format!("esquema no soportado: {url}"));
     }
-    load_session(url,density,enabled,&mut Session::default())
+    load_session(url, density, enabled, &mut Session::default())
 }
 
 pub(crate) fn load_session(
@@ -1308,21 +1738,32 @@ pub(crate) fn decode_html(bytes: &[u8], mime: &str) -> String {
     if let Some(body) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
         return String::from_utf8_lossy(body).into_owned();
     }
-    let latin = mime.split(';').skip(1).filter_map(|s| s.split_once('=')).any(|(k,v)|
-        k.trim().eq_ignore_ascii_case("charset") &&
-        matches!(v.trim().trim_matches('"').to_ascii_lowercase().as_str(),
-            "iso-8859-1" | "latin1" | "windows-1252"));
-    if !latin { return String::from_utf8_lossy(bytes).into_owned(); }
+    let latin = mime
+        .split(';')
+        .skip(1)
+        .filter_map(|s| s.split_once('='))
+        .any(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("charset")
+                && matches!(
+                    v.trim().trim_matches('"').to_ascii_lowercase().as_str(),
+                    "iso-8859-1" | "latin1" | "windows-1252"
+                )
+        });
+    if !latin {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
     const C1: [u16; 32] = [
-        0x20ac,129,0x201a,0x192,0x201e,0x2026,0x2020,0x2021,
-        0x2c6,0x2030,0x160,0x2039,0x152,141,0x17d,143,
-        144,0x2018,0x2019,0x201c,0x201d,0x2022,0x2013,0x2014,
-        0x2dc,0x2122,0x161,0x203a,0x153,157,0x17e,0x178,
+        0x20ac, 129, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039,
+        0x152, 141, 0x17d, 143, 144, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc,
+        0x2122, 0x161, 0x203a, 0x153, 157, 0x17e, 0x178,
     ];
-    bytes.iter().map(|&b| match b {
-        128..=159 => char::from_u32(C1[(b - 128) as usize] as u32).unwrap(),
-        _ => b as char,
-    }).collect()
+    bytes
+        .iter()
+        .map(|&b| match b {
+            128..=159 => char::from_u32(C1[(b - 128) as usize] as u32).unwrap(),
+            _ => b as char,
+        })
+        .collect()
 }
 
 fn percent_decode(input: &str) -> String {
@@ -1331,7 +1772,10 @@ fn percent_decode(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Some(b) = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+            if let Some(b) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            {
                 out.push(b);
                 i += 3;
                 continue;
@@ -1348,6 +1792,108 @@ mod tests {
     use super::*;
 
     #[test]
+    fn visual_tree_retains_styles_geometry_and_form_labels() {
+        let html = r#"<style>@media screen and (min-width:800px){nav{display:flex;gap:8px;align-items:center}}
+            a[href]{font:bold 14px/21px sans-serif;padding:4px 8px 6px;border-radius:20px}
+            input[type=submit]{width:75%;color:hsl(120,100%,50%)}</style>
+            <nav><a href="/news">News</a></nav><form><input type=hidden name=flag value=yes>
+            <input type=submit value="Send" name=go></form>"#;
+        let page = render_html(html, "https://a.test/", 920, 1.);
+        let boxes: Vec<_> = page
+            .visuals
+            .iter()
+            .filter_map(|v| match v {
+                Visual::Box {
+                    style, tag, label, ..
+                } => Some((style, tag.as_str(), label.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(boxes.len(), 4);
+        assert_eq!(boxes[0].0.display, Display::Flex);
+        assert_eq!(boxes[0].0.layout.gap, 8.);
+        let a = boxes[1].0;
+        assert_eq!(a.layout.line, Some(21.));
+        assert_eq!(a.size, 14.);
+        assert!(a.bold);
+        assert_eq!(a.padding, [4., 8., 6., 8.]);
+        assert_eq!(boxes[3].0.layout.width_pct, Some(75.));
+        assert_eq!(boxes[3].0.color, 0xff00ff00);
+        assert_eq!(boxes[3].2, "Send");
+        assert_eq!(
+            resolve_variables("var(--a)", &[("a".into(), "var(--a)".into())]),
+            ""
+        );
+    }
+
+    #[test]
+    fn resolves_css_variables_in_css_text() {
+        let sources = vec![CssSource {
+            text: ":root{--brand:#123456;--gap:8px} p{color:var(--brand);margin-bottom:var(--gap)}"
+                .to_string(),
+            base: "http://example.com/".to_string(),
+        }];
+        let vars = root_variables(&sources, (1100., 680.));
+        assert_eq!(vars.len(), 2);
+        assert_eq!(
+            resolve_variables("p{color:var(--brand)}", &vars),
+            "p{color:#123456}"
+        );
+    }
+
+    #[test]
+    fn loads_external_stylesheets_and_variables() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let request = String::from_utf8_lossy(&buf);
+                let path = request.split_whitespace().nth(1).unwrap_or("/");
+                let (content_type, body) = if path.starts_with("/base.css") {
+                    ("text/css", ":root{--brand:#123456;--gap:8px}")
+                } else if path.starts_with("/style.css") {
+                    ("text/css", "@import url('/base.css'); .box{background:var(--brand);color:#ffffff;width:100px;height:20px} p{color:var(--brand);margin-bottom:var(--gap)}")
+                } else {
+                    ("text/html", "ignored")
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let html = "<html><head><title>CSS</title>\
+            <link rel=\"stylesheet\" href=\"/style.css\"></head>\
+            <body><div class=\"box\">Box</div><p>Hello</p></body></html>";
+        let page = render_html(html, &format!("http://{addr}/"), 0, 1.0);
+        assert!(page.text.contains("Box"), "text: {:?}", page.text);
+        assert!(page.text.contains("Hello"), "text: {:?}", page.text);
+        assert!(
+            page.runs.iter().any(|r| r.color == Some(0xff123456)),
+            "CSS variables should resolve: {:?}",
+            page.runs
+        );
+        assert!(
+            page.blocks
+                .iter()
+                .any(|(_, _, bg)| bg.background == Some(0xff123456)),
+            "external stylesheet background should apply: {:?}",
+            page.blocks
+        );
+    }
+
+    #[test]
     fn renders_text_links_and_headings() {
         let page = render_html(
             "<html><head><title>Test</title><style>a{color:red}</style></head>\
@@ -1360,9 +1906,18 @@ mod tests {
         assert!(page.text.contains("Hi"), "text: {:?}", page.text);
         assert!(page.text.contains("Hello"), "text: {:?}", page.text);
         assert!(page.text.contains("link"), "text: {:?}", page.text);
-        assert!(page.links.iter().any(|(_, _, href)| href == "http://example.com/x"));
-        assert!(page.runs.iter().any(|r| r.underline), "link should be underlined");
-        assert!(page.runs.iter().any(|r| r.color == Some(0xffff0000)), "CSS color should apply");
+        assert!(page
+            .links
+            .iter()
+            .any(|(_, _, href)| href == "http://example.com/x"));
+        assert!(
+            page.runs.iter().any(|r| r.underline),
+            "link should be underlined"
+        );
+        assert!(
+            page.runs.iter().any(|r| r.color == Some(0xffff0000)),
+            "CSS color should apply"
+        );
     }
 
     #[test]
@@ -1375,22 +1930,40 @@ mod tests {
             1.0,
         );
         assert!(page.text.contains("Hello"));
-        assert!(!page.text.contains("alert"), "script executed/leaked: {:?}", page.text);
+        assert!(
+            !page.text.contains("alert"),
+            "script executed/leaked: {:?}",
+            page.text
+        );
     }
 
     #[test]
     fn unclosed_tags_are_tolerated() {
-        let page = render_html("<body><p>One<p>Two<a href=/y>Three", "http://example.com/", 0, 1.0);
+        let page = render_html(
+            "<body><p>One<p>Two<a href=/y>Three",
+            "http://example.com/",
+            0,
+            1.0,
+        );
         assert!(page.text.contains("One"));
         assert!(page.text.contains("Two"));
         assert!(page.text.contains("Three"));
-        assert!(page.links.iter().any(|(_, _, h)| h == "http://example.com/y"));
+        assert!(page
+            .links
+            .iter()
+            .any(|(_, _, h)| h == "http://example.com/y"));
     }
 
     #[test]
     fn relative_urls_resolve() {
-        assert_eq!(resolve_url("http://example.com/a/b", "c"), "http://example.com/a/c");
-        assert_eq!(resolve_url("http://example.com/a/b", "/c"), "http://example.com/c");
+        assert_eq!(
+            resolve_url("http://example.com/a/b", "c"),
+            "http://example.com/a/c"
+        );
+        assert_eq!(
+            resolve_url("http://example.com/a/b", "/c"),
+            "http://example.com/c"
+        );
         assert_eq!(resolve_url("http://example.com/a/b", "#x"), "#x");
     }
 
@@ -1412,11 +1985,16 @@ mod tests {
 
     #[test]
     fn cascade_and_ancestors() {
-        let page = render_html("<style>/* theme */ #my-id{color:#abc} p{color:red}
+        let page = render_html(
+            "<style>/* theme */ #my-id{color:#abc} p{color:red}
             main > p{display:none} main .box_1 > p.x{font-weight:bold}
             .x{color:#1234 !IMPORTANT}</style>
             <main><p>hidden</p><div class=box_1><p class=x style='color:green'>A</p>
-            <p id=my-id>B</p></div></main>", "", 0, 1.);
+            <p id=my-id>B</p></div></main>",
+            "",
+            0,
+            1.,
+        );
         assert_eq!(page.text, "A\n\nB");
         assert!(page.runs[0].bold);
         assert_eq!(page.runs[0].color, Some(0x44112233));
@@ -1427,10 +2005,16 @@ mod tests {
 
     #[test]
     fn search_form_and_http_charset() {
-        assert_eq!(decode_html(b"sesi\xf3n \x80", "text/html; charset=ISO-8859-1"), "sesi\u{f3}n \u{20ac}");
+        assert_eq!(
+            decode_html(b"sesi\xf3n \x80", "text/html; charset=ISO-8859-1"),
+            "sesi\u{f3}n \u{20ac}"
+        );
         let page = render_html("<form action='/find'><input type=hidden name=x value='a&amp;b'><input name=q title=Search><input type=submit value=Go></form>", "https://example.org/", 0, 1.);
         assert_eq!(page.text, "[ Search ] [ Go ]");
-        assert_eq!(page.forms[0].submit("a + b"), "https://example.org/find?x=a%26b&q=a+%2B+b");
+        assert_eq!(
+            page.forms[0].submit("a + b"),
+            "https://example.org/find?x=a%26b&q=a+%2B+b"
+        );
     }
 
     #[test]
@@ -1465,12 +2049,12 @@ mod tests {
     #[test]
     fn graphical_controls_follow_trimmed_runs() {
         let html = "<center><img src='/icon.png' alt='logo'><form action='/save' method=post><input type=hidden name=k value=1><button>Choose</button></form></center>";
-        let page = render_html(html,"https://example.org/",0,1.);
-        assert_eq!(page.widgets[0].value,"https://example.org/icon.png");
-        assert_eq!(page.widgets[1].form,Some(0));
+        let page = render_html(html, "https://example.org/", 0, 1.);
+        assert_eq!(page.widgets[0].value, "https://example.org/icon.png");
+        assert_eq!(page.widgets[1].form, Some(0));
         assert!(page.forms[0].post);
-        assert_eq!(page.forms[0].fields[0].0,"k");
-        assert_eq!(page.centered,vec![0,6]);
-        assert_eq!(page.widgets[1].start,page.runs[1].start);
+        assert_eq!(page.forms[0].fields[0].0, "k");
+        assert_eq!(page.centered, vec![0, 6]);
+        assert_eq!(page.widgets[1].start, page.runs[1].start);
     }
 }
