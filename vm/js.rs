@@ -7,12 +7,16 @@ use std::collections::HashMap;
 enum Value {
     Text(String),
     Number(f64),
+    Object(usize),
+    Undefined,
 }
 
 impl Value {
     fn string(self) -> String {
         match self {
             Self::Text(s) => s,
+            Self::Object(_) => "[object Object]".into(),
+            Self::Undefined => "undefined".into(),
             Self::Number(n) => n.to_string(),
         }
     }
@@ -20,6 +24,7 @@ impl Value {
 
 enum Target {
     Variable(String),
+    Property(usize, String),
     Title,
     Element(String, String),
 }
@@ -30,6 +35,7 @@ struct Parser<'a> {
     depth: usize,
     functions: HashMap<String, (Vec<String>, &'a str)>,
     calls: usize,
+    objects: Vec<HashMap<String, Value>>,
 }
 
 impl<'a> Parser<'a> {
@@ -141,6 +147,31 @@ impl<'a> Parser<'a> {
         Some(s[..n].into())
     }
 
+    fn literal(&mut self, vars: &HashMap<String, Value>) -> Option<Value> {
+        if self.depth >= 16 || self.objects.len() >= 1024 {
+            return None;
+        }
+        self.depth += 1;
+        let mut fields = HashMap::new();
+        while !self.eat("}") {
+            let name = if self.rest.starts_with(['\'', '"']) {
+                self.atom(vars)?.string()
+            } else {
+                self.word()?
+            };
+            self.require(":")?;
+            fields.insert(name, self.expression(vars)?);
+            if self.eat("}") {
+                break;
+            }
+            self.require(",")?;
+        }
+        self.depth -= 1;
+        let index = self.objects.len();
+        self.objects.push(fields);
+        Some(Value::Object(index))
+    }
+
     fn atom(&mut self, vars: &HashMap<String, Value>) -> Option<Value> {
         self.rest = self.rest.trim_start();
         if self.eat("(") {
@@ -151,6 +182,9 @@ impl<'a> Parser<'a> {
             let v = self.expression(vars)?;
             self.depth -= 1;
             return self.eat(")").then_some(v);
+        }
+        if self.eat("{") {
+            return self.literal(vars);
         }
         let first = self.rest.chars().next()?;
         if first.is_ascii_digit() || matches!(first, '-' | '.') {
@@ -189,7 +223,18 @@ impl<'a> Parser<'a> {
         if self.eat("(") {
             return self.call(&name, vars);
         }
-        vars.get(&name).cloned()
+        let mut value = vars.get(&name)?.clone();
+        while self.eat(".") {
+            let Value::Object(id) = value else {
+                return None;
+            };
+            let key = self.word()?;
+            value = self.objects[id]
+                .get(&key)
+                .cloned()
+                .unwrap_or(Value::Undefined);
+        }
+        Some(value)
     }
 
     fn product(&mut self, vars: &HashMap<String, Value>) -> Option<Value> {
@@ -241,6 +286,18 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        while self.eat("||") {
+            let fallback = self.product(vars)?;
+            let empty = match &value {
+                Value::Undefined => true,
+                Value::Number(n) => *n == 0. || n.is_nan(),
+                Value::Text(s) => s.is_empty(),
+                Value::Object(_) => false,
+            };
+            if empty {
+                value = fallback;
+            }
+        }
         self.budget = self.budget.checked_sub(value.clone().string().len())?;
         Some(value)
     }
@@ -250,12 +307,26 @@ impl<'a> Parser<'a> {
         if matches!(first.as_str(), "let" | "const" | "var") {
             return Some(Target::Variable(self.word()?));
         }
-        if vars.contains_key(&first) {
-            return Some(Target::Variable(first));
-        }
-        if first == "window" && self.eat(".") && self.eat("document") {
+        if let Some(value) = vars.get(&first) {
             if !self.eat(".") {
+                return Some(Target::Variable(first));
+            }
+            let Value::Object(mut id) = *value else {
                 return None;
+            };
+            loop {
+                let key = self.word()?;
+                if id == 0 && key == "document" {
+                    self.require(".")?;
+                    break;
+                }
+                if !self.eat(".") {
+                    return Some(Target::Property(id, key));
+                }
+                let Value::Object(next) = self.objects[id].get(&key)? else {
+                    return None;
+                };
+                id = *next;
             }
         } else if first != "document" || !self.eat(".") {
             return None;
@@ -294,7 +365,7 @@ impl<'a> Parser<'a> {
     }
 
     fn program(&mut self) -> Option<Vec<(Target, String)>> {
-        let mut vars = HashMap::new();
+        let mut vars = HashMap::from([("window".into(), Value::Object(0))]);
         let mut writes = Vec::new();
         let mut listeners = Vec::new();
         let mut constants = std::collections::HashSet::new();
@@ -346,13 +417,16 @@ impl<'a> Parser<'a> {
             }
             match target {
                 Target::Variable(name) => {
-                    if constants.contains(&name) {
+                    if name == "window" || constants.contains(&name) {
                         return None;
                     }
                     if is_const {
                         constants.insert(name.clone());
                     }
                     vars.insert(name, value);
+                }
+                Target::Property(id, key) => {
+                    self.objects[id].insert(key, value);
                 }
                 _ => writes.push((target, value.string())),
             }
@@ -365,7 +439,9 @@ impl<'a> Parser<'a> {
             self.rest = body;
             while !self.rest.trim().is_empty() {
                 let target = self.target(&vars)?;
-                if matches!(target, Target::Variable(_)) || writes.len() >= 128 {
+                if matches!(target, Target::Variable(_) | Target::Property(..))
+                    || writes.len() >= 128
+                {
                     return None;
                 }
                 self.require("=")?;
@@ -422,6 +498,7 @@ pub(super) fn run(root: &mut Node, title: &mut String) -> (usize, usize) {
     let (mut parsed, mut total, mut budget) = (0, 0, 524288);
     collect(root, &mut scripts, &mut budget, &mut total);
     let mut remaining = 128;
+    let mut objects = vec![HashMap::new()];
     for src in scripts {
         let mut parser = Parser {
             rest: &src,
@@ -429,6 +506,7 @@ pub(super) fn run(root: &mut Node, title: &mut String) -> (usize, usize) {
             depth: 0,
             functions: HashMap::new(),
             calls: 128,
+            objects: objects.clone(),
         };
         let Some(writes) = parser.program() else {
             continue;
@@ -436,6 +514,7 @@ pub(super) fn run(root: &mut Node, title: &mut String) -> (usize, usize) {
         if writes.len() > remaining {
             break;
         }
+        objects = parser.objects;
         parsed += 1;
         for (target, value) in writes {
             remaining -= 1;
@@ -458,7 +537,7 @@ pub(super) fn run(root: &mut Node, title: &mut String) -> (usize, usize) {
                         _ => {}
                     }
                 }
-                Target::Variable(_) => unreachable!(),
+                Target::Variable(_) | Target::Property(..) => unreachable!(),
             }
         }
     }
@@ -510,4 +589,18 @@ fn script_budget_counts_skipped_programs() {
     let page = super::render_with_scripts(&source.repeat(7), "", 1., true);
     assert_eq!(page.title, "large");
     assert_eq!(page.scripts, (5, 7));
+}
+
+#[test]
+fn shared_window_and_objects() {
+    let source = r#"<script>
+      window.app=window.app||{};
+      window.app.settings=window.app.settings||{count:4};
+      const alias=window.app.settings;
+      alias.count=alias.count+1;
+    </script><script>window.app.settings.count=99; if(true){}</script>
+    <script>document.title='Items '+window.app.settings.count;</script>"#;
+    let page = super::render_with_scripts(source, "", 1., true);
+    assert_eq!(page.title, "Items 5");
+    assert_eq!(page.scripts, (2, 3));
 }
