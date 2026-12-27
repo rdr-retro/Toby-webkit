@@ -7,6 +7,7 @@ use crate::gui::TextRun;
 #[derive(Debug, Clone)]
 pub(crate) struct Page {
     pub scripts: (usize,usize),
+    pub script_log: Vec<String>,
     pub forms: Vec<GetForm>,
     pub widgets: Vec<Widget>,
     pub centered: Vec<usize>,
@@ -732,7 +733,7 @@ impl Builder {
             .collect();
         for w in &mut self.widgets { w.start = shift(w.start); }
         let centered = self.centered.into_iter().map(shift).collect();
-        Page { scripts, title, text: trimmed, runs, links, forms: self.forms, widgets: self.widgets,
+        Page { scripts, script_log: vec![], title, text: trimmed, runs, links, forms: self.forms, widgets: self.widgets,
             centered, background: self.background }
     }
 }
@@ -1034,18 +1035,21 @@ pub(crate) fn render_html(html: &str, base: &str, _width: i32, density: f32) -> 
 pub(crate) fn render_with_scripts(html: &str, base: &str, density: f32, enabled: bool) -> Page {
     let mut root = Node::Element(parse_document(html));
     let mut title = find_tag_text(&root, "title").unwrap_or_default();
-    let scripts = if enabled { js::run(&mut root, &mut title) } else { (0,0) };
+    let mut log = Vec::new();
+    let scripts = if enabled { js::run(&mut root, &mut title, &mut log) } else { (0,0) };
     let mut css = Vec::new();
     collect_css(&root, &mut css);
     let rules = parse_stylesheet(&css.join("\n"));
     let mut builder = Builder::new();
     render_node(&root, &mut Vec::new(), &mut builder, &Style::default(), &rules, base, density);
-    builder.finish(title, scripts)
+    let mut page=builder.finish(title, scripts);
+    page.script_log=log;
+    page
 }
 
 pub(crate) fn empty_page(title: &str) -> Page {
     Page {
-        scripts: (0,0), forms: vec![], widgets: vec![], centered: vec![],
+        scripts: (0,0), script_log: vec![], forms: vec![], widgets: vec![], centered: vec![],
         title: title.to_string(),
         text: String::new(),
         runs: Vec::new(),

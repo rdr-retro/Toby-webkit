@@ -35225,6 +35225,9 @@ fn install_web_page(
     page: &crate::web::Page,
     _url: &str,
 ) -> Result<(), VmError> {
+    if page.scripts.1 != 0 {
+        vm.log_framework(format!("WebView JS {}/{} {}", page.scripts.0, page.scripts.1, page.script_log.join(", ")));
+    }
     let mut child = make_text_node(vm, &page.text, 16.0)?;
     child.text_runs = page.runs.clone();
     let scroll = vm.alloc_object("Landroid/widget/ScrollView;")?;

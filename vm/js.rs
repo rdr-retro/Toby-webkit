@@ -456,7 +456,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn collect(node: &Node, scripts: &mut Vec<String>, budget: &mut usize, total: &mut usize) {
+fn collect(node: &Node, scripts: &mut Vec<(usize, String)>, budget: &mut usize, total: &mut usize) {
     let Node::Element(el) = node else { return };
     if matches!(el.tag.as_str(), "template" | "noscript") {
         return;
@@ -476,7 +476,7 @@ fn collect(node: &Node, scripts: &mut Vec<String>, budget: &mut usize, total: &m
             *total += 1;
             if scripts.len() < 32 && src.len() <= 131072 && src.len() <= *budget {
                 *budget -= src.len();
-                scripts.push(src.clone());
+                scripts.push((*total, src.clone()));
             }
         }
     }
@@ -493,13 +493,13 @@ fn find<'a>(node: &'a mut Node, id: &str) -> Option<&'a mut Element> {
     el.children.iter_mut().find_map(|child| find(child, id))
 }
 
-pub(super) fn run(root: &mut Node, title: &mut String) -> (usize, usize) {
+pub(super) fn run(root: &mut Node, title: &mut String, log: &mut Vec<String>) -> (usize, usize) {
     let mut scripts = Vec::new();
     let (mut parsed, mut total, mut budget) = (0, 0, 524288);
     collect(root, &mut scripts, &mut budget, &mut total);
     let mut remaining = 128;
     let mut objects = vec![HashMap::new()];
-    for src in scripts {
+    for (number, src) in scripts {
         let mut parser = Parser {
             rest: &src,
             budget: 65536,
@@ -509,19 +509,26 @@ pub(super) fn run(root: &mut Node, title: &mut String) -> (usize, usize) {
             objects: objects.clone(),
         };
         let Some(writes) = parser.program() else {
+            log.push(format!(
+                "#{number} unsupported at byte {}",
+                src.len() - parser.rest.len()
+            ));
             continue;
         };
         if writes.len() > remaining {
             break;
         }
         objects = parser.objects;
-        parsed += 1;
+        let mut complete = true;
         for (target, value) in writes {
             remaining -= 1;
             match target {
                 Target::Title => *title = value,
                 Target::Element(id, prop) => {
-                    let Some(el) = find(root, &id) else { break };
+                    let Some(el) = find(root, &id) else {
+                        complete = false;
+                        break;
+                    };
                     match prop.as_str() {
                         "textContent" | "innerText" => el.children = vec![Node::Text(value)],
                         "className" => {
@@ -539,6 +546,12 @@ pub(super) fn run(root: &mut Node, title: &mut String) -> (usize, usize) {
                 }
                 Target::Variable(_) | Target::Property(..) => unreachable!(),
             }
+        }
+        if complete {
+            parsed += 1;
+            log.push(format!("#{number} completed"));
+        } else {
+            log.push(format!("#{number} missing DOM target"));
         }
     }
     (parsed, total)
@@ -603,4 +616,13 @@ fn shared_window_and_objects() {
     let page = super::render_with_scripts(source, "", 1., true);
     assert_eq!(page.title, "Items 5");
     assert_eq!(page.scripts, (2, 3));
+}
+
+#[test]
+fn execution_requires_a_valid_dom_target() {
+    let html="<script>document.getElementById('missing').textContent='x';</script><script>document.title='continued'</script>";
+    let p = super::render_with_scripts(html, "", 1., true);
+    assert_eq!(p.scripts, (1, 2));
+    assert_eq!(p.title, "continued");
+    assert!(p.script_log[0].contains("missing DOM"));
 }

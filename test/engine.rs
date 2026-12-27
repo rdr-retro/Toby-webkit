@@ -69,6 +69,7 @@ mod android {
 }
 
 fn show(page: &web::Page) {
+    println!("JS {}/{} {}",page.scripts.0,page.scripts.1,page.script_log.join(", "));
     println!(
         "{} | {} links | {} runs | {} forms\n{}",
         page.title,
@@ -181,6 +182,7 @@ fn paint(page: web::Page) {
         hex(&page.text)
     );
     println!("scripts\t{}\t{}",page.scripts.0,page.scripts.1);
+    for entry in &page.script_log {println!("script-log\t{entry}");}
     for r in page.runs {
         println!(
             "run\t{}\t{}\t{:06x}\t{}\t{}\t{}\t{}\t{}",
