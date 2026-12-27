@@ -796,6 +796,31 @@ class Painter(Layout):
             if image and box.cw > 0 and box.ch > 0:
                 if abs(image.width()-box.cw) > 1 or abs(image.height()-box.ch) > 1:
                     image = self.resize(n, image, round(box.cw), round(box.ch))
+                if n.radius >= 1:
+                    # border-radius clips the image itself (round
+                    # avatars, rounded thumbnails), like a browser.
+                    try:
+                        from PIL import Image, ImageDraw, ImageTk
+                        w, h = round(box.cw), round(box.ch)
+                        key = (n.url, w, h, round(n.radius, 1))
+                        clipped = self.images.get(key)
+                        if clipped is None:
+                            ss = 4
+                            mask = Image.new("L", (w*ss, h*ss), 0)
+                            ImageDraw.Draw(mask).rounded_rectangle(
+                                (0, 0, w*ss-1, h*ss-1),
+                                radius=min(n.radius, w/2, h/2)*ss, fill=255)
+                            mask = mask.resize((w, h), Image.Resampling.LANCZOS)
+                            from io import BytesIO
+                            with Image.open(BytesIO(self.page.images[n.url])) as src:
+                                rgba = src.convert("RGBA").resize(
+                                    (w, h), Image.Resampling.LANCZOS)
+                            rgba.putalpha(mask)
+                            clipped = ImageTk.PhotoImage(rgba, master=self.canvas)
+                            self.images[key] = clipped
+                        image = clipped
+                    except Exception:
+                        pass
                 c.create_image(x+box.cw/2, y+box.ch/2, image=image, tags="image")
                 if n.tag == "video":
                     r = 34
