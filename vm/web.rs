@@ -643,7 +643,22 @@ fn apply_decls(style: &mut Style, decls: &[(String, String, bool)], density: f32
                 }
             }
             "border" | "border-width" => {
-                if let Some(sz) = parse_size(value, inherited, density).filter(|n| n.is_finite() && *n >= 0.) {
+                if key == "border" {
+                    let parts: Vec<&str> = value.split_whitespace().collect();
+                    for part in parts {
+                        if let Some(sz) = parse_size(part, inherited, density).filter(|n| n.is_finite() && *n >= 0.) {
+                            style.border_width = sz;
+                            style.border_style = true;
+                        } else if let Some(c) = parse_color(part) {
+                            style.border_color = c;
+                        } else {
+                            let v = part.to_ascii_lowercase();
+                            if v != "none" && v != "hidden" && v != "dotted" && v != "dashed" {
+                                style.border_style = true;
+                            }
+                        }
+                    }
+                } else if let Some(sz) = parse_size(value, inherited, density).filter(|n| n.is_finite() && *n >= 0.) {
                     style.border_width = sz;
                     style.border_style = true;
                 }
@@ -674,10 +689,18 @@ fn apply_decls(style: &mut Style, decls: &[(String, String, bool)], density: f32
 fn compute_style(path: &[&Element], parent: &Style, rules: &[Rule], density: f32) -> Style {
     let el = path.last().unwrap();
     let tag = el.tag.as_str();
-    let mut style = parent.clone();
-    if parent.display == Display::Block {
-        style.align = parent.align;
-    }
+    // Inherited properties only: color, font-size, font-weight, text-align,
+    // text-decoration. Non-inherited (border, margin, padding, background,
+    // display, width, height) reset to defaults.
+    let mut style = Style {
+        color: parent.color,
+        size: parent.size,
+        bold: parent.bold,
+        underline: parent.underline,
+        strike: parent.strike,
+        align: parent.align,
+        ..Style::default()
+    };
     let is_heading = (1..=6).any(|n| tag == format!("h{n}"));
     if is_heading {
         style.bold = true;
@@ -720,9 +743,9 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &[Rule], density: f32
 fn is_block(tag: &str) -> bool {
     matches!(
         tag,
-        "address" | "article" | "aside" | "blockquote" | "div" | "dl" | "dt"
+        "address" | "article" | "aside" | "blockquote" | "body" | "div" | "dl" | "dt"
             | "dd" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2"
-            | "h3" | "h4" | "h5" | "h6" | "header" | "hr" | "li" | "main" | "nav"
+            | "h3" | "h4" | "h5" | "h6" | "header" | "hr" | "html" | "li" | "main" | "nav"
             | "ol" | "p" | "pre" | "section" | "table" | "tbody" | "td" | "tfoot" | "th"
             | "thead" | "tr" | "ul"
     )

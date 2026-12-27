@@ -398,6 +398,8 @@ class Browser:
         char_pos = 0
 
         open_blocks = []
+        closed_blocks = []
+        close_seq = 0
 
         for li, line in enumerate(lines):
             line_start = char_pos
@@ -406,8 +408,8 @@ class Browser:
             still_open = []
             for b, start_y in open_blocks:
                 if b.end <= line_start:
-                    width = self._block_content_width(b)
-                    self._draw_block_rect(b, start_y, y, width)
+                    close_seq += 1
+                    closed_blocks.append((b, start_y, y, close_seq))
                 else:
                     still_open.append((b, start_y))
             open_blocks = still_open
@@ -466,8 +468,14 @@ class Browser:
             y += line_height + LINE_GAP
 
         for b, start_y in open_blocks:
+            close_seq += 1
+            closed_blocks.append((b, start_y, y, close_seq))
+
+        # Draw outer blocks first so inner blocks cover them on top.
+        closed_blocks.sort(key=lambda item: (item[0].start, -item[0].end, -item[3]))
+        for b, start_y, end_y, _ in closed_blocks:
             width = self._block_content_width(b)
-            self._draw_block_rect(b, start_y, y, width)
+            self._draw_block_rect(b, start_y, end_y, width)
 
         self._place_widgets(page, y)
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
