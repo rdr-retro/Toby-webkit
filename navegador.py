@@ -6,8 +6,8 @@ import tempfile
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from tkinter import ttk, messagebox
-from urllib.parse import urlsplit, urljoin, urlencode
+from tkinter import ttk
+from urllib.parse import urlsplit, urljoin, urlencode, parse_qs
 
 ROOT = Path(__file__).resolve().parent
 ENGINE = ROOT / "target/debug" / ("asteroid-web.exe" if os.name == "nt" else "asteroid-web")
@@ -100,9 +100,28 @@ def load(url, jar, body=None):
     return page
 
 
+def search_state(page):
+    host = urlsplit(page.url).hostname
+    if host == "consent.google.com":
+        return "CONSENTIMIENTO"
+    if host not in ("www.google.com", "google.com"):
+        return "OTRA PAGINA"
+    for _, _, target in page.links:
+        link = urlsplit(target)
+        if link.path == "/httpservice/retry/enablejs":
+            return "REQUIERE JAVASCRIPT"
+        if link.path == "/url":
+            args = parse_qs(link.query)
+            link = urlsplit((args.get("q") or args.get("url") or [""])[0])
+        if link.hostname in ("www.rust-lang.org", "rust-lang.org", "doc.rust-lang.org"):
+            return "RESULTADO RUST VERIFICADO"
+    return "SIN RESULTADO VERIFICADO"
+
+
 class Browser:
     def __init__(self, root, jar):
         self.root, self.jar = root, jar
+        self.probe = False
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.history, self.pos, self.job = [], -1, None
         root.geometry("1120x760")
@@ -177,6 +196,19 @@ class Browser:
             self.history[self.pos + 1:] = [page]
             self.history = self.history[-15:]
             self.pos = len(self.history) - 1
+            if self.probe:
+                if self.probe == "home" and page.url == HOME and (0,"q") in self.inputs:
+                    self.probe = "search"
+                    field = self.inputs[0,"q"]
+                    field.delete(0, "end")
+                    field.insert(0,"rust language")
+                    self.root.after_idle(lambda: self.submit(0))
+                else:
+                    state = search_state(page)
+                    print(state, flush=True)
+                    self.status.set(state)
+                    if state != "CONSENTIMIENTO":
+                        self.probe = False
         except Exception as exc:
             self.status.set("Error de carga · " + str(exc)[:180])
             if self.pos >= 0:
@@ -288,12 +320,22 @@ def self_test(browser):
     browser.go = lambda *args: sent.append(args)
     browser.buttons[0].invoke()
     assert sent == [("https://example.org/search?q=a+%26+b", None)], sent
-    print("OK: JS, widgets, GET")
+    result = Page(b"<a href='/url?q=https%3A%2F%2Fwww.rust-lang.org%2F'>Rust</a>",
+                  "200", HOME+"search?q=rust", "text/html")
+    assert search_state(result) == "RESULTADO RUST VERIFICADO"
+    form = Page(b"<form method=POST action='/save'><input type=hidden name=k value=2><button>OK</button></form>",
+                "200", "https://example.org/", "text/html")
+    browser.draw(form)
+    assert len(sent) == 1
+    browser.buttons[0].invoke()
+    assert sent[-1] == ("https://example.org/save", b"k=2")
+    print("OK: JS, widgets, GET, POST, links")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--test", action="store_true")
+    parser.add_argument("--google", action="store_true")
     parser.add_argument("url", nargs="?", default=HOME)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="asteroid-") as tmp:
@@ -306,7 +348,8 @@ def main():
                 self_test(browser)
                 root.destroy()
             else:
-                browser.go(args.url)
+                browser.probe = "home" if args.google else False
+                browser.go(HOME if args.google else args.url)
                 root.mainloop()
         finally:
             browser.pool.shutdown(wait=True, cancel_futures=True)

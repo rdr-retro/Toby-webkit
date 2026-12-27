@@ -1,6 +1,7 @@
 param(
     [string]$Url = "https://www.google.com/",
-    [switch]$Prueba
+    [switch]$Prueba,
+    [switch]$PruebaGoogle
 )
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath $PSScriptRoot
@@ -16,6 +17,7 @@ try {
     if ($LASTEXITCODE) { throw 'No se pudo compilar el motor ASTEROID.' }
     $options = @()
     if ($Prueba) { $options += '--test' }
+    if ($PruebaGoogle) { $options += '--google' }
     & $python.Source -B navegador.py @options -- $Url
     if ($LASTEXITCODE) { throw 'El navegador ha terminado con un error.' }
 } finally {
