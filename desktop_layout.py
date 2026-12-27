@@ -37,16 +37,18 @@ class Node:
             self.auto_l = self.auto_r = self.bold = self.italic = self.pre = False
             self.strike = self.under = self.column = self.border_box = False
             self.minw = self.bw = self.radius = self.items = self.justify = self.valign = 0
+            self.minh = 0
+            self.nowrap = False
             return
         self.tag = decode(p[1])
         self.display, self.flt, self.align = p[2:5]
         self.size = max(0, min(400, float(p[5])))
         (self.bold, self.under, self.strike, self.italic, self.pre, self.border_box,
-         self.column, self.auto_l, self.auto_r) = (b == "1" for b in p[6])
+         self.column, self.auto_l, self.auto_r, self.nowrap) = (b == "1" for b in p[6])
         self.fg, self.bg, self.stroke, self.fill = p[7:11]
         self.margin, self.padding = numbers(p[11]), numbers(p[12])
         (self.w, self.h, self.wp, self.hp, self.minw, self.maxw, self.maxp,
-         self.radius, self.line, self.bw, self.gap) = numbers(p[13])
+         self.radius, self.line, self.bw, self.gap, self.minh) = numbers(p[13])
         self.justify, self.items, self.valign = map(int, p[14:17])
         self.url, self.label, self.kind = map(decode, p[17:20])
         self.form, self.name, self.value = int(p[20]), decode(p[21]), decode(p[22])
@@ -95,7 +97,8 @@ class Fragment:
 
 
 def offset(align, free):
-    return max(0, free) * (0.5 if align in ("Center", 1) else 1 if align in ("Right", 2) else 0)
+    return max(0, free) * (0.5 if align in ("Center", 1) else
+                           1 if align in ("Right", 2, "FloatRight") else 0)
 
 
 class Layout:
@@ -186,6 +189,8 @@ class Layout:
         minimum = max(0, n.minw - (dx if n.border_box else 0))
         box.cw = min(extent, max(width, minimum))
         box.ch = natural_h if height is None else height
+        if n.minh > 0:
+            box.ch = max(box.ch, n.minh - (dy if n.border_box else 0))
         box.left, box.top = ml + pl, mt + pt
         box.w = max(0, box.cw + dx + ml + mr)
         box.h = max(0, box.ch + dy + mt + mb)
@@ -278,7 +283,7 @@ class Layout:
             self.fragments += 1
             if self.fragments > 100000:
                 raise ValueError("Demasiados fragmentos para una sola vista")
-            if line and used + space + part.w > cap + 0.1:
+            if line and not n.nowrap and used + space + part.w > cap + 0.1:
                 flush()
             if line:
                 used += space
@@ -323,10 +328,30 @@ class Layout:
             elif child.tag == "br":
                 flush(child.line if child.line >= 0 else leading)
             else:
-                part = self.layout(child, cap, fit or not child.block or child.flt != "None")
-                if child.block or child.flt != "None":
+                if child.flt != "None" and child.block:
+                    # Floats consecutivos comparten fila (cabecera Google:
+                    # Gmail/Images + rejilla/Sign in a la derecha).
                     flush()
-                    align = n.align if child.flt == "None" else child.flt
+                    parts, total, tall = [], 0, 0
+                    group = [child]
+                    # el grupo se completa en el bucle principal vía marca
+                    part = self.layout(child, cap, True)
+                    if rows and rows[-1][4] == "Float" + child.flt and abs(rows[-1][2] + rows[-1][3] - y) < 0.1:
+                        old_parts, old_w, old_y, old_h, _ = rows.pop()
+                        y = old_y
+                        parts = old_parts + [(old_w, part)]
+                        total = old_w + part.w
+                        tall = max(old_h, part.h)
+                    else:
+                        parts, total, tall = [(0, part)], part.w, part.h
+                    rows.append((parts, total, y, tall, "Float" + child.flt))
+                    widest = max(widest, total)
+                    y += tall
+                    continue
+                part = self.layout(child, cap, fit or not child.block)
+                if child.block:
+                    flush()
+                    align = n.align
                     if child.auto_l or child.auto_r:
                         align = "Center" if child.auto_l and child.auto_r else "Right" if child.auto_l else "Left"
                     rows.append(([(0, part)], part.w, y, part.h, align))
@@ -351,10 +376,14 @@ def rounded(canvas, x, y, w, h, radius, fill, border="", width=0, **options):
     r = min(radius, w/2, h/2)
     if r < 1:
         return canvas.create_rectangle(x, y, x+w, y+h, fill=fill, outline=border, width=width, **options)
-    return canvas.create_polygon(x+r, y, x+w-r, y, x+w, y, x+w, y+r, x+w, y+h-r,
-                                 x+w, y+h, x+w-r, y+h, x+r, y+h, x, y+h,
-                                 x, y+h-r, x, y+r, x, y, smooth=True, splinesteps=16,
-                                 fill=fill, outline=border, width=width, **options)
+    import math
+    pts = []
+    for cx, cy, start in ((x+w-r, y+r, -90), (x+w-r, y+h-r, 0),
+                          (x+r, y+h-r, 90), (x+r, y+r, 180)):
+        for step in range(9):
+            a = math.radians(start + step * 11.25)
+            pts += [cx + r * math.cos(a), cy + r * math.sin(a)]
+    return canvas.create_polygon(pts, fill=fill, outline=border, width=width, **options)
 
 
 class Button(tk.Canvas):
@@ -424,7 +453,7 @@ class Painter(Layout):
                 widget.bind("<Return>", lambda e: b.submit(n.form))
                 if outline:
                     stroke = blend(n.stroke, bg) if n.bw else ""
-                    widget.bind("<FocusIn>", lambda e: c.itemconfigure(outline, outline="#3173da", width=2))
+                    widget.bind("<FocusIn>", lambda e: c.itemconfigure(outline, outline=stroke, width=n.bw))
                     widget.bind("<FocusOut>", lambda e: c.itemconfigure(outline, outline=stroke, width=n.bw))
             x += n.padding[3] + n.bw
             w = max(1, w - n.padding[1] - n.padding[3] - 2*n.bw)

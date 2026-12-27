@@ -279,6 +279,7 @@ fn paint(page: web::Page) {
                     g.line.unwrap_or(-1.),
                     if s.border_style { s.border_width } else { 0. },
                     g.gap,
+                    g.min_height,
                 ]);
                 let flags = [
                     s.bold,
@@ -290,6 +291,7 @@ fn paint(page: web::Page) {
                     g.column,
                     g.auto_margin[3],
                     g.auto_margin[1],
+                    g.nowrap,
                 ]
                 .map(|b| if b { '1' } else { '0' })
                 .iter()
