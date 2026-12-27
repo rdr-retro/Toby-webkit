@@ -441,7 +441,7 @@ class Browser:
         if index < 0 or self.job is not None:
             return
         try:
-            values = {k: v.get() for (i, k), v in self.inputs.items() if i == index}
+            values = {k: ("" if v.get() == getattr(v, "placeholder", None) else v.get()) for (i, k), v in self.inputs.items() if i == index}
             values.update({k: v.options[v.current()] for (i, k), v in self.selects.items()
                            if i == index and v.current() >= 0})
             self.go(*self.page.request(index, values, button))

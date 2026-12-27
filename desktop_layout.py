@@ -527,13 +527,13 @@ class Layout:
                 else:
                     inline(part)
         flush()
-        bottom = max((c.y + c.h for c in box.children), default=0)
-        self.place_absolutes(box, cap, bottom)
         actual = min(cap, widest) if fit else cap
         for parts, width, top, height, align in rows:
             start = offset(align, actual-width)
             for x, part in parts:
                 box.place(part, start+x, top+(height-part.h)/2)
+        # Absolutes paint above in-flow content (player overlays).
+        self.place_absolutes(box, cap, y)
         return widest, y
 
 
@@ -650,7 +650,22 @@ class Painter(Layout):
             widget = tk.Entry(c, bg=bg, fg=fg, insertbackground=fg, font=self.font(n),
                               bd=0, highlightthickness=0, relief="flat", show="*" if n.kind == "password" else "")
             widget.initial = n.value
-            widget.insert(0, n.value)
+            widget.placeholder = "" if n.value else n.label
+            if widget.placeholder:
+                widget.configure(fg="#757575")
+                widget.insert(0, widget.placeholder)
+                def _focus_in(e, w=widget):
+                    if w.get() == w.placeholder:
+                        w.delete(0, "end")
+                        w.configure(fg=fg)
+                def _focus_out(e, w=widget):
+                    if not w.get():
+                        w.configure(fg="#757575")
+                        w.insert(0, w.placeholder)
+                widget.bind("<FocusIn>", _focus_in, add="+")
+                widget.bind("<FocusOut>", _focus_out, add="+")
+            else:
+                widget.insert(0, n.value)
             if n.kind == "disabled":
                 widget.configure(state="disabled")
             else:
