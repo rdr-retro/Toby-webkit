@@ -1649,6 +1649,19 @@ pub(crate) fn render_with_scripts(html: &str, base: &str, density: f32, enabled:
     render_viewport(html, base, density, enabled, (1100., 680.))
 }
 
+/// Como `render_with_scripts`, pero con el viewport real del host en
+/// píxeles CSS: las media queries y las unidades vw/vh responden al
+/// ancho móvil o web de verdad, no a un escritorio fijo.
+pub(crate) fn render_with_scripts_viewport(
+    html: &str,
+    base: &str,
+    density: f32,
+    enabled: bool,
+    viewport: (f32, f32),
+) -> Page {
+    render_viewport(html, base, density, enabled, viewport)
+}
+
 pub(crate) fn render_viewport(
     html: &str,
     base: &str,
@@ -1730,11 +1743,44 @@ pub(crate) fn load_page(url: &str, density: f32, enabled: bool) -> Result<Page, 
     load_session(url, density, enabled, &mut Session::default())
 }
 
+/// Como `load_page`, con el viewport real del host en píxeles CSS.
+pub(crate) fn load_page_viewport(
+    url: &str,
+    density: f32,
+    enabled: bool,
+    viewport: (f32, f32),
+) -> Result<Page, String> {
+    if url.eq_ignore_ascii_case("about:blank") {
+        return Ok(empty_page("about:blank"));
+    }
+    if let Some(rest) = url.strip_prefix("data:text/html") {
+        let Some((_, payload)) = rest.split_once(',') else {
+            return Err("data: URL sin cuerpo".into());
+        };
+        let body = percent_decode(payload);
+        return Ok(render_viewport(&body, url, density, enabled, viewport));
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(format!("esquema no soportado: {url}"));
+    }
+    load_session_viewport(url, density, enabled, &mut Session::default(), viewport)
+}
+
 pub(crate) fn load_session(
     url: &str,
     density: f32,
     enabled: bool,
     session: &mut Session,
+) -> Result<Page, String> {
+    load_session_viewport(url, density, enabled, session, (1100., 680.))
+}
+
+pub(crate) fn load_session_viewport(
+    url: &str,
+    density: f32,
+    enabled: bool,
+    session: &mut Session,
+    viewport: (f32, f32),
 ) -> Result<Page, String> {
     let mut current = url.to_owned();
     for hop in 0..=3 {
@@ -1775,7 +1821,7 @@ pub(crate) fn load_session(
             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
             .map_or("", |(_, v)| v.as_str());
         let html = decode_html(&response.body, mime);
-        let page = render_with_scripts(&html, url, density, enabled);
+        let page = render_viewport(&html, url, density, enabled, viewport);
         session.store(url, &page.effects.cookies);
         if let Some(dest) = &page.effects.navigation {
             if hop < 3 {
@@ -2127,5 +2173,16 @@ mod tests {
         assert_eq!(page.forms[0].fields[0].0, "k");
         assert_eq!(page.centered, vec![0, 6]);
         assert_eq!(page.widgets[1].start, page.runs[1].start);
+    }
+
+    #[test]
+    fn viewport_drives_media_queries() {
+        let html = "<style>@media (max-width:600px){.movil{display:block}.web{display:none}}\
+            @media (min-width:601px){.movil{display:none}.web{display:block}}</style>\
+            <div class=movil>movil</div><div class=web>web</div>";
+        let movil = render_with_scripts_viewport(html, "", 2., false, (360., 780.));
+        assert!(movil.text.contains("movil") && !movil.text.contains("web"));
+        let web = render_with_scripts_viewport(html, "", 1., false, (1100., 680.));
+        assert!(web.text.contains("web") && !web.text.contains("movil"));
     }
 }
