@@ -46,7 +46,23 @@ pub(super) fn run(root: &mut Node, title: &mut String, log: &mut Vec<String>) ->
     let mut scripts = Vec::new();
     let (mut total, mut budget) = (0, 524288);
     collect(root, &mut scripts, &mut budget, &mut total);
-    let completed = runtime::execute(root, title, scripts, log);
+    if scripts.is_empty() {
+        return (0, total);
+    }
+    // The host may enter through a small Android VM or GUI thread stack.
+    // Keep recursive parsing and evaluation off that stack.
+    let completed = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("asteroid-js".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || runtime::execute(root, title, scripts, log))
+            .ok()
+            .and_then(|worker| worker.join().ok())
+    })
+    .unwrap_or_else(|| {
+        log.push("JS worker failed".into());
+        0
+    });
     (completed, total)
 }
 
@@ -182,4 +198,27 @@ fn sparse_arrays_and_random_range() {
         super::render_with_scripts(source, "", 1., true).title,
         "xxx"
     );
+}
+
+#[test]
+fn prototype_methods_bind_and_collections() {
+    let source = r#"<script>
+    var words=['z','a'].concat(['b']);words.shift();words.splice(1,0,'x');
+    var results=[];var add=results.push.bind(results);
+    words.forEach(function(word){add(word.toUpperCase())});
+    var sym=Symbol('key');var record={};record[sym]=results.join(',');
+    if(Object.prototype.hasOwnProperty.call(record,sym)){
+        document.title=record[sym]+String.fromCharCode(33)+'word'.substring(3,1)
+    }
+    </script>"#;
+    let page = super::render_with_scripts(source, "", 1., true);
+    assert_eq!(page.title, "A,X,B!or", "{:?}", page.script_log);
+}
+#[test]
+fn standard_error_and_clocks() {
+    let source = r#"<script>var err=new TypeError('bad');
+    if(err instanceof Error && Date.now()>0 && performance.now()>=0) document.title=err.name+err.message;
+    </script>"#;
+    let page = super::render_with_scripts(source, "", 1., true);
+    assert_eq!(page.title, "TypeErrorbad", "{:?}", page.script_log);
 }

@@ -301,7 +301,7 @@ impl Parser {
         }
     }
     fn enter(&mut self) -> Parse<()> {
-        if self.depth >= 48 {
+        if self.depth >= 192 {
             return Err(self.t().offset);
         }
         self.depth += 1;

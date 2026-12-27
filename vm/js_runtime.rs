@@ -13,6 +13,7 @@ enum V {
     Num(f64),
     Str(Rc<str>),
     Obj(usize),
+    Symbol(u64),
     Native(&'static str),
 }
 fn text(s: impl AsRef<str>) -> V {
@@ -28,6 +29,7 @@ impl V {
             Num(n) => n.to_string(),
             Str(s) => s.to_string(),
             Obj(_) => "[object Object]".into(),
+            Symbol(id) => format!("Symbol({id})"),
             Native(n) => format!("function {n}() {{ [native code] }}"),
         }
     }
@@ -62,6 +64,7 @@ struct Object {
     parent: Option<usize>,
     prototype: Option<usize>,
     function: Option<(Tree, usize)>,
+    bound: Option<(V, V, Vec<V>)>,
     array: bool,
     dom: Option<String>,
     style: Option<String>,
@@ -95,6 +98,7 @@ struct Job {
 #[derive(Clone)]
 struct State {
     heap: Vec<Object>,
+    prototypes: BTreeMap<&'static str, usize>,
     pending: Vec<Job>,
     elements: BTreeMap<String, usize>,
     writes: Vec<(String, String, String)>,
@@ -104,6 +108,8 @@ struct Vm<'a> {
     state: State,
     random: std::collections::hash_map::RandomState,
     sequence: u64,
+    next_symbol: u64,
+    started: std::time::Instant,
     root: &'a mut Node,
     steps: usize,
     bytes: usize,
@@ -117,14 +123,24 @@ fn arg(args: &[V], i: usize) -> V {
 }
 impl<'a> Vm<'a> {
     fn new(root: &'a mut Node, title: &str) -> Self {
-        let mut heap = vec![Object::default(); 4];
+        let mut heap = vec![Object::default(); 5];
         for name in ["this", "window", "globalThis", "self"] {
             heap[0].props.insert(name.into(), Obj(GLOBAL));
         }
-        for (i, key) in ["document", "navigator", "Math"].iter().enumerate() {
+        for (i, key) in ["document", "navigator", "Math", "performance"]
+            .iter()
+            .enumerate()
+        {
             heap[0].props.insert(key.to_string(), Obj(i + 1));
         }
         for key in [
+            "Error",
+            "TypeError",
+            "RangeError",
+            "ReferenceError",
+            "SyntaxError",
+            "Date",
+            "Symbol",
             "eval",
             "setTimeout",
             "clearTimeout",
@@ -138,8 +154,47 @@ impl<'a> Vm<'a> {
         ] {
             heap[0].props.insert(key.into(), Native(key));
         }
+        let mut prototypes = BTreeMap::new();
+        for key in [
+            "Object",
+            "Array",
+            "Number",
+            "String",
+            "Boolean",
+            "Error",
+            "TypeError",
+            "RangeError",
+            "ReferenceError",
+            "SyntaxError",
+            "Date",
+            "Symbol",
+        ] {
+            let parent = match key {
+                "Object" => None,
+                "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
+                    prototypes.get("Error").copied()
+                }
+                _ => prototypes.get("Object").copied(),
+            };
+            let mut proto = Object {
+                prototype: parent,
+                ..Default::default()
+            };
+            proto.props.insert("constructor".into(), Native(key));
+            prototypes.insert(key, heap.len());
+            heap.push(proto);
+        }
+        let a = prototypes["Array"];
+        heap[a].array = true;
+        heap[a].props.insert("length".into(), Num(0.));
+        heap[prototypes["Object"]]
+            .props
+            .insert("hasOwnProperty".into(), Native("hasOwnProperty"));
         heap[0].props.insert("NaN".into(), Num(f64::NAN));
         heap[0].props.insert("Infinity".into(), Num(f64::INFINITY));
+        heap[4]
+            .props
+            .insert("now".into(), Native("performance.now"));
         heap[DOC].props.insert("title".into(), text(title));
         for key in ["getElementById", "querySelector", "addEventListener"] {
             heap[DOC].props.insert(key.into(), Native(key));
@@ -156,8 +211,11 @@ impl<'a> Vm<'a> {
             root,
             random: Default::default(),
             sequence: 0,
+            next_symbol: 8,
+            started: std::time::Instant::now(),
             state: State {
                 heap,
+                prototypes,
                 pending: vec![],
                 elements: BTreeMap::new(),
                 writes: vec![],
@@ -185,6 +243,7 @@ impl<'a> Vm<'a> {
     fn array(&mut self, values: Vec<V>) -> Res {
         let id = self.alloc(Object {
             array: true,
+            prototype: self.state.prototypes.get("Array").copied(),
             ..Default::default()
         })?;
         self.state.heap[id]
@@ -207,6 +266,26 @@ impl<'a> Vm<'a> {
     fn get(&self, base: &V, k: &str) -> Res {
         if matches!(base, U | Null) {
             return Err(Error("property of null or undefined"));
+        }
+        if let Native(name) = base {
+            if k == "prototype" {
+                return Ok(self.state.prototypes.get(name).copied().map_or(U, Obj));
+            }
+        }
+        if matches!(base, Native("String")) && k == "fromCharCode" {
+            return Ok(Native("fromCharCode"));
+        }
+        if matches!(base, Native("Date")) && k == "now" {
+            return Ok(Native("Date.now"));
+        }
+        if matches!(base, Native("Symbol")) {
+            return Ok(match k {
+                "iterator" => Symbol(1),
+                "dispose" => Symbol(2),
+                "asyncIterator" => Symbol(3),
+                "toStringTag" => Symbol(4),
+                _ => U,
+            });
         }
         if matches!(base, Native("Object")) {
             for key in ["create", "defineProperty", "getPrototypeOf", "keys"] {
@@ -231,6 +310,25 @@ impl<'a> Vm<'a> {
             if obj.dom.is_some() && k == "setAttribute" {
                 return Ok(Native("setAttribute"));
             }
+            if obj.array {
+                for name in [
+                    "splice", "shift", "unshift", "reverse", "forEach", "map", "filter", "some",
+                    "every", "indexOf", "slice",
+                ] {
+                    if k == name {
+                        return Ok(Native(if name == "indexOf" {
+                            "array.indexOf"
+                        } else if name == "slice" {
+                            "array.slice"
+                        } else {
+                            name
+                        }));
+                    }
+                }
+            }
+            if obj.array && k == "concat" {
+                return Ok(Native("concat"));
+            }
             if obj.array && matches!(k, "join" | "push" | "pop") {
                 return Ok(Native(match k {
                     "join" => "join",
@@ -251,6 +349,8 @@ impl<'a> Vm<'a> {
                 "toLowerCase",
                 "slice",
                 "charAt",
+                "charCodeAt",
+                "substring",
                 "indexOf",
                 "split",
                 "trim",
@@ -260,8 +360,17 @@ impl<'a> Vm<'a> {
                 }
             }
         }
+        if self.callable(base) && k == "bind" {
+            return Ok(Native("bind"));
+        }
+        if self.callable(base) && k == "apply" {
+            return Ok(Native("apply"));
+        }
         if k == "call" && self.callable(base) {
             return Ok(Native("call"));
+        }
+        if k == "hasOwnProperty" {
+            return Ok(Native("hasOwnProperty"));
         }
         if k == "toString" {
             return Ok(Native("toString"));
@@ -269,7 +378,8 @@ impl<'a> Vm<'a> {
         Ok(U)
     }
     fn callable(&self, v: &V) -> bool {
-        matches!(v, Native(_)) || matches!(v,Obj(i) if self.state.heap[*i].function.is_some())
+        matches!(v, Native(_))
+            || matches!(v,Obj(i) if (self.state.heap[*i].function.is_some() || self.state.heap[*i].bound.is_some()))
     }
     fn put(&mut self, id: usize, k: String, v: V) -> Res {
         if k.len() > 8192 {
@@ -323,7 +433,7 @@ impl<'a> Vm<'a> {
     }
     fn eval(&mut self, t: &Tree, env: usize) -> Res {
         self.steps = self.steps.checked_sub(1).ok_or(Error("step budget"))?;
-        if self.depth >= 56 {
+        if self.depth >= 384 {
             return Err(Error("call depth"));
         }
         self.depth += 1;
@@ -353,7 +463,15 @@ impl<'a> Vm<'a> {
                 self.charge(s.len())?;
                 Ok(text(s))
             }
-            N::Pattern(_) => Err(Error("regular expression execution unsupported")),
+            N::Pattern(raw) => {
+                let (pattern, flags) = raw[1..].rsplit_once('/').ok_or(Error("invalid pattern"))?;
+                let id = self.alloc(Object::default())?;
+                self.put(id, "source".into(), text(pattern))?;
+                self.put(id, "flags".into(), text(flags))?;
+                self.put(id, "lastIndex".into(), Num(0.))?;
+                self.put(id, "test".into(), Native("test"))?;
+                Ok(Obj(id))
+            }
             N::Name(k) => match k.as_str() {
                 "true" => Ok(Bool(true)),
                 "false" => Ok(Bool(false)),
@@ -369,7 +487,10 @@ impl<'a> Vm<'a> {
                 self.array(vals)
             }
             N::Object(items) => {
-                let i = self.alloc(Object::default())?;
+                let i = self.alloc(Object {
+                    prototype: self.state.prototypes.get("Object").copied(),
+                    ..Default::default()
+                })?;
                 for (k, x) in items {
                     let v = self.eval(x, env)?;
                     self.put(i, k.clone(), v)?;
@@ -382,7 +503,10 @@ impl<'a> Vm<'a> {
                     ..Default::default()
                 })?;
                 if !arrow {
-                    let proto = self.alloc(Object::default())?;
+                    let proto = self.alloc(Object {
+                        prototype: self.state.prototypes.get("Object").copied(),
+                        ..Default::default()
+                    })?;
                     self.put(proto, "constructor".into(), Obj(id))?;
                     self.put(id, "prototype".into(), Obj(proto))?;
                 }
@@ -461,10 +585,28 @@ impl<'a> Vm<'a> {
                 Ok(U)
             }
             N::ForIn(k, x, body) => {
-                let Obj(i) = self.eval(x, env)? else {
-                    return Err(Error("for-in target"));
+                let keys: Vec<String> = match self.eval(x, env)? {
+                    Obj(i) => {
+                        let obj = &self.state.heap[i];
+                        obj.props
+                            .keys()
+                            .filter(|k| {
+                                !((obj.array || obj.function.is_some()) && *k == "length"
+                                    || obj.function.is_some() && *k == "prototype")
+                            })
+                            .cloned()
+                            .collect()
+                    }
+                    Str(s) => {
+                        if s.len() > 16384 {
+                            return Err(Error("enumeration budget"));
+                        }
+                        (0..s.encode_utf16().count())
+                            .map(|i| i.to_string())
+                            .collect()
+                    }
+                    _ => vec![],
                 };
-                let keys: Vec<_> = self.state.heap[i].props.keys().cloned().collect();
                 for name in keys {
                     self.put(env, k.clone(), text(name))?;
                     if self.loop_body(body, env)? {
@@ -571,6 +713,7 @@ impl<'a> Vm<'a> {
                 "function"
             } else {
                 match v {
+                    Symbol(_) => "symbol",
                     Str(_) => "string",
                     U => "undefined",
                     Bool(_) => "boolean",
@@ -671,7 +814,7 @@ impl<'a> Vm<'a> {
         })
     }
     fn invoke(&mut self, callee: V, receiver: V, args: Vec<V>) -> Res {
-        if self.depth >= 56 {
+        if self.depth >= 384 {
             return Err(Error("call depth"));
         }
         self.depth += 1;
@@ -684,6 +827,10 @@ impl<'a> Vm<'a> {
         result
     }
     fn user_call(&mut self, id: usize, receiver: V, args: Vec<V>) -> Res {
+        if let Some((f, receiver, mut initial)) = self.state.heap[id].bound.clone() {
+            initial.extend(args);
+            return self.invoke(f, receiver, initial);
+        }
         let (tree, parent) = self.state.heap[id]
             .function
             .clone()
@@ -760,6 +907,32 @@ impl<'a> Vm<'a> {
         let first = arg(&args, 0);
         let second = arg(&args, 1);
         match name {
+            "performance.now" => Ok(Num(self.started.elapsed().as_secs_f64() * 1000.0)),
+            "Date.now" => Ok(Num(std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as f64)),
+            "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
+                let id = self.alloc(Object {
+                    prototype: self.state.prototypes.get(name).copied(),
+                    ..Default::default()
+                })?;
+                self.put(id, "name".into(), text(name))?;
+                self.put(
+                    id,
+                    "message".into(),
+                    if matches!(first, U) {
+                        text("")
+                    } else {
+                        text(first.string())
+                    },
+                )?;
+                Ok(Obj(id))
+            }
+            "Symbol" => {
+                self.next_symbol += 1;
+                Ok(Symbol(self.next_symbol))
+            }
             "eval" => self.dynamic(first, GLOBAL),
             "create" => {
                 let prototype = match first {
@@ -800,6 +973,26 @@ impl<'a> Vm<'a> {
                 };
                 let keys = self.state.heap[i].props.keys().map(text).collect();
                 self.array(keys)
+            }
+            "bind" => {
+                let bound = Some((receiver, first, args.into_iter().skip(1).collect()));
+                Ok(Obj(self.alloc(Object {
+                    bound,
+                    ..Default::default()
+                })?))
+            }
+            "apply" => {
+                let mut values = vec![];
+                if !matches!(second, U | Null) {
+                    let len = self.get(&second, "length")?.number() as usize;
+                    if len > 16384 {
+                        return Err(Error("array length"));
+                    }
+                    for i in 0..len {
+                        values.push(self.get(&second, &i.to_string())?)
+                    }
+                }
+                self.invoke(receiver, first, values)
             }
             "call" => self.invoke(receiver, first, args.into_iter().skip(1).collect()),
             "getElementById" => self.element(first.string()),
@@ -915,6 +1108,192 @@ impl<'a> Vm<'a> {
                     "sqrt" => n.sqrt(),
                     _ => n.powf(second.number()),
                 }))
+            }
+            "hasOwnProperty" => {
+                let key = first.string();
+                Ok(Bool(match receiver {
+                    Obj(i) => self.state.heap[i].props.contains_key(&key),
+                    Str(s) => {
+                        key == "length"
+                            || key
+                                .parse::<usize>()
+                                .is_ok_and(|i| i < s.encode_utf16().count())
+                    }
+                    Native(_) => !matches!(self.get(&receiver, &key)?, U),
+                    _ => false,
+                }))
+            }
+            "fromCharCode" => {
+                let units: Vec<u16> = args.iter().map(|n| n.int() as u16).collect();
+                Ok(text(String::from_utf16_lossy(&units)))
+            }
+            "substring" => {
+                let Str(s) = receiver else {
+                    return Err(Error("substring receiver"));
+                };
+                self.charge(s.len())?;
+                let units: Vec<_> = s.encode_utf16().collect();
+                let a = (first.number() as usize).min(units.len());
+                let b = if second == U {
+                    units.len()
+                } else {
+                    (second.number() as usize).min(units.len())
+                };
+                Ok(text(String::from_utf16_lossy(&units[a.min(b)..a.max(b)])))
+            }
+            "charCodeAt" => Ok(Num(receiver
+                .string()
+                .encode_utf16()
+                .nth(first.number() as i32 as usize)
+                .map_or(f64::NAN, |c| c as f64))),
+            "forEach" | "map" | "filter" | "some" | "every" | "array.indexOf" | "array.slice" => {
+                let len = self.get(&receiver, "length")?.number() as usize;
+                if len > 16384 {
+                    return Err(Error("array length"));
+                }
+                let mut out = vec![];
+                let pos = |n: i64| {
+                    if n < 0 {
+                        (len as i64 + n).max(0) as usize
+                    } else {
+                        (n as usize).min(len)
+                    }
+                };
+                let start = if name.starts_with("array.") {
+                    pos(if name == "array.slice" {
+                        first.number()
+                    } else {
+                        second.number()
+                    } as i64)
+                } else {
+                    0
+                };
+                let stop = if name == "array.slice" && second != U {
+                    pos(second.number() as i64)
+                } else {
+                    len
+                };
+                for i in start..stop {
+                    if let Obj(index) = receiver {
+                        if name != "array.slice"
+                            && !self.state.heap[index].props.contains_key(&i.to_string())
+                        {
+                            continue;
+                        }
+                    }
+                    let item = self.get(&receiver, &i.to_string())?;
+                    if name == "array.indexOf" {
+                        if item == first {
+                            return Ok(Num(i as f64));
+                        }
+                        continue;
+                    }
+                    if name == "array.slice" {
+                        out.push(item);
+                        continue;
+                    }
+                    let v = self.invoke(
+                        first.clone(),
+                        second.clone(),
+                        vec![item.clone(), Num(i as f64), receiver.clone()],
+                    )?;
+                    match name {
+                        "map" => out.push(v),
+                        "filter" if v.truth() => out.push(item),
+                        "some" if v.truth() => return Ok(Bool(true)),
+                        "every" if !v.truth() => return Ok(Bool(false)),
+                        _ => {}
+                    }
+                }
+                match name {
+                    "forEach" => Ok(U),
+                    "array.indexOf" => Ok(Num(-1.)),
+                    "some" => Ok(Bool(false)),
+                    "every" => Ok(Bool(true)),
+                    _ => self.array(out),
+                }
+            }
+            "splice" | "shift" | "unshift" | "reverse" => {
+                let Obj(id) = receiver else {
+                    return Err(Error("array receiver"));
+                };
+                let len = self.get(&receiver, "length")?.number() as usize;
+                if len > 16384 {
+                    return Err(Error("array length"));
+                }
+                self.charge(len * 12)?;
+                let mut vals = Vec::with_capacity(len);
+                for i in 0..len {
+                    vals.push(self.get(&receiver, &i.to_string())?)
+                }
+                let result = match name {
+                    "reverse" => {
+                        vals.reverse();
+                        receiver
+                    }
+                    "shift" => {
+                        if len > 0 {
+                            vals.remove(0)
+                        } else {
+                            U
+                        }
+                    }
+                    "unshift" => {
+                        vals.splice(0..0, args);
+                        Num(vals.len() as f64)
+                    }
+                    _ => {
+                        let start = first.number() as i64;
+                        let start = if start < 0 {
+                            (len as i64 + start).max(0) as usize
+                        } else {
+                            (start as usize).min(len)
+                        };
+                        let count = if args.len() == 1 {
+                            len - start
+                        } else {
+                            (second.number() as usize).min(len - start)
+                        };
+                        let removed = vals
+                            .splice(start..start + count, args.into_iter().skip(2))
+                            .collect();
+                        self.array(removed)?
+                    }
+                };
+                if vals.len() > 16384 {
+                    return Err(Error("array length"));
+                }
+                let props = &mut self.state.heap[id].props;
+                for i in vals.len()..len {
+                    props.remove(&i.to_string());
+                }
+                props.insert("length".into(), Num(vals.len() as f64));
+                for (i, v) in vals.into_iter().enumerate() {
+                    props.insert(i.to_string(), v);
+                }
+                Ok(result)
+            }
+            "concat" => {
+                let mut values = vec![];
+                for item in std::iter::once(receiver).chain(args) {
+                    if let Obj(index) = item {
+                        if self.state.heap[index].array {
+                            let len = self.get(&item, "length")?.number() as usize;
+                            if len > 16384 - values.len() {
+                                return Err(Error("array length"));
+                            }
+                            for i in 0..len {
+                                values.push(self.get(&item, &i.to_string())?)
+                            }
+                            continue;
+                        }
+                    }
+                    if values.len() >= 16384 {
+                        return Err(Error("array length"));
+                    }
+                    values.push(item);
+                }
+                self.array(values)
             }
             "push" | "pop" | "join" => {
                 let Obj(i) = receiver else {
@@ -1068,6 +1447,7 @@ pub(super) fn execute(
         }
     }
     // A snapshot renderer advances a virtual clock instead of sleeping the VM.
+    let mut event_budget = 500_000usize;
     for _ in 0..128 {
         let Some((index, _)) = vm
             .state
@@ -1080,10 +1460,11 @@ pub(super) fn execute(
         };
         let job = vm.state.pending.remove(index);
         vm.owner = job.owner;
-        vm.steps = 10000;
-        vm.bytes = 131072;
+        vm.steps = event_budget.min(200_000);
+        vm.bytes = 1048576;
         vm.state.now = job.at;
         let saved = vm.state.clone();
+        let before = vm.steps;
         if let Err(e) = vm
             .invoke(job.callback, Obj(GLOBAL), job.args)
             .and_then(|_| vm.flush(title))
@@ -1092,6 +1473,7 @@ pub(super) fn execute(
             completed.remove(&vm.owner);
             log.push(format!("#{} callback: {}", vm.owner, e.message()));
         }
+        event_budget -= before - vm.steps;
     }
     for job in vm.state.pending {
         if completed.remove(&job.owner) {
