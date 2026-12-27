@@ -37,7 +37,8 @@ def transfer(url, jar, body=None, image=False, save=True):
         raise ValueError("Solo se admiten direcciones HTTP y HTTPS")
     cmd = ["curl", "-q", "-gsSL", "--proto", "=https,http", "--max-redirs", "8",
            "--max-time", "6" if image else "25", "--max-filesize", "2000000" if image else "8000000",
-           "-A", "asteroid-rust"]
+           "-A", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
+           "-H", "Accept-Language: es-ES,es;q=0.9"]
     if jar is not None:
         cmd += ["-b", str(jar)]
     if image:
@@ -169,7 +170,9 @@ def load(url, jar, body=None, stage=None, viewport=(1100, 680)):
 
 
 def fetch_images(page, jar, emit):
-    for src in list(page.tree.images)[:10]:
+    from urllib.parse import urljoin
+    for raw_src in list(page.tree.images)[:10]:
+        src = urljoin(page.url, raw_src)
         if src in page.images or not valid(src):
             continue
         same_origin = urlsplit(src)[:2] == urlsplit(page.url)[:2]

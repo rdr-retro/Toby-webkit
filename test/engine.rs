@@ -51,7 +51,9 @@ mod android {
                 "--max-filesize",
                 "8000000",
                 "-A",
-                "asteroid-rust",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
+                "-H",
+                "Accept-Language: es-ES,es;q=0.9",
                 "-w",
                 "\n%{http_code}\n%{content_type}\n%{redirect_url}",
                 "--",
@@ -298,17 +300,42 @@ fn paint(page: web::Page) {
                 .collect::<String>();
                 let paths = polygons
                     .into_iter()
-                    .map(|points| {
-                        list(
-                            &points
+                    .map(|(fill, group)| {
+                        format!(
+                            "{fill:08x}:{}",
+                            group
                                 .into_iter()
-                                .flat_map(|(x, y)| [x, y])
-                                .collect::<Vec<_>>(),
+                                .map(|points| list(
+                                    &points
+                                        .into_iter()
+                                        .flat_map(|(x, y)| [x, y])
+                                        .collect::<Vec<_>>(),
+                                ))
+                                .collect::<Vec<_>>()
+                                .join("|")
                         )
                     })
                     .collect::<Vec<_>>()
                     .join(";");
-                println!("box\t{depth}\t{}\t{:?}\t{:?}\t{:?}\t{}\t{flags}\t{:08x}\t{:08x}\t{:08x}\t{:08x}\t{}\t{}\t{dims}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{paths}",
+                let opt = |v: Option<f32>| v.unwrap_or(-99999.);
+                let extra = list(&[
+                    g.position as f32,
+                    opt(g.inset[0]), opt(g.inset[1]), opt(g.inset[2]), opt(g.inset[3]),
+                    opt(g.inset_pct[0]), opt(g.inset_pct[1]), opt(g.inset_pct[2]), opt(g.inset_pct[3]),
+                    g.opacity,
+                    g.hidden as u8 as f32,
+                    g.overflow_hidden as u8 as f32,
+                    opt(g.max_height),
+                    g.flex_grow, g.flex_shrink,
+                    g.align_self as f32, g.order as f32, g.z_index as f32,
+                    g.shadow.map_or(0., |sh| sh.0), g.shadow.map_or(0., |sh| sh.1),
+                    g.shadow.map_or(0., |sh| sh.2),
+                    g.translate.0, g.translate.1, g.translate_pct.0, g.translate_pct.1,
+                    g.wrap as u8 as f32, opt(g.min_pct),
+                ]);
+                let shadow_color = g.shadow.map_or(0, |sh| sh.3);
+                let bg_image = hex(&g.bg_image);
+                println!("box\t{depth}\t{}\t{:?}\t{:?}\t{:?}\t{}\t{flags}\t{:08x}\t{:08x}\t{:08x}\t{:08x}\t{}\t{}\t{dims}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{paths}\t{extra}\t{shadow_color:08x}\t{bg_image}",
                     hex(&tag),s.display,s.float,s.align,s.size,s.color,s.background.unwrap_or(0),
                     s.border_color,g.fill.unwrap_or(s.color),list(&s.margin),list(&s.padding),
                     g.justify,g.items,g.valign,hex(&url),hex(&label),hex(&kind),

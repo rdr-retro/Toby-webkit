@@ -39,6 +39,16 @@ class Node:
             self.minw = self.bw = self.radius = self.items = self.justify = self.valign = 0
             self.minh = 0
             self.nowrap = False
+            self.position = 0
+            self.inset = self.inset_pct = (-99999,)*4
+            self.opacity, self.hidden, self.overflow = 1, False, False
+            self.maxh, self.grow, self.shrink = -99999, 0, 1
+            self.align_self = self.order = self.z = 0
+            self.shadow = (0, 0, 0)
+            self.shadow_color = "00000000"
+            self.translate = self.translate_pct = (0, 0)
+            self.wrap, self.min_pct = False, -99999
+            self.bg_image = ""
             return
         self.tag = decode(p[1])
         self.display, self.flt, self.align = p[2:5]
@@ -53,11 +63,37 @@ class Node:
         self.url, self.label, self.kind = map(decode, p[17:20])
         self.form, self.name, self.value = int(p[20]), decode(p[21]), decode(p[22])
         self.view = numbers(p[23])
-        self.paths = [numbers(poly) for poly in p[24].split(";") if poly]
+        self.paths = []
+        for poly in p[24].split(";"):
+            if not poly:
+                continue
+            fill, _, coords = poly.partition(":")
+            group = [numbers(part) for part in (coords or poly).split("|") if part]
+            self.paths.append((fill if coords else None, group))
+        extra = numbers(p[25]) if len(p) > 25 and p[25] else (0,)*27
+        (self.position, *rest) = extra
+        self.inset, self.inset_pct = tuple(rest[0:4]), tuple(rest[4:8])
+        (self.opacity, hidden, overflow, self.maxh, self.grow, self.shrink,
+         self.align_self, self.order, self.z) = rest[8:17]
+        self.hidden, self.overflow = hidden == 1, overflow == 1
+        self.shadow = tuple(rest[17:20])
+        self.translate, self.translate_pct = tuple(rest[20:22]), tuple(rest[22:24])
+        self.wrap = len(rest) > 24 and rest[24] == 1
+        self.min_pct = rest[25] if len(rest) > 25 else -99999
+        self.shadow_color = p[26] if len(p) > 26 else "00000000"
+        self.bg_image = decode(p[27]) if len(p) > 27 and p[27] else ""
 
     @property
     def block(self):
-        return self.display in ("Block", "Flex", "Row", "Table", "Cell")
+        return self.display in ("Block", "Flex", "Grid", "Row", "Table", "Cell")
+
+    @property
+    def gone(self):
+        return self.hidden or self.opacity == 0
+
+    @property
+    def absolute(self):
+        return self.position in (2, 3)
 
 
 class Tree:
@@ -80,6 +116,8 @@ class Tree:
             self.parents.append(node)
             if node.tag == "img" and node.url:
                 self.images[node.url] = None
+            if node.bg_image:
+                self.images[node.bg_image] = None
 
 
 class Fragment:
@@ -137,7 +175,7 @@ class Layout:
                 self.images[n.url] = None
         return self.images.get(n.url)
 
-    def layout(self, n, available, shrink=False, forced=None):
+    def layout(self, n, available, shrink=False, forced=None, forced_h=None, parent_h=None):
         """Resolve the content width before measuring descendants and height after."""
         self.boxes += 1
         if self.boxes > 75000:
@@ -156,7 +194,14 @@ class Layout:
             width = min(extent, max(0, explicit - (dx if n.border_box else 0)))
         else:
             width = None
-        height = None if n.h < 0 else max(0, n.h - (dy if n.border_box else 0))
+        vh = parent_h if parent_h is not None else self.browser.viewport()[1]
+        height = None
+        if forced_h is not None:
+            height = max(0, forced_h - dy)
+        elif n.h >= 0:
+            height = max(0, n.h - (dy if n.border_box else 0))
+        elif n.hp >= 0 and vh:
+            height = max(0, vh * n.hp / 100 - (dy if n.border_box else 0))
         cap = extent if width is None else width
         fit = width is None and (shrink or not n.block or n.flt != "None")
         box = Fragment(n)
@@ -180,10 +225,10 @@ class Layout:
                 ih = self.font(n).metrics("linespace") if n.label else 0
             intrinsic = iw if height is None or not ih else height * iw / ih
             natural_h = (min(cap, intrinsic) if width is None else width)*ih/iw if iw else ih
-        elif n.display in ("Flex", "InlineFlex", "Row"):
+        elif n.display in ("Flex", "InlineFlex", "Grid", "Row"):
             intrinsic, natural_h = self.flex(box, cap, height, fit)
         else:
-            intrinsic, natural_h = self.flow(box, cap, fit)
+            intrinsic, natural_h = self.flow(box, cap, fit, height)
         if width is None:
             width = min(extent, intrinsic) if fit else extent
         minimum = max(0, n.minw - (dx if n.border_box else 0))
@@ -191,15 +236,61 @@ class Layout:
         box.ch = natural_h if height is None else height
         if n.minh > 0:
             box.ch = max(box.ch, n.minh - (dy if n.border_box else 0))
+        if n.maxh > -99999:
+            box.ch = min(box.ch, max(0, n.maxh - (dy if n.border_box else 0)))
         box.left, box.top = ml + pl, mt + pt
         box.w = max(0, box.cw + dx + ml + mr)
         box.h = max(0, box.ch + dy + mt + mb)
         return box
 
+    def place_absolutes(self, box, cap, height):
+        n = box.node
+        for c in n.children:
+            if isinstance(c, str) or not c.absolute or c.gone:
+                continue
+            f = self.layout(c, cap, True)
+            top, right, bottom, left = c.inset
+            tp, rp, bp, lp = c.inset_pct
+            h = height if height is not None else box.ch
+            x = left if left > -99999 else (cap * lp / 100 if lp > -99999 else
+                (cap - right - f.w if right > -99999 else
+                 (cap - cap * rp / 100 - f.w if rp > -99999 else 0)))
+            y = top if top > -99999 else (h * tp / 100 if tp > -99999 else
+                (h - bottom - f.h if bottom > -99999 else
+                 (h - h * bp / 100 - f.h if bp > -99999 else 0)))
+            box.place(f, x, y)
+
     def flex(self, box, cap, height, fit):
         n = box.node
         row = n.display == "Row"
-        children = [c for c in n.children if not isinstance(c, str) or c.strip()]
+        if n.display == "Grid":
+            n = box.node
+            children = [c for c in n.children
+                        if (not isinstance(c, str) or c.strip()) and not getattr(c, "gone", False)
+                        and not getattr(c, "absolute", False)]
+            fragments = []
+            for c in children:
+                if isinstance(c, str):
+                    f = self.font(n)
+                    fragments.append(Fragment(n, self.measure(f, c.strip()), f.metrics("linespace"), c.strip()))
+                else:
+                    fragments.append(self.layout(c, cap, True, parent_h=height))
+            if not fragments:
+                self.place_absolutes(box, cap, height)
+                return 0, 0
+            w = max(f.w for f in fragments)
+            h = sum(f.h for f in fragments) + n.gap * (len(fragments) - 1)
+            total_h = height if height is not None else h
+            pos = offset(n.justify, max(0, total_h - h))
+            for f in fragments:
+                box.place(f, offset(n.items, (w if fit else cap) - f.w), pos)
+                pos += f.h + n.gap
+            self.place_absolutes(box, cap, height)
+            return w, h
+        children = [c for c in n.children
+                    if (not isinstance(c, str) or c.strip()) and not getattr(c, "gone", False)
+                    and not getattr(c, "absolute", False)]
+        children.sort(key=lambda c: getattr(c, "order", 0))
         fragments = []
         for c in children:
             if isinstance(c, str):
@@ -208,7 +299,7 @@ class Layout:
             elif row and c.wp >= 0:
                 fragments.append(None)
             else:
-                fragments.append(self.layout(c, cap, not n.column or n.items != 0))
+                fragments.append(self.layout(c, cap, not n.column or n.items != 0, parent_h=height))
         if not fragments:
             return 0, 0
         gap = n.gap
@@ -228,8 +319,41 @@ class Layout:
                 elif f and fixed > cap - remaining and fixed and not isinstance(c, str):
                     size = (cap - remaining - gaps) * f.w / fixed
                     fragments[i] = self.layout(c, size, forced=size)
+        if not row and not n.column and n.wrap and not fit:
+            lines, line, used = [], [], 0
+            for child, part in zip(children, fragments):
+                if line and used + gap + part.w > cap:
+                    lines.append(line); line, used = [], 0
+                if line: used += gap
+                used += part.w; line.append((child, part))
+            if line: lines.append(line)
+            if len(lines) > 1:
+                y, widest = 0, 0
+                for line in lines:
+                    lw = sum(f.w for _, f in line) + gap * (len(line) - 1)
+                    lh = max(f.h for _, f in line)
+                    widest = max(widest, lw)
+                    x = offset(n.justify if n.justify < 3 else 0, cap - lw)
+                    extra_gap = 0
+                    if n.justify >= 3 and len(line) > 1:
+                        extra_gap = (cap - lw) / (len(line) + {3: -1, 4: 1, 5: 0}[n.justify])
+                        x = extra_gap * {3: 0, 4: 1, 5: 0.5}[n.justify]
+                    for child, part in line:
+                        align = getattr(child, "align_self", 0) or n.items
+                        box.place(part, x, y + offset(align, lh - part.h))
+                        x += part.w + gap + extra_gap
+                    y += lh + gap
+                self.place_absolutes(box, cap, height)
+                return widest, y - gap
         if not row and not n.column:
             total = sum(f.w for f in fragments)
+            grow = sum(getattr(c, "grow", 0) for c in children)
+            if grow and not fit and total + gaps < cap:
+                free = cap - total - gaps
+                for i, (child, part) in enumerate(zip(children, fragments)):
+                    if not isinstance(child, str) and child.grow:
+                        size = part.w + free * child.grow / grow
+                        fragments[i] = self.layout(child, size, forced=size)
             if total + gaps > cap and total:
                 factor = max(0, cap - gaps) / total
                 for i, (child, part) in enumerate(zip(children, fragments)):
@@ -237,6 +361,14 @@ class Layout:
                         size = max(child.minw, part.w * factor)
                         fragments[i] = self.layout(child, size, forced=size)
         if n.column:
+            grow = sum(getattr(c, "grow", 0) for c in children)
+            h0 = sum(f.h for f in fragments) + gaps
+            if grow and height is not None and h0 < height:
+                free_h = height - h0
+                for i, (child, part) in enumerate(zip(children, fragments)):
+                    if not isinstance(child, str) and child.grow:
+                        fragments[i] = self.layout(child, cap, n.items != 0,
+                                                   forced_h=part.h + free_h * child.grow / grow)
             w = max(f.w for f in fragments)
             h = sum(f.h for f in fragments) + gaps
             free = max(0, (height if height is not None else h) - h)
@@ -245,23 +377,29 @@ class Layout:
             h = max(f.h for f in fragments)
             free = 0 if fit else max(0, cap - w)
         pos = offset(n.justify, free)
-        if n.justify >= 3:
+        if n.column and n.justify >= 3 and len(fragments) > 1:
+            extra = free / (len(fragments) + {3: -1, 4: 1, 5: 0}[n.justify])
+            gap += extra
+            pos = extra * {3: 0, 4: 1, 5: 0.5}[n.justify]
+        if not n.column and n.justify >= 3:
             extra = free / max(1, len(fragments) + {3: -1, 4: 1, 5: 0}[n.justify])
             gap += extra
             pos = extra * {3: 0, 4: 1, 5: 0.5}[n.justify]
         for f in fragments:
             if n.column:
-                box.place(f, offset(n.items, (w if fit else cap) - f.w), pos)
+                align = f.node.align_self or n.items
+                box.place(f, offset(align, (w if fit else cap) - f.w), pos)
                 pos += f.h + gap
             else:
-                align = f.node.valign or n.valign if row else n.items
+                align = f.node.valign or n.valign if row else (f.node.align_self or n.items)
                 cross = (height if height is not None else h) - f.h
                 y = cross/2 if align == 1 else offset(align, cross)
                 box.place(f, pos, y)
                 pos += f.w + gap
+        self.place_absolutes(box, cap, height)
         return w, h
 
-    def flow(self, box, cap, fit):
+    def flow(self, box, cap, fit, height=None):
         n = box.node
         f = self.font(n)
         leading = n.line if n.line >= 0 else f.metrics("linespace")
@@ -310,6 +448,8 @@ class Layout:
                 start += lo
 
         for child in n.children:
+            if not isinstance(child, str) and (child.gone or child.absolute):
+                continue
             if isinstance(child, str):
                 if not n.size:
                     continue
@@ -335,7 +475,7 @@ class Layout:
                     parts, total, tall = [], 0, 0
                     group = [child]
                     # el grupo se completa en el bucle principal vía marca
-                    part = self.layout(child, cap, True)
+                    part = self.layout(child, cap, True, parent_h=height)
                     if rows and rows[-1][4] == "Float" + child.flt and abs(rows[-1][2] + rows[-1][3] - y) < 0.1:
                         old_parts, old_w, old_y, old_h, _ = rows.pop()
                         y = old_y
@@ -348,7 +488,7 @@ class Layout:
                     widest = max(widest, total)
                     y += tall
                     continue
-                part = self.layout(child, cap, fit or not child.block)
+                part = self.layout(child, cap, fit or not child.block, parent_h=height)
                 if child.block:
                     flush()
                     align = n.align
@@ -360,6 +500,8 @@ class Layout:
                 else:
                     inline(part)
         flush()
+        bottom = max((c.y + c.h for c in box.children), default=0)
+        self.place_absolutes(box, cap, bottom)
         actual = min(cap, widest) if fit else cap
         for parts, width, top, height, align in rows:
             start = offset(align, actual-width)
@@ -406,9 +548,10 @@ class Button(tk.Canvas):
 
 class Painter(Layout):
     def render(self, width):
+        self._svg_photos = []
         fragment = self.layout(self.page.tree.root, width)
         self.paint(fragment, 0, 0, self.page.bg)
-        self.browser.photos = list(self.images.values())
+        self.browser.photos = list(self.images.values()) + self._svg_photos
         bounds = self.canvas.bbox("all")
         bottom = max(fragment.h, bounds[3] if bounds else 0)
         self.canvas.configure(scrollregion=(0, 0, width, max(self.canvas.winfo_height(), bottom)))
@@ -464,6 +607,9 @@ class Painter(Layout):
     def paint(self, box, x, y, backdrop, link=""):
         n, c = box.node, self.canvas
         x, y = x+box.x, y+box.y
+        if box.text is None:
+            x += n.translate[0] + box.w * n.translate_pct[0] / 100
+            y += n.translate[1] + box.h * n.translate_pct[1] / 100
         fg = blend(n.fg, backdrop)
         if box.text is not None:
             if box.h and n.fg[:2] != "00":
@@ -480,20 +626,60 @@ class Painter(Layout):
         fg = blend(n.fg, bg)
         outline = None
         control = n.tag in ("input", "textarea", "button", "select")
-        if w > 0 and h > 0 and not (control and is_button(n)) and (n.bg[:2] != "00" or n.bw or control):
+        if n.shadow_color[:2] != "00" and w > 0 and h > 0:
+            dx, dy, blur = n.shadow
+            rounded(c, left+dx, top+dy, w, h, n.radius, blend(n.shadow_color, backdrop))
+        if w > 0 and h > 0 and not (control and is_button(n)) and (n.bg[:2] != "00" or n.bw):
             stroke = blend(n.stroke, bg) if n.bw else ""
             outline = rounded(c, left+n.bw/2, top+n.bw/2, w-n.bw, h-n.bw,
                               n.radius, bg, stroke, n.bw)
+        if n.bg_image and box.cw > 0 and box.ch > 0:
+            from urllib.parse import urljoin
+            url = urljoin(self.page.url, n.bg_image)
+            image = self.photo(type("N", (), {"url": url})())
+            if image:
+                if abs(image.width()-box.cw) > 1 or abs(image.height()-box.ch) > 1:
+                    image = self.resize(type("N", (), {"url": url})(), image, round(box.cw), round(box.ch))
+                c.create_image(x+box.cw/2, y+box.ch/2, image=image, tags="image")
         if control:
             self.control(n, left, top, w, h, fg, bg, backdrop, outline)
         elif n.tag == "svg":
             vx, vy, vw, vh = n.view
             scale = min(box.cw/max(vw, 0.001), box.ch/max(vh, 0.001))
             tx, ty = x+(box.cw-vw*scale)/2-vx*scale, y+(box.ch-vh*scale)/2-vy*scale
-            for coords in n.paths:
-                if len(coords) >= 6:
-                    points = [(ty if i % 2 else tx) + v*scale for i, v in enumerate(coords)]
-                    c.create_polygon(points, fill=blend(n.fill, bg), outline="", tags="svg")
+            for fill, group in n.paths:
+                shapes = [[(ty if i % 2 else tx) + v*scale for i, v in enumerate(coords)]
+                          for coords in group if len(coords) >= 6]
+                if not shapes:
+                    continue
+                colour = blend(fill or n.fill, bg)
+                if len(shapes) == 1:
+                    c.create_polygon(shapes[0], fill=colour, outline="", tags="svg")
+                    continue
+                # Even-odd: subpaths of one path punch holes (the "o"
+                # in a logo). Rasterise with XOR when Pillow is present.
+                try:
+                    from PIL import Image, ImageDraw, ImageTk
+                    xs = [v for sh in shapes for v in sh[0::2]]
+                    ys = [v for sh in shapes for v in sh[1::2]]
+                    x0, y0 = int(min(xs)), int(min(ys))
+                    w = max(1, int(max(xs)) - x0 + 1); h = max(1, int(max(ys)) - y0 + 1)
+                    mask = Image.new("L", (w, h), 0)
+                    for sh in shapes:
+                        layer = Image.new("L", (w, h), 0)
+                        ImageDraw.Draw(layer).polygon(
+                            [(sh[i] - x0, sh[i+1] - y0) for i in range(0, len(sh), 2)], fill=255)
+                        mask = Image.frombytes("L", (w, h), bytes(
+                            a ^ b for a, b in zip(mask.tobytes(), layer.tobytes())))
+                    rgb = tuple(int(colour[i:i+2], 16) for i in (1, 3, 5))
+                    img = Image.new("RGBA", (w, h), rgb + (255,))
+                    img.putalpha(mask)
+                    photo = ImageTk.PhotoImage(img)
+                    self._svg_photos.append(photo)
+                    c.create_image(x0, y0, image=photo, anchor="nw", tags="svg")
+                except Exception:
+                    for sh in shapes:
+                        c.create_polygon(sh, fill=colour, outline="", tags="svg")
         elif n.tag == "img":
             image = self.photo(n)
             if image and box.cw > 0 and box.ch > 0:
@@ -506,6 +692,8 @@ class Painter(Layout):
             c.create_text(x-11, y+n.size/2, text="\u2022", fill=fg, font=self.font(n))
         dest = n.url if n.tag == "a" else link
         for child in box.children:
+            if n.overflow and box.ch and child.y > box.ch:
+                continue
             self.paint(child, x, y, bg, dest)
         if n.tag == "a" and n.url and w and h:
             self.browser.links.append((left, top, left+w, top+h, n.url))

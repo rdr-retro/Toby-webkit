@@ -35120,7 +35120,7 @@ pub(crate) fn http_request(
         let mut req = format!("{method} {target} HTTP/1.1\r\nHost: {host_port}\r\n");
         let has = |name: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
         if !has("user-agent") {
-            req.push_str("User-Agent: asteroid-rust\r\n");
+            req.push_str("User-Agent: Mozilla/5.0 (Linux; Android 14; SM-M115F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36\r\nAccept-Language: es-ES,es;q=0.9\r\n");
         }
         if !has("accept-encoding") {
             req.push_str("Accept-Encoding: identity\r\n");
