@@ -28421,10 +28421,11 @@ impl Vm {
                         (data.clone(), base, data)
                     }
                 };
+                let enabled = web_scripts_enabled(self, recv);
                 let page = if name == "loadUrl" {
-                    crate::web::load_page(&target, self.density)
+                    crate::web::load_page(&target, self.density, enabled)
                 } else {
-                    Ok(crate::web::render_html(&data, &base, 0, self.density))
+                    Ok(crate::web::render_with_scripts(&data, &base, self.density, enabled))
                 };
                 match page {
                     Ok(page) => {
@@ -28491,7 +28492,11 @@ impl Vm {
                 }
             }
             ("getSettings", _) => {
-                let h = self.alloc_object("Landroid/webkit/WebSettings;")?;
+                let class = "Landroid/webkit/WebSettings;";
+                let cached = self.obj_field(recv, "Landroid/webkit/WebView;", "mSettings", class);
+                if cached != 0 { return Ok(Outcome::ReturnObject(cached)); }
+                let h = self.alloc_object(class)?;
+                self.set_obj_field(recv, "Landroid/webkit/WebView;", "mSettings", class, h);
                 Ok(Outcome::ReturnObject(h))
             }
             ("getDrawable", "()Landroid/graphics/drawable/Drawable;") => {
@@ -35208,6 +35213,12 @@ fn make_text_node(vm: &mut Vm, text: &str, size_sp: f32) -> Result<crate::gui::V
     Ok(node)
 }
 
+fn web_scripts_enabled(vm: &Vm, recv: u32) -> bool {
+    let class = "Landroid/webkit/WebSettings;";
+    let settings = vm.obj_field(recv, "Landroid/webkit/WebView;", "mSettings", class);
+    settings != 0 && vm.obj_field(settings, class, "ws:JavaScriptEnabled", "Z") != 0
+}
+
 fn install_web_page(
     vm: &mut Vm,
     recv: u32,
@@ -35354,7 +35365,7 @@ fn web_hist_get_current_item(recv: u32) -> Option<String> {
 /// No toca el historial (lo hace el llamador). Usado por goBack/goForward
 /// para recargar la URL real del historial.
 fn web_navigate(vm: &mut Vm, recv: u32, url: String) {
-    let page = crate::web::load_page(&url, vm.density);
+    let page = crate::web::load_page(&url, vm.density, web_scripts_enabled(vm, recv));
     match page {
         Ok(page) => {
             let uh = vm.alloc_string(&url);

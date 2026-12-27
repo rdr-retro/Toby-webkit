@@ -1,10 +1,6 @@
-//! Minimal HTML/CSS renderer for WebView on Windows.
-//!
-//! Milestone 1 intentionally covers static HTML: text, links, headings,
-//! paragraphs, basic inline tags and small CSS. It does not run JavaScript,
-//! load external stylesheets, or execute `javascript:` URLs. The output is a
-//! `TextView` with `ViewNode.text_runs`, so the existing Android layout and
-//! scroll machinery does the real work.
+//! Portable text renderer for WebView and the standalone test browser.
+#[path = "js.rs"]
+mod js;
 
 use crate::gui::TextRun;
 
@@ -989,11 +985,16 @@ fn collect_forms(root: &Node, base: &str, forms: &mut Vec<GetForm>) {
 }
 
 pub(crate) fn render_html(html: &str, base: &str, _width: i32, density: f32) -> Page {
-    let root = Node::Element(parse_document(html));
+    render_with_scripts(html, base, density, false)
+}
+
+pub(crate) fn render_with_scripts(html: &str, base: &str, density: f32, enabled: bool) -> Page {
+    let mut root = Node::Element(parse_document(html));
+    let mut title = find_tag_text(&root, "title").unwrap_or_default();
+    if enabled { js::run(&mut root, &mut title); }
     let mut css = Vec::new();
     collect_css(&root, &mut css);
     let rules = parse_stylesheet(&css.join("\n"));
-    let title = find_tag_text(&root, "title").unwrap_or_default();
     let mut builder = Builder::new();
     render_node(&root, &mut Vec::new(), &mut builder, &Style::default(), &rules, base, density);
     let background = builder.background;
@@ -1014,7 +1015,7 @@ pub(crate) fn empty_page(title: &str) -> Page {
     }
 }
 
-pub(crate) fn load_page(url: &str, density: f32) -> Result<Page, String> {
+pub(crate) fn load_page(url: &str, density: f32, enabled: bool) -> Result<Page, String> {
     if url.eq_ignore_ascii_case("about:blank") {
         return Ok(empty_page("about:blank"));
     }
@@ -1023,7 +1024,7 @@ pub(crate) fn load_page(url: &str, density: f32) -> Result<Page, String> {
             return Err("data: URL sin cuerpo".into());
         };
         let body = percent_decode(payload);
-        return Ok(render_html(&body, url, 0, density));
+        return Ok(render_with_scripts(&body, url, density, enabled));
     }
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(format!("esquema no soportado: {url}"));
@@ -1036,7 +1037,7 @@ pub(crate) fn load_page(url: &str, density: f32) -> Result<Page, String> {
     let mime = response.headers.iter().find(|(k,_)| k.eq_ignore_ascii_case("content-type"))
         .map_or("", |(_,v)| v.as_str());
     let html = decode_html(&response.body, mime);
-    Ok(render_html(&html, url, 0, density))
+    Ok(render_with_scripts(&html, url, density, enabled))
 }
 
 fn decode_html(bytes: &[u8], mime: &str) -> String {
@@ -1166,5 +1167,27 @@ mod tests {
         let page = render_html("<form action='/find'><input type=hidden name=x value='a&amp;b'><input name=q title=Search><input type=submit value=Go></form>", "https://example.org/", 0, 1.);
         assert_eq!(page.text, "[ Search ] [ Go ]");
         assert_eq!(page.forms[0].submit("a + b"), "https://example.org/find?x=a%26b&q=a+%2B+b");
+    }
+
+    #[test]
+    fn inline_script_updates_dom_before_css() {
+        let html = r#"<style>.ok {font-weight:bold}</style><p id=x>before</p>
+            <script>const n = 2 + 3; let key = 'x';
+            document.title = 'Total ' + n;
+            document.getElementById(key).textContent = 'a < b';
+            document.getElementById('x').className = 'ok';
+            document.getElementById('x').style.color = 'red';</script>"#;
+        assert_eq!(render_html(html, "", 0, 1.).text, "before");
+        let page = render_with_scripts(html, "", 1., true);
+        assert_eq!(page.title, "Total 5");
+        assert_eq!(page.text, "a < b");
+        assert_eq!(page.runs[0].color, Some(0xffff0000));
+        assert!(page.runs[0].bold);
+    }
+
+    #[test]
+    fn unsupported_scripts_do_not_partially_execute() {
+        let page = render_with_scripts("<title>safe</title><script>document.title='bad';while(true){}</script><script type='application/json'>document.title='bad'</script><script src='x'>document.title='bad'</script>", "", 1., true);
+        assert_eq!(page.title, "safe");
     }
 }

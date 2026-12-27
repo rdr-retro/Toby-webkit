@@ -86,7 +86,7 @@ fn show(page: &web::Page) {
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let url = args.next().ok_or("engine URL [query]")?;
-    let page = web::load_page(&url, 1.)?;
+    let page = web::load_page(&url, 1., true)?;
     show(&page);
     if let Some(input) = args.next() {
         let form = page.forms.first().ok_or("No GET form")?;
@@ -94,7 +94,7 @@ fn main() -> Result<(), String> {
         if !target.starts_with("https://") || target.split('/').nth(2) != url.split('/').nth(2) {
             return Err("Expected same HTTPS host".into());
         }
-        let result = web::load_page(&target, 1.)?;
+        let result = web::load_page(&target, 1., true)?;
         show(&result);
         if result.links.iter().any(|(_, _, href)| href.contains("/httpservice/retry/enablejs"))
             || result.text.trim().is_empty()
