@@ -144,7 +144,7 @@ fn execution_requires_a_valid_dom_target() {
     let p = super::render_with_scripts(html, "", 1., true);
     assert_eq!(p.scripts, (1, 2));
     assert_eq!(p.title, "continued");
-    assert!(p.script_log[0].contains("missing DOM"));
+    assert!(p.script_log[0].contains("invalid property assignment"));
 }
 
 #[test]
@@ -392,4 +392,75 @@ fn bitwise_casts_truncate_then_wrap_and_handle_nonfinite_values() {
     </script>"#;
     let page = super::render_with_scripts(source, "", 1., true);
     assert_eq!(page.title, "-3/-1/2/0/0/0", "{:?}", page.script_log);
+}
+
+#[test]
+fn document_events_have_receivers_and_observe_the_lifecycle() {
+    let source = r#"<script>
+    document.title=document.readyState;
+    const listen=function(e){
+        if(this===document && e.target===document && e.currentTarget===this)
+            document.title+='/'+e.type+'/'+document.readyState;
+    };
+    document.addEventListener('DOMContentLoaded',listen);
+    document.addEventListener('DOMContentLoaded',listen);
+    window.addEventListener('DOMContentLoaded',()=>document.title+='/bubble');
+    window.addEventListener('load',listen);
+    window.removeEventListener('load',listen);
+    window.onload=()=>document.title+='old';
+    window.onload=function(e){
+        document.title+='/'+e.type+'/'+document.readyState;
+        document.addEventListener('DOMContentLoaded',listen);
+    };
+    setTimeout(()=>document.title+='/timer',0);
+    </script>"#;
+    let page = super::render_with_scripts(source, "", 1., true);
+    assert_eq!(
+        page.title,
+        "loading/DOMContentLoaded/interactive/bubble/load/complete/timer",
+        "{:?}",
+        page.script_log
+    );
+}
+
+#[test]
+fn cancelling_a_timer_does_not_cancel_later_callbacks() {
+    let source = r#"<script>
+    const first=setTimeout(()=>document.title+='first',0);
+    setTimeout(()=>document.title+='second',1);
+    clearTimeout(first);
+    const third=setTimeout(()=>document.title+='third',2);
+    clearTimeout(third);
+    clearTimeout(first);
+    </script>"#;
+    let page = super::render_with_scripts(source, "", 1., true);
+    assert_eq!(page.title, "second", "{:?}", page.script_log);
+}
+
+#[test]
+fn location_component_changes_and_missing_dom_targets() {
+    let source = r#"<script>
+    window.addEventListener('load', function(){
+        if(document.getElementById('unknown')===null && !document.querySelector('#absent'))
+            location.search='q='+encodeURIComponent('caf\u00e9 /?&')+'&tag=#one';
+    });
+    </script>"#;
+    let base = "https://example.org/doc?old#top";
+    let p = super::render_with_scripts(source, base, 1., true);
+    assert_eq!(
+        p.effects.navigation.as_deref(),
+        Some("https://example.org/doc?q=caf%C3%A9%20%2F%3F%26&tag=%23one"),
+        "{:?}",
+        p.script_log
+    );
+    let path = "<script>document.location.pathname='new page?';</script>";
+    let p = super::render_with_scripts(path, base, 1., true);
+    assert_eq!(
+        p.effects.navigation.as_deref(),
+        Some("https://example.org/new%20page%3F?old")
+    );
+    let fragment = "<script>location.hash='next step';document.title=document.URL</script>";
+    let p = super::render_with_scripts(fragment, base, 1., true);
+    assert!(p.effects.navigation.is_none());
+    assert_eq!(p.title, "https://example.org/doc?old#next%20step");
 }

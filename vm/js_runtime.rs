@@ -102,8 +102,16 @@ impl Flow {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Task {
+    Timer(u32),
+    Ready(usize),
+    Load,
+    OnLoad,
+}
 #[derive(Clone)]
 struct Job {
+    kind: Task,
     owner: usize,
     at: u64,
     callback: V,
@@ -115,6 +123,8 @@ struct State {
     free: Vec<usize>,
     prototypes: BTreeMap<&'static str, usize>,
     pending: Vec<Job>,
+    next_timer: u32,
+    phase: &'static str,
     elements: BTreeMap<String, usize>,
     writes: Vec<(String, String, String)>,
     detached: BTreeMap<String, Node>,
@@ -179,6 +189,7 @@ impl<'a> Vm<'a> {
             "String",
             "Boolean",
             "parseInt",
+            "encodeURIComponent",
             "isNaN",
             "Object",
             "Array",
@@ -201,6 +212,12 @@ impl<'a> Vm<'a> {
             heap[i].props.insert("location".into(), Obj(LOCATION));
         }
         heap[DOC].props.insert("URL".into(), text(base));
+        heap[GLOBAL].props.insert("onload".into(), Null);
+        for id in [GLOBAL, DOC] {
+            for event in ["addEventListener", "removeEventListener"] {
+                heap[id].props.insert(event.into(), Native(event));
+            }
+        }
         heap[DOC].props.insert("cookie".into(), text(""));
         heap[LOCATION].props.extend([
             ("href".into(), text(base)),
@@ -274,7 +291,6 @@ impl<'a> Vm<'a> {
         for key in [
             "getElementById",
             "querySelector",
-            "addEventListener",
             "createElement",
             "createTextNode",
         ] {
@@ -301,6 +317,8 @@ impl<'a> Vm<'a> {
                 free: Vec::new(),
                 prototypes,
                 pending: vec![],
+                next_timer: 1,
+                phase: "loading",
                 elements: BTreeMap::new(),
                 writes: vec![],
                 detached: BTreeMap::new(),
@@ -390,6 +408,9 @@ impl<'a> Vm<'a> {
         None
     }
     fn get(&mut self, base: &V, k: &str) -> Res {
+        if *base == Obj(DOC) && k == "readyState" {
+            return Ok(text(self.state.phase));
+        }
         if matches!(base, U | Null) {
             return Err(Error("property of null or undefined"));
         }
@@ -539,9 +560,118 @@ impl<'a> Vm<'a> {
         matches!(v, Native(_))
             || matches!(v,Obj(i) if (self.state.heap[*i].function.is_some() || self.state.heap[*i].bound.is_some()))
     }
+    fn queue(&mut self, kind: Task, at: u64, callback: V, args: Vec<V>) -> Res<()> {
+        if self.state.pending.len() >= 128 {
+            return Err(Error("callback budget"));
+        }
+        self.state.pending.push(Job {
+            kind,
+            owner: self.owner,
+            at,
+            callback,
+            args,
+        });
+        Ok(())
+    }
+    fn run_job(&mut self, job: Job) -> Res {
+        let (kind, target) = match job.kind {
+            Task::Timer(_) => return self.invoke(job.callback, Obj(GLOBAL), job.args),
+            Task::Ready(id) => ("DOMContentLoaded", id),
+            Task::Load | Task::OnLoad => ("load", GLOBAL),
+        };
+        let event = self.alloc(Object {
+            props: BTreeMap::from([
+                ("type".into(), text(kind)),
+                ("target".into(), Obj(DOC)),
+                ("currentTarget".into(), Obj(target)),
+            ]),
+            ..Default::default()
+        })?;
+        self.invoke(job.callback, Obj(target), vec![Obj(event)])
+    }
+    fn url_encode(&mut self, input: &str, part: &str) -> Res<String> {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let escape = |c: u8| match part {
+            "search" => !(0x21..=0x7e).contains(&c) || b"\"#'<>".contains(&c),
+            "pathname" => !(0x21..=0x7e).contains(&c) || b"\"#<>?^`{}".contains(&c),
+            "hash" => !(0x21..=0x7e).contains(&c) || b"\"<>`".contains(&c),
+            _ => !c.is_ascii_alphanumeric() && !b"-_.!~*'()".contains(&c),
+        };
+        let len = input.len() + 2 * input.bytes().filter(|&b| escape(b)).count();
+        self.charge(len)?;
+        let mut encoded = String::with_capacity(len);
+        for b in input.bytes() {
+            if escape(b) {
+                encoded.push('%');
+                encoded.push(HEX[(b >> 4) as usize] as char);
+                encoded.push(HEX[(b & 15) as usize] as char);
+            } else {
+                encoded.push(b as char);
+            }
+        }
+        Ok(encoded)
+    }
+    fn location_part(&mut self, k: &str, v: V) -> Res {
+        let raw = self.primitive(v.clone(), true)?.string();
+        let loc = &self.state.heap[LOCATION].props;
+        let part = |name: &str| {
+            loc.get(name)
+                .map(V::string)
+                .ok_or(Error("invalid location"))
+        };
+        let mut url = part("origin")?;
+        let path = part("pathname")?;
+        let search = part("search")?;
+        if k == "pathname" {
+            if !raw.starts_with('/') {
+                url.push('/');
+            }
+            url.push_str(&self.url_encode(&raw, k)?);
+        } else {
+            url.push_str(&path);
+        }
+        if k == "search" {
+            if !raw.is_empty() {
+                url.push('?');
+                url.push_str(&self.url_encode(raw.strip_prefix('?').unwrap_or(&raw), k)?);
+            }
+        } else {
+            url.push_str(&search);
+        }
+        if k == "hash" {
+            let mut hash = String::new();
+            if !raw.is_empty() {
+                hash.push('#');
+                hash.push_str(&self.url_encode(raw.strip_prefix('#').unwrap_or(&raw), k)?);
+            }
+            url.push_str(&hash);
+            self.state.heap[LOCATION]
+                .props
+                .insert("hash".into(), text(hash));
+            self.state.heap[LOCATION]
+                .props
+                .insert("href".into(), text(&url));
+            self.state.heap[DOC].props.insert("URL".into(), text(url));
+        } else {
+            self.state.effects.navigation = Some(url);
+        }
+        Ok(v)
+    }
     fn put(&mut self, id: usize, k: String, v: V) -> Res {
+        if (id == LOCATION && k == "origin") || (id == DOC && k == "readyState") {
+            return Ok(v);
+        }
+        if id == LOCATION && matches!(k.as_str(), "pathname" | "search" | "hash") {
+            return self.location_part(&k, v);
+        }
+        if id == GLOBAL && k == "onload" {
+            self.state.pending.retain(|job| job.kind != Task::OnLoad);
+            if self.callable(&v) && self.state.phase != "complete" {
+                self.queue(Task::OnLoad, 0, v.clone(), vec![])?;
+            }
+        }
         if (id == LOCATION && k == "href") || ((id == DOC || id == GLOBAL) && k == "location") {
-            self.state.effects.navigation = Some(v.string());
+            self.state.effects.navigation = Some(self.primitive(v.clone(), true)?.string());
             return Ok(v);
         }
         if id == DOC && k == "cookie" {
@@ -918,6 +1048,7 @@ impl<'a> Vm<'a> {
                     Err(Error(
                         msg @ ("property of null or undefined"
                         | "invalid property assignment"
+                        | "invalid event target"
                         | "value is not callable"
                         | "assignment to constant"
                         | "not a function"),
@@ -1339,7 +1470,7 @@ impl<'a> Vm<'a> {
             return Ok(Obj(*i));
         }
         let Some(el) = find(self.root, &key) else {
-            return Err(Error("missing DOM target"));
+            return Ok(Null);
         };
         let class = el.attr("class").unwrap_or("").to_string();
         let content = if key.starts_with("\0tag:") {
@@ -1513,12 +1644,16 @@ impl<'a> Vm<'a> {
         let first = arg(&args, 0);
         let second = arg(&args, 1);
         match name {
-            "location.toString" => Ok(self.state.heap[LOCATION].props["href"].clone()),
+            "encodeURIComponent" => {
+                let value = self.primitive(first, true)?.string();
+                Ok(text(self.url_encode(&value, "component")?))
+            }
+            "location.toString" => self.get(&Obj(LOCATION), "href"),
             "location.replace" | "location.assign" | "location.reload" => {
                 let url = if name == "location.reload" {
-                    self.state.heap[LOCATION].props["href"].string()
+                    self.get(&Obj(LOCATION), "href")?.string()
                 } else {
-                    first.string()
+                    self.primitive(first, true)?.string()
                 };
                 self.state.effects.navigation = Some(url);
                 Ok(U)
@@ -1794,37 +1929,60 @@ impl<'a> Vm<'a> {
                 self.state.writes.push((id, k, second.string()));
                 Ok(U)
             }
-            "addEventListener" | "setTimeout" => {
-                if self.state.pending.len() >= 128 {
-                    return Err(Error("callback budget"));
-                }
-                let (at, callback, extra) = if name == "setTimeout" {
-                    let delay = (second.number() as u64).min(2147483647);
-                    (
-                        self.state.now + delay + 1,
-                        first,
-                        args.into_iter().skip(2).collect(),
-                    )
-                } else {
-                    if first.string() != "DOMContentLoaded" {
-                        return Err(Error("unsupported event"));
-                    }
-                    (0, second, vec![])
-                };
-                if !self.callable(&callback) {
+            "setTimeout" => {
+                if !self.callable(&first) {
                     return Err(Error("invalid callback"));
                 }
-                self.state.pending.push(Job {
-                    owner: self.owner,
-                    at,
-                    callback,
-                    args: extra,
-                });
-                Ok(if name == "setTimeout" {
-                    Num(self.state.pending.len() as f64)
-                } else {
-                    U
-                })
+                let delay = (second.number() as u64).min(2147483647);
+                let id = self.state.next_timer;
+                self.state.next_timer += 1;
+                self.queue(
+                    Task::Timer(id),
+                    self.state.now + delay + 1,
+                    first,
+                    args.into_iter().skip(2).collect(),
+                )?;
+                Ok(Num(id as f64))
+            }
+            "clearTimeout" => {
+                let id = first.int() as u32;
+                self.state.pending.retain(|j| j.kind != Task::Timer(id));
+                Ok(U)
+            }
+            "addEventListener" | "removeEventListener" => {
+                let Obj(target @ (GLOBAL | DOC)) = receiver else {
+                    return Err(Error("invalid event target"));
+                };
+                let kind = match first.string().as_str() {
+                    "DOMContentLoaded" => Task::Ready(target),
+                    "load" if target == GLOBAL => Task::Load,
+                    // Snapshot rendering doesn't produce input or network events.
+                    _ => return Ok(U),
+                };
+                if name == "removeEventListener" {
+                    self.state
+                        .pending
+                        .retain(|j| j.kind != kind || j.callback != second);
+                    return Ok(U);
+                }
+                if matches!(second, Null | U) {
+                    return Ok(U);
+                }
+                if !self.callable(&second) {
+                    return Err(Error("invalid callback"));
+                }
+                let phase = self.state.phase;
+                if phase != "complete"
+                    && (kind == Task::Load || phase == "loading")
+                    && !self
+                        .state
+                        .pending
+                        .iter()
+                        .any(|j| j.kind == kind && j.callback == second)
+                {
+                    self.queue(kind, 0, second, vec![])?;
+                }
+                Ok(U)
             }
             // No background network queue is provided by this embedder.
             "sendBeacon" => Ok(Bool(false)),
@@ -2310,7 +2468,12 @@ pub(super) fn execute(
             .pending
             .iter()
             .enumerate()
-            .min_by_key(|(_, job)| job.at)
+            .min_by_key(|(_, job)| match job.kind {
+                Task::Ready(DOC) => (0, 0),
+                Task::Ready(_) => (1, 0),
+                Task::Load | Task::OnLoad => (2, 0),
+                Task::Timer(_) => (3, job.at),
+            })
         else {
             break;
         };
@@ -2322,12 +2485,14 @@ pub(super) fn execute(
         vm.initial_bytes = vm.bytes;
         let before_bytes = vm.bytes;
         vm.state.now = job.at;
+        vm.state.phase = if matches!(job.kind, Task::Ready(_)) {
+            "interactive"
+        } else {
+            "complete"
+        };
         let saved = vm.state.clone();
         let before = vm.steps;
-        if let Err(e) = vm
-            .invoke(job.callback, Obj(GLOBAL), job.args)
-            .and_then(|_| vm.flush(title))
-        {
+        if let Err(e) = vm.run_job(job).and_then(|_| vm.flush(title)) {
             vm.state = saved;
             completed.remove(&vm.owner);
             log.push(format!("#{} callback: {}", vm.owner, e.message()));
