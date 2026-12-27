@@ -28,9 +28,97 @@ struct Parser<'a> {
     rest: &'a str,
     budget: usize,
     depth: usize,
+    functions: HashMap<String, (Vec<String>, &'a str)>,
+    calls: usize,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn require(&mut self, token: &str) -> Option<()> {
+        self.eat(token).then_some(())
+    }
+
+    // Only flat statement blocks are supported. Braces inside strings are data.
+    fn block(&mut self) -> Option<&'a str> {
+        self.require("{")?;
+        let mut quote = None;
+        let mut escaped = false;
+        for (i, c) in self.rest.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if let Some(q) = quote {
+                if c == '\\' {
+                    escaped = true;
+                }
+                if c == q {
+                    quote = None;
+                }
+            } else {
+                match c {
+                    '\'' | '"' => quote = Some(c),
+                    '{' | '`' => return None,
+                    '/' if self.rest[i..].starts_with("//") || self.rest[i..].starts_with("/*") => {
+                        return None
+                    }
+                    '}' => {
+                        let body = &self.rest[..i];
+                        self.rest = &self.rest[i + 1..];
+                        return Some(body);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
+    fn declare(&mut self) -> Option<()> {
+        let name = self.word()?;
+        self.require("(")?;
+        let mut params = vec![];
+        if !self.eat(")") {
+            loop {
+                params.push(self.word()?);
+                if self.eat(")") {
+                    break;
+                }
+                self.require(",")?;
+            }
+        }
+        let body = self.block()?;
+        self.functions.insert(name, (params, body));
+        Some(())
+    }
+
+    fn call(&mut self, name: &str, vars: &HashMap<String, Value>) -> Option<Value> {
+        if self.depth >= 16 {
+            return None;
+        }
+        self.calls = self.calls.checked_sub(1)?;
+        self.depth += 1;
+        let (params, body) = self.functions.get(name)?.clone();
+        let mut local = vars.clone();
+        for (i, key) in params.iter().enumerate() {
+            if i > 0 {
+                self.require(",")?;
+            }
+            local.insert(key.clone(), self.expression(vars)?);
+        }
+        self.require(")")?;
+        let tail = self.rest;
+        self.rest = body;
+        self.require("return")?;
+        let result = self.expression(&local)?;
+        self.eat(";");
+        if !self.rest.trim().is_empty() {
+            return None;
+        }
+        self.rest = tail;
+        self.depth -= 1;
+        Some(result)
+    }
+
     fn eat(&mut self, token: &str) -> bool {
         self.rest = self.rest.trim_start();
         if let Some(tail) = self.rest.strip_prefix(token) {
@@ -97,7 +185,11 @@ impl Parser<'_> {
             }
             return None;
         }
-        vars.get(&self.word()?).cloned()
+        let name = self.word()?;
+        if self.eat("(") {
+            return self.call(&name, vars);
+        }
+        vars.get(&name).cloned()
     }
 
     fn product(&mut self, vars: &HashMap<String, Value>) -> Option<Value> {
@@ -204,6 +296,7 @@ impl Parser<'_> {
     fn program(&mut self) -> Option<Vec<(Target, String)>> {
         let mut vars = HashMap::new();
         let mut writes = Vec::new();
+        let mut listeners = Vec::new();
         let mut constants = std::collections::HashSet::new();
         while !self.rest.trim().is_empty() {
             if self.eat("//") {
@@ -215,6 +308,28 @@ impl Parser<'_> {
             }
             if self.eat("/*") {
                 self.rest = self.rest.split_once("*/")?.1;
+                continue;
+            }
+            if self.rest.starts_with("function ") {
+                self.require("function")?;
+                self.declare()?;
+                continue;
+            }
+            if self.eat("document.addEventListener") {
+                self.require("(")?;
+                if self.atom(&vars)?.string() != "DOMContentLoaded" {
+                    return None;
+                }
+                self.require(",")?;
+                let classic = self.eat("function");
+                self.require("(")?;
+                self.require(")")?;
+                if !classic {
+                    self.require("=>")?;
+                }
+                listeners.push(self.block()?);
+                self.require(")")?;
+                self.eat(";");
                 continue;
             }
             let is_const = self
@@ -243,6 +358,22 @@ impl Parser<'_> {
             }
             if writes.len() > 128 {
                 return None;
+            }
+        }
+        // Resolve deferred expressions after top-level assignments.
+        for body in listeners {
+            self.rest = body;
+            while !self.rest.trim().is_empty() {
+                let target = self.target(&vars)?;
+                if matches!(target, Target::Variable(_)) || writes.len() >= 128 {
+                    return None;
+                }
+                self.require("=")?;
+                let value = self.expression(&vars)?;
+                if !self.eat(";") && !self.rest.is_empty() {
+                    return None;
+                }
+                writes.push((target, value.string()));
             }
         }
         Some(writes)
@@ -294,6 +425,8 @@ pub(super) fn run(root: &mut Node, title: &mut String) {
             rest: &src,
             budget: 65536,
             depth: 0,
+            functions: HashMap::new(),
+            calls: 128,
         };
         let Some(writes) = parser.program() else {
             continue;
@@ -339,6 +472,27 @@ fn arithmetic_and_selector() {
     assert_eq!(page.title, "IVA 1");
     let html = "<script>const a = 1; a = 2; document.title = a;</script>";
     assert!(super::render_with_scripts(html, "", 1., true)
+        .title
+        .is_empty());
+}
+
+#[test]
+fn deferred_functions_and_budget() {
+    let html = r#"<p id=x>old</p><script>
+    function sum(x,y) {return x+y;}
+    function twice(x) {return sum(x,x);}
+    let n=1;
+    document.addEventListener('DOMContentLoaded', () => {
+        document.querySelector('#x').textContent = 'Value } ' + twice(n);
+    });
+    document.addEventListener("DOMContentLoaded", function(){document.title='ready';});
+    n=21;
+    </script>"#;
+    let page = super::render_with_scripts(html, "", 1., true);
+    assert_eq!(page.title, "ready");
+    assert_eq!(page.text, "Value } 42");
+    let recursive = "<script>function f(x){return f(x);} document.title=f(2);</script>";
+    assert!(super::render_with_scripts(recursive, "", 1., true)
         .title
         .is_empty());
 }
