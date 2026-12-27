@@ -172,6 +172,27 @@ def load(url, jar, body=None, stage=None, viewport=(1100, 680)):
 def fetch_images(page, jar, emit):
     from urllib.parse import urljoin
     for raw_src in list(page.tree.images)[:10]:
+        if raw_src.startswith("data:image/") and ";base64," in raw_src:
+            # Inline image (e.g. Google's footer leaf): decode locally,
+            # no network. Keyed by the data URI itself, as painted.
+            if raw_src not in page.images:
+                try:
+                    import base64
+                    raw = base64.b64decode(raw_src.split(";base64,", 1)[1], validate=True)
+                    if 0 < len(raw) <= 2_000_000 and raw.startswith(
+                            (b"\x89PNG\r\n\x1a\n", b"\xff\xd8", b"GIF8", b"RIFF")):
+                        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                            emit(raw_src, raw)
+                        else:
+                            from io import BytesIO
+                            from PIL import Image
+                            with Image.open(BytesIO(raw)) as img:
+                                out = BytesIO()
+                                img.convert("RGBA").save(out, format="PNG")
+                                emit(raw_src, out.getvalue())
+                except Exception:
+                    pass
+            continue
         src = urljoin(page.url, raw_src)
         if src in page.images or not valid(src):
             continue
@@ -180,8 +201,17 @@ def fetch_images(page, jar, emit):
             continue
 
         def load(src=src, image_jar=jar if same_origin else None):
+            # One retry: a transient image fetch failure should not
+            # leave a permanent hole in the page (Google chip icon).
+            for attempt in range(2):
+                try:
+                    raw, status, _, _ = transfer(src, image_jar, image=True, save=False)
+                    break
+                except (OSError, ValueError):
+                    if attempt:
+                        return
+                    time.sleep(0.4)
             try:
-                raw, status, _, _ = transfer(src, image_jar, image=True, save=False)
                 if status != "200":
                     return
                 if raw.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -509,6 +539,12 @@ def self_test(browser):
     browser._reflow()
     browser.submit(0)
     assert sent[-1] == ("https://example.org/?lang=en", None)
+    # Inline data: image (Google footer leaf) decodes without network.
+    leaf = Page(b"<img src='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII='>",
+                "200", "https://example.org/", "text/html")
+    got = {}
+    fetch_images(leaf, browser.jar, lambda src, raw: got.__setitem__(src, raw))
+    assert list(got.values())[0].startswith(b"\x89PNG"), got
     visual_test(browser)
     print("OK: JS, widgets, GET, POST, links, location, session, layout, SVG")
 

@@ -574,6 +574,41 @@ class Button(tk.Canvas):
 
 
 class Painter(Layout):
+    def rounded_photo(self, w, h, radius, fill, stroke, bw):
+        """Anti-aliased rounded rect via 4x supersampling (Tk polygons
+        have jagged edges). Cached per geometry/colour."""
+        w, h = round(w), round(h)
+        if w < 1 or h < 1 or w * h > 4_000_000:
+            return None
+        key = (w, h, round(radius, 1), fill, stroke, round(bw, 1))
+        cache = getattr(self, "_rounded_cache", None)
+        if cache is None:
+            cache = self._rounded_cache = {}
+        if key in cache:
+            return cache[key]
+        try:
+            from PIL import Image, ImageDraw, ImageTk
+            ss = 4
+            img = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(img)
+            r = min(radius, w / 2, h / 2) * ss
+            box = [0, 0, w * ss - 1, h * ss - 1]
+            fill_rgb = tuple(int(fill[i:i+2], 16) for i in (1, 3, 5)) + (255,)
+            if bw and stroke:
+                stroke_rgb = tuple(int(stroke[i:i+2], 16) for i in (1, 3, 5)) + (255,)
+                draw.rounded_rectangle(box, radius=r, fill=fill_rgb,
+                                       outline=stroke_rgb, width=max(1, round(bw * ss)))
+            else:
+                draw.rounded_rectangle(box, radius=r, fill=fill_rgb)
+            img = img.resize((w, h), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(img)
+            self._svg_photos.append(photo)
+            cache[key] = photo
+            return photo
+        except Exception:
+            cache[key] = None
+            return None
+
     def render(self, width):
         self._svg_photos = []
         fragment = self.layout(self.page.tree.root, width)
@@ -655,11 +690,32 @@ class Painter(Layout):
         control = n.tag in ("input", "textarea", "button", "select")
         if n.shadow_color[:2] != "00" and w > 0 and h > 0:
             dx, dy, blur = n.shadow
-            rounded(c, left+dx, top+dy, w, h, n.radius, blend(n.shadow_color, backdrop))
+            # Soft shadow: layered expanded rounded rects with fading
+            # alpha instead of one hard offset copy (Tk has no alpha,
+            # so each layer is pre-blended against the backdrop).
+            steps = max(1, min(8, round(blur)))
+            alpha = int(n.shadow_color[:2], 16)
+            for i in range(steps, 0, -1):
+                a = max(1, round(alpha * (steps - i + 1) / (steps * (steps + 1) / 2)))
+                layer = "%02x%s" % (a, n.shadow_color[2:])
+                colour = blend(layer, backdrop)
+                photo = self.rounded_photo(w+2*i, h+2*i, n.radius+i, colour, "", 0) \
+                    if n.radius >= 1 else None
+                if photo is not None:
+                    c.create_image(left+dx-i, top+dy-i, image=photo, anchor="nw")
+                else:
+                    rounded(c, left+dx-i, top+dy-i, w+2*i, h+2*i,
+                            n.radius+i, colour)
         if w > 0 and h > 0 and not (control and is_button(n) and not box.children) and (n.bg[:2] != "00" or n.bw):
             stroke = blend(n.stroke, bg) if n.bw else ""
-            outline = rounded(c, left+n.bw/2, top+n.bw/2, w-n.bw, h-n.bw,
-                              n.radius, bg, stroke, n.bw)
+            photo = None
+            if n.radius >= 1 and not control:
+                photo = self.rounded_photo(w, h, n.radius, bg, stroke, n.bw)
+            if photo is not None:
+                outline = c.create_image(left, top, image=photo, anchor="nw")
+            else:
+                outline = rounded(c, left+n.bw/2, top+n.bw/2, w-n.bw, h-n.bw,
+                                  n.radius, bg, stroke, n.bw)
         if n.bg_image and box.cw > 0 and box.ch > 0:
             from urllib.parse import urljoin
             url = urljoin(self.page.url, n.bg_image)
@@ -674,37 +730,45 @@ class Painter(Layout):
             vx, vy, vw, vh = n.view
             scale = min(box.cw/max(vw, 0.001), box.ch/max(vh, 0.001))
             tx, ty = x+(box.cw-vw*scale)/2-vx*scale, y+(box.ch-vh*scale)/2-vy*scale
+            groups = []
             for fill, group in n.paths:
                 shapes = [[(ty if i % 2 else tx) + v*scale for i, v in enumerate(coords)]
                           for coords in group if len(coords) >= 6]
-                if not shapes:
-                    continue
-                colour = blend(fill or n.fill, bg)
-                if len(shapes) == 1:
-                    c.create_polygon(shapes[0], fill=colour, outline="", tags="svg")
-                    continue
-                # Even-odd: subpaths of one path punch holes (the "o"
-                # in a logo). Rasterise with XOR when Pillow is present.
-                try:
-                    from PIL import Image, ImageDraw, ImageTk
-                    xs = [v for sh in shapes for v in sh[0::2]]
-                    ys = [v for sh in shapes for v in sh[1::2]]
-                    x0, y0 = int(min(xs)), int(min(ys))
-                    w = max(1, int(max(xs)) - x0 + 1); h = max(1, int(max(ys)) - y0 + 1)
-                    mask = Image.new("L", (w, h), 0)
+                if shapes:
+                    groups.append((blend(fill or n.fill, bg), shapes))
+            # Rasterise every path supersampled 4x and downscale, so
+            # edges are anti-aliased like a real browser instead of
+            # Tk's jagged polygons. Even-odd: subpaths of one path
+            # punch holes (the "o" in a logo) via XOR masks.
+            try:
+                from PIL import Image, ImageDraw, ImageTk
+                xs = [v for _, shapes in groups for sh in shapes for v in sh[0::2]]
+                ys = [v for _, shapes in groups for sh in shapes for v in sh[1::2]]
+                x0, y0 = int(min(xs)), int(min(ys))
+                w = max(1, int(max(xs)) - x0 + 1); h = max(1, int(max(ys)) - y0 + 1)
+                if w * h > 4_000_000:
+                    raise ValueError("svg too large to rasterise")
+                ss = 4
+                img = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
+                for colour, shapes in groups:
+                    mask = Image.new("L", (w * ss, h * ss), 0)
                     for sh in shapes:
-                        layer = Image.new("L", (w, h), 0)
+                        layer = Image.new("L", (w * ss, h * ss), 0)
                         ImageDraw.Draw(layer).polygon(
-                            [(sh[i] - x0, sh[i+1] - y0) for i in range(0, len(sh), 2)], fill=255)
-                        mask = Image.frombytes("L", (w, h), bytes(
+                            [((sh[i] - x0) * ss, (sh[i+1] - y0) * ss)
+                             for i in range(0, len(sh), 2)], fill=255)
+                        mask = Image.frombytes("L", mask.size, bytes(
                             a ^ b for a, b in zip(mask.tobytes(), layer.tobytes())))
                     rgb = tuple(int(colour[i:i+2], 16) for i in (1, 3, 5))
-                    img = Image.new("RGBA", (w, h), rgb + (255,))
-                    img.putalpha(mask)
-                    photo = ImageTk.PhotoImage(img)
-                    self._svg_photos.append(photo)
-                    c.create_image(x0, y0, image=photo, anchor="nw", tags="svg")
-                except Exception:
+                    solid = Image.new("RGBA", mask.size, rgb + (255,))
+                    solid.putalpha(mask)
+                    img = Image.alpha_composite(img, solid)
+                img = img.resize((w, h), Image.Resampling.LANCZOS)
+                photo = ImageTk.PhotoImage(img)
+                self._svg_photos.append(photo)
+                c.create_image(x0, y0, image=photo, anchor="nw", tags="svg")
+            except Exception:
+                for colour, shapes in groups:
                     for sh in shapes:
                         c.create_polygon(sh, fill=colour, outline="", tags="svg")
         elif n.tag == "img":
