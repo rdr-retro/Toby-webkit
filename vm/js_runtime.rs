@@ -117,6 +117,7 @@ struct Vm<'a> {
     random: std::collections::hash_map::RandomState,
     sequence: u64,
     next_symbol: u64,
+    allocations: usize,
     started: std::time::Instant,
     last_string: Option<(Rc<str>, Vec<u16>)>,
     root: &'a mut Node,
@@ -276,6 +277,7 @@ impl<'a> Vm<'a> {
             random: Default::default(),
             sequence: 0,
             next_symbol: 8,
+            allocations: 0,
             started: std::time::Instant::now(),
             last_string: None,
             state: State {
@@ -308,6 +310,7 @@ impl<'a> Vm<'a> {
             return Err(Error("object budget"));
         }
         self.charge(96)?;
+        self.allocations += 1;
         let id = self.state.heap.len();
         self.state.heap.push(object);
         Ok(id)
@@ -845,11 +848,9 @@ impl<'a> Vm<'a> {
                         let exception = self.native("TypeError", U, vec![text(msg)])?;
                         Err(Flow::Throw(exception))
                     }
-                    Err(Error("unbound identifier")) => Err(Flow::Throw(self.native(
-                        "ReferenceError",
-                        U,
-                        vec![text("unbound identifier")],
-                    )?)),
+                    Err(Error("unbound identifier" | "invalid assignment")) => Err(Flow::Throw(
+                        self.native("ReferenceError", U, vec![text("unbound identifier")])?,
+                    )),
                     other => other,
                 };
                 let result = match outcome {
@@ -1055,6 +1056,66 @@ impl<'a> Vm<'a> {
         self.depth -= 1;
         result
     }
+    // At a function boundary, caller temporaries can only point into the
+    // older region. Trace outgoing references before recycling new slots.
+    fn reclaim(&mut self, boundary: usize, outcome: &Res) {
+        if self.allocations < 2048 || self.state.heap.len().saturating_sub(boundary) < 512 {
+            return;
+        }
+        self.allocations = 0;
+        let mut live = vec![false; self.state.heap.len()];
+        let mut work: Vec<usize> = (0..boundary).collect();
+        fn record(work: &mut Vec<usize>, v: &V) {
+            if let Obj(i) = v {
+                work.push(*i)
+            }
+        }
+        if let Ok(v) | Err(Flow::Return(v) | Flow::Throw(v)) = outcome {
+            record(&mut work, v);
+        }
+        work.extend(self.state.elements.values().copied());
+        for job in &self.state.pending {
+            record(&mut work, &job.callback);
+            for item in &job.args {
+                record(&mut work, item);
+            }
+        }
+        while let Some(i) = work.pop() {
+            if live[i] {
+                continue;
+            }
+            live[i] = true;
+            let o = &self.state.heap[i];
+            work.extend(o.parent);
+            work.extend(o.prototype);
+            if let Some((_, scope)) = &o.function {
+                work.push(*scope);
+            }
+            if let Some((f, receiver, args)) = &o.bound {
+                record(&mut work, f);
+                record(&mut work, receiver);
+                for arg in args {
+                    record(&mut work, arg);
+                }
+            }
+            for (get, set) in o.accessors.values() {
+                record(&mut work, get);
+                record(&mut work, set);
+            }
+            for item in o.props.values() {
+                record(&mut work, item);
+            }
+        }
+        let end = live.iter().rposition(|v| *v).map_or(boundary, |i| i + 1);
+        self.state.free.retain(|i| *i < boundary);
+        self.state.heap.truncate(end);
+        for (i, &marked) in live[..end].iter().enumerate().skip(boundary) {
+            if !marked {
+                self.state.heap[i] = Object::default();
+                self.state.free.push(i);
+            }
+        }
+    }
     fn user_call(&mut self, id: usize, receiver: V, args: Vec<V>) -> Res {
         if let Some((f, receiver, mut initial)) = self.state.heap[id].bound.clone() {
             initial.extend(args);
@@ -1067,6 +1128,7 @@ impl<'a> Vm<'a> {
         let N::Fn(name, params, body, arrow, ..) = tree.as_ref() else {
             return Err(Error("invalid function"));
         };
+        let boundary = self.state.heap.len();
         let env = self.alloc(Object {
             parent: Some(parent),
             ..Default::default()
@@ -1106,6 +1168,7 @@ impl<'a> Vm<'a> {
             self.state.heap[env] = Object::default();
             self.state.free.push(env);
         }
+        self.reclaim(boundary, &outcome);
         match outcome {
             Ok(_) => Ok(U),
             Err(Flow::Return(v)) => Ok(v),
@@ -1962,7 +2025,7 @@ pub(super) fn execute(
     // A snapshot renderer advances a virtual clock instead of sleeping the VM.
     let mut event_budget = 16_000_000usize;
     // The limit counts cumulative allocation, including temporary frames.
-    let mut event_memory = 40_000_000usize;
+    let mut event_memory = 48_000_000usize;
     for _ in 0..128 {
         let Some((index, _)) = vm
             .state
@@ -1975,8 +2038,10 @@ pub(super) fn execute(
         };
         let job = vm.state.pending.remove(index);
         vm.owner = job.owner;
-        vm.steps = event_budget;
-        vm.bytes = event_memory;
+        let reserved = vm.state.pending.len().min(128);
+        vm.steps = event_budget.saturating_sub(reserved * 1024);
+        vm.bytes = event_memory.saturating_sub(reserved * 4096);
+        let before_bytes = vm.bytes;
         vm.state.now = job.at;
         let saved = vm.state.clone();
         let before = vm.steps;
@@ -1989,7 +2054,7 @@ pub(super) fn execute(
             log.push(format!("#{} callback: {}", vm.owner, e.message()));
         }
         event_budget -= before - vm.steps;
-        event_memory = vm.bytes;
+        event_memory -= before_bytes - vm.bytes;
     }
     for job in vm.state.pending {
         if completed.remove(&job.owner) {

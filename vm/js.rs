@@ -324,3 +324,18 @@ fn sparse_methods_preserve_indices() {
         "40000:7"
     );
 }
+
+#[test]
+fn recycled_frames_preserve_escaped_objects() {
+    let html = r#"<script>
+    function fill(){
+        let saved={v:2};
+        for(let i=0;i<2200;i++){let tmp={a:i};}
+        setTimeout(()=>{document.title+=saved.v},1);
+        return {key:3};
+    }
+    document.title=fill().key+':';
+    </script><script>setTimeout(()=>{document.title+='X'},2)</script>"#;
+    let page = super::render_with_scripts(html, "", 1., true);
+    assert_eq!(page.title, "3:2X", "{:?}", page.script_log);
+}
