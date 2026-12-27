@@ -209,6 +209,9 @@ class Layout:
             f = self.font(n)
             intrinsic = self.measure(f, n.label or n.value) if is_button(n) else 150
             natural_h = f.metrics("linespace")
+            if is_button(n) and not (n.label or n.value) and n.children:
+                # Icon button: lay out its svg/img children for real.
+                intrinsic, natural_h = self.flow(box, cap, True, height)
             if n.tag == "select":
                 intrinsic = max((self.measure(f, caption) for caption, _, _ in n.choices), default=0) + 32
                 natural_h = max(18, natural_h)
@@ -355,11 +358,35 @@ class Layout:
                         size = part.w + free * child.grow / grow
                         fragments[i] = self.layout(child, size, forced=size)
             if total + gaps > cap and total:
-                factor = max(0, cap - gaps) / total
-                for i, (child, part) in enumerate(zip(children, fragments)):
-                    if not isinstance(child, str):
-                        size = max(child.minw, part.w * factor)
-                        fragments[i] = self.layout(child, size, forced=size)
+                # Only flex-shrink>0 items shrink, never below their
+                # min-content floor (text + padding + margins).
+                def floor(child, part):
+                    if isinstance(child, str):
+                        return part.w
+                    text = child.label or ""
+                    if not text:
+                        stack = list(child.children)
+                        parts = []
+                        while stack:
+                            item = stack.pop()
+                            if isinstance(item, str):
+                                parts.append(item)
+                            else:
+                                stack.extend(item.children)
+                        text = " ".join(parts).strip()
+                    pad = child.padding[1] + child.padding[3] + 2 * child.bw
+                    mar = child.margin[1] + child.margin[3]
+                    return max(child.minw, self.measure(self.font(child), text) + pad + mar)
+                shrinkable = sum(part.w for child, part in zip(children, fragments)
+                                 if not isinstance(child, str) and getattr(child, "shrink", 1) > 0)
+                excess = total + gaps - cap
+                if shrinkable:
+                    for i, (child, part) in enumerate(zip(children, fragments)):
+                        if not isinstance(child, str) and getattr(child, "shrink", 1) > 0:
+                            cut = excess * part.w / shrinkable
+                            size = max(floor(child, part), part.w - cut)
+                            if size < part.w:
+                                fragments[i] = self.layout(child, size, forced=size)
         if n.column:
             grow = sum(getattr(c, "grow", 0) for c in children)
             h0 = sum(f.h for f in fragments) + gaps
@@ -629,7 +656,7 @@ class Painter(Layout):
         if n.shadow_color[:2] != "00" and w > 0 and h > 0:
             dx, dy, blur = n.shadow
             rounded(c, left+dx, top+dy, w, h, n.radius, blend(n.shadow_color, backdrop))
-        if w > 0 and h > 0 and not (control and is_button(n)) and (n.bg[:2] != "00" or n.bw):
+        if w > 0 and h > 0 and not (control and is_button(n) and not box.children) and (n.bg[:2] != "00" or n.bw):
             stroke = blend(n.stroke, bg) if n.bw else ""
             outline = rounded(c, left+n.bw/2, top+n.bw/2, w-n.bw, h-n.bw,
                               n.radius, bg, stroke, n.bw)
@@ -641,7 +668,7 @@ class Painter(Layout):
                 if abs(image.width()-box.cw) > 1 or abs(image.height()-box.ch) > 1:
                     image = self.resize(type("N", (), {"url": url})(), image, round(box.cw), round(box.ch))
                 c.create_image(x+box.cw/2, y+box.ch/2, image=image, tags="image")
-        if control:
+        if control and not (is_button(n) and box.children):
             self.control(n, left, top, w, h, fg, bg, backdrop, outline)
         elif n.tag == "svg":
             vx, vy, vw, vh = n.view
