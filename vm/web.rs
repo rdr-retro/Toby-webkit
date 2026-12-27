@@ -40,7 +40,7 @@ impl Element {
 
     fn class(&self, name: &str) -> bool {
         self.attr("class")
-            .is_some_and(|v| v.split_whitespace().any(|c| c.eq_ignore_ascii_case(name)))
+            .is_some_and(|v| v.split_whitespace().any(|c| c == name))
     }
 
     fn text(&self) -> String {
@@ -362,12 +362,12 @@ impl Default for Style {
 
 #[derive(Clone, Debug)]
 struct Rule {
-    selector: String,
-    declarations: Vec<(String, String)>,
+    selector: Vec<String>,
+    declarations: Vec<(String, String, bool)>,
     specificity: (u32, u32, u32),
 }
 
-fn parse_decls(input: &str) -> Vec<(String, String)> {
+fn parse_decls(input: &str) -> Vec<(String, String, bool)> {
     let mut out = Vec::new();
     for part in input.split(';') {
         let Some((key, value)) = part.split_once(':') else { continue };
@@ -375,11 +375,11 @@ fn parse_decls(input: &str) -> Vec<(String, String)> {
         if key.is_empty() {
             continue;
         }
-        let mut value = value.trim();
-        if let Some(v) = value.strip_suffix("!important") {
-            value = v.trim();
-        }
-        out.push((key, value.to_string()));
+        let (value, important) = match value.rsplit_once('!') {
+            Some((v, flag)) if flag.trim().eq_ignore_ascii_case("important") => (v, true),
+            _ => (value, false),
+        };
+        out.push((key, value.trim().to_string(), important));
     }
     out
 }
@@ -414,59 +414,49 @@ fn find_close_brace(input: &str, open: usize) -> Option<usize> {
     None
 }
 
-fn specificity(selector: &str) -> (u32, u32, u32) {
-    let id = selector.matches('#').count() as u32;
-    let class = selector.matches('.').count() as u32;
-    let tag = selector
-        .split(|c: char| c == '#' || c == '.' || c.is_whitespace())
-        .find(|s| !s.is_empty() && !s.starts_with('#') && !s.starts_with('.'))
-        .unwrap_or("");
-    let type_count = if tag.is_empty() || tag == "*" { 0 } else { 1 };
-    (id, class, type_count)
+fn compound_matches(el: &Element, selector: &str) -> bool {
+    let end = selector.find(['#', '.']).unwrap_or(selector.len());
+    let tag = &selector[..end];
+    if !tag.is_empty() && tag != "*" && !tag.eq_ignore_ascii_case(&el.tag) {
+        return false;
+    }
+    let mut rest = &selector[end..];
+    while !rest.is_empty() {
+        let marker = rest.as_bytes()[0];
+        rest = &rest[1..];
+        let end = rest.find(['#', '.']).unwrap_or(rest.len());
+        let name = &rest[..end];
+        if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')) {
+            return false;
+        }
+        if marker == b'#' && el.attr("id") != Some(name) || marker == b'.' && !el.class(name) {
+            return false;
+        }
+        rest = &rest[end..];
+    }
+    !selector.is_empty()
 }
 
-fn matches_selector(el: &Element, selector: &str) -> bool {
-    let selector = selector.trim();
-    if selector.is_empty() || selector.chars().any(char::is_whitespace) {
-        return false;
-    }
-    if selector == "*" {
-        return true;
-    }
-    let tag_end = selector.find(|c| c == '#' || c == '.').unwrap_or(selector.len());
-    let tag = &selector[..tag_end];
-    if !tag.is_empty() && !el.tag.eq_ignore_ascii_case(tag) {
-        return false;
-    }
-    let bytes = selector.as_bytes();
-    let mut i = tag_end;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'#' => {
-                i += 1;
-                let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
-                    i += 1;
-                }
-                let id = &selector[start..i];
-                if el.attr("id") != Some(id) {
-                    return false;
-                }
-            }
-            b'.' => {
-                i += 1;
-                let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
-                    i += 1;
-                }
-                if !el.class(&selector[start..i]) {
-                    return false;
-                }
-            }
-            _ => i += 1,
+// Keep every matching ancestor so a later child combinator can disambiguate.
+fn matches_selector(path: &[&Element], selector: &[String]) -> bool {
+    let mut matched = vec![false; path.len()];
+    let mut direct = false;
+    for (n, part) in selector.iter().enumerate() {
+        if part == ">" {
+            if n == 0 || direct { return false; }
+            direct = true;
+            continue;
         }
+        let (mut previous, mut ancestor) = (false, false);
+        for (i, el) in path.iter().enumerate() {
+            let eligible = n == 0 || if direct { previous } else { ancestor };
+            previous = matched[i];
+            ancestor |= previous;
+            matched[i] = eligible && compound_matches(el, part);
+        }
+        direct = false;
     }
-    true
+    !direct && matched.last() == Some(&true)
 }
 
 fn parse_size(value: &str, parent: f32, density: f32) -> Option<f32> {
@@ -489,28 +479,14 @@ fn parse_size(value: &str, parent: f32, density: f32) -> Option<f32> {
 fn parse_color(value: &str) -> Option<u32> {
     let value = value.trim();
     if let Some(hex) = value.strip_prefix('#') {
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
         let digits = match hex.len() {
-            3 => hex
-                .chars()
-                .map(|c| char::from_digit(c.to_digit(16).unwrap_or(0) * 17, 16).unwrap_or('0'))
-                .collect::<String>(),
-            4 => {
-                let mut s = String::new();
-                for c in hex.chars() {
-                    let v = c.to_digit(16).unwrap_or(0) * 17;
-                    s.push(char::from_digit(v, 16).unwrap_or('0'));
-                }
-                s
-            }
-            6 => hex.to_string(),
-            8 => hex.to_string(),
+            3 | 4 => hex.chars().flat_map(|c| [c,c]).collect::<String>(),
+            6 | 8 => hex.to_string(),
             _ => return None,
         };
-        let parse = |i: usize| -> Option<u32> { u32::from_str_radix(&digits[i..i + 2], 16).ok() };
-        let r = parse(0)?;
-        let g = parse(2)?;
-        let b = parse(4)?;
-        return Some(0xff000000 | (r << 16) | (g << 8) | b);
+        let rgba = u32::from_str_radix(&digits, 16).ok()?;
+        return Some(if digits.len() == 8 { rgba.rotate_right(8) } else { rgba | 0xff000000 });
     }
     if let Some(rest) = value
         .strip_prefix("rgb")
@@ -518,9 +494,10 @@ fn parse_color(value: &str) -> Option<u32> {
         .and_then(|r| r.strip_suffix(')'))
     {
         let mut parts = rest.split(',');
-        let r = parts.next()?.trim().parse::<u32>().ok()?;
-        let g = parts.next()?.trim().parse::<u32>().ok()?;
-        let b = parts.next()?.trim().parse::<u32>().ok()?;
+        let r = parts.next()?.trim().parse::<u8>().ok()? as u32;
+        let g = parts.next()?.trim().parse::<u8>().ok()? as u32;
+        let b = parts.next()?.trim().parse::<u8>().ok()? as u32;
+        if parts.next().is_some() { return None; }
         return Some(0xff000000 | (r << 16) | (g << 8) | b);
     }
     let named = match value.to_ascii_lowercase().as_str() {
@@ -547,21 +524,22 @@ fn parse_color(value: &str) -> Option<u32> {
 
 
 
-fn apply_decls(style: &mut Style, decls: &[(String, String)], density: f32) {
-    for (key, value) in decls {
+fn apply_decls(style: &mut Style, decls: &[(String, String, bool)], density: f32, inherited: f32, priority: bool) {
+    for (key, value, important) in decls {
+        if *important != priority { continue; }
         match key.as_str() {
             "color" => {
                 if let Some(c) = parse_color(value) {
                     style.color = c;
                 }
             }
-            "background-color" => {
+            "background" | "background-color" => {
                 if let Some(c) = parse_color(value) {
                     style.background = Some(c);
                 }
             }
             "font-size" => {
-                if let Some(size) = parse_size(value, style.size, density) {
+                if let Some(size) = parse_size(value, inherited, density).filter(|n| n.is_finite() && *n >= 0.) {
                     style.size = size;
                 }
             }
@@ -588,11 +566,8 @@ fn apply_decls(style: &mut Style, decls: &[(String, String)], density: f32) {
     }
 }
 
-fn rule_sets(el: &Element, rule: &Rule, prop: &str) -> bool {
-    rule.declarations.iter().any(|(k, _)| k == prop) && matches_selector(el, &rule.selector)
-}
-
-fn compute_style(el: &Element, parent: &Style, rules: &[Rule], density: f32) -> Style {
+fn compute_style(path: &[&Element], parent: &Style, rules: &[Rule], density: f32) -> Style {
+    let el = path.last().unwrap();
     let tag = el.tag.as_str();
     let mut style = parent.clone();
     let is_heading = (1..=6).any(|n| tag == format!("h{n}"));
@@ -619,30 +594,13 @@ fn compute_style(el: &Element, parent: &Style, rules: &[Rule], density: f32) -> 
         style.underline = true;
     }
 
-    let css_size = rules.iter().any(|r| rule_sets(el, r, "font-size"));
-    let css_bold = rules.iter().any(|r| rule_sets(el, r, "font-weight"));
-    if is_heading && !css_size {
-        style.size = match tag {
-            "h1" => 32.0,
-            "h2" => 24.0,
-            "h3" => 20.0,
-            "h4" => 18.0,
-            "h5" => 16.0,
-            "h6" => 14.0,
-            _ => style.size,
-        } * density;
-    }
-    if matches!(tag, "b" | "strong") && !css_bold {
-        style.bold = true;
-    }
-
-    for rule in rules {
-        if matches_selector(el, &rule.selector) {
-            apply_decls(&mut style, &rule.declarations, density);
+    let matching: Vec<_> = rules.iter().filter(|r| matches_selector(path, &r.selector)).collect();
+    let inline = parse_decls(el.attr("style").unwrap_or(""));
+    for priority in [false, true] {
+        for rule in &matching {
+            apply_decls(&mut style, &rule.declarations, density, parent.size, priority);
         }
-    }
-    if let Some(style_attr) = el.attr("style") {
-        apply_decls(&mut style, &parse_decls(style_attr), density);
+        apply_decls(&mut style, &inline, density, parent.size, priority);
     }
     style
 }
@@ -753,8 +711,9 @@ impl Builder {
     }
 }
 
-fn render_node(
-    node: &Node,
+fn render_node<'a>(
+    node: &'a Node,
+    path: &mut Vec<&'a Element>,
     builder: &mut Builder,
     parent: &Style,
     rules: &[Rule],
@@ -766,15 +725,17 @@ fn render_node(
         Node::Element(el) => {
             if el.tag == "#document" {
                 for child in &el.children {
-                    render_node(child, builder, parent, rules, base, density);
+                    render_node(child, path, builder, parent, rules, base, density);
                 }
                 return;
             }
             if matches!(el.tag.as_str(), "script" | "style" | "title" | "head") {
                 return;
             }
-            let style = compute_style(el, parent, rules, density);
+            path.push(el);
+            let style = compute_style(path, parent, rules, density);
             if style.display_none {
+                path.pop();
                 return;
             }
             if matches!(el.tag.as_str(), "body" | "html") {
@@ -797,7 +758,7 @@ fn render_node(
                         .unwrap_or_default();
                     let start = builder.text.chars().count();
                     for child in &el.children {
-                        render_node(child, builder, &style, rules, base, density);
+                        render_node(child, path, builder, &style, rules, base, density);
                     }
                     let end = builder.text.chars().count();
                     if end > start {
@@ -807,7 +768,7 @@ fn render_node(
                 "li" => {
                     builder.push("- ", &style);
                     for child in &el.children {
-                        render_node(child, builder, &style, rules, base, density);
+                        render_node(child, path, builder, &style, rules, base, density);
                     }
                 }
                 _ => {
@@ -816,13 +777,14 @@ fn render_node(
                         builder.blank();
                     }
                     for child in &el.children {
-                        render_node(child, builder, &style, rules, base, density);
+                        render_node(child, path, builder, &style, rules, base, density);
                     }
                     if block {
                         builder.blank();
                     }
                 }
             }
+            path.pop();
         }
     }
 }
@@ -917,7 +879,14 @@ fn normalize_relative_path(path: &str) -> String {
 }
 fn parse_stylesheet(css: &str) -> Vec<Rule> {
     let mut rules = Vec::new();
-    let mut rest = css;
+    let mut clean = String::new();
+    let mut tail = css;
+    while let Some((before, comment)) = tail.split_once("/*") {
+        clean.push_str(before);
+        tail = comment.split_once("*/").map_or("", |(_, after)| after);
+    }
+    clean.push_str(tail);
+    let mut rest = clean.as_str();
     while let Some(open) = rest.find('{') {
         let selector = rest[..open].trim();
         let Some(end) = find_close_brace(rest, open) else { break };
@@ -931,14 +900,17 @@ fn parse_stylesheet(css: &str) -> Vec<Rule> {
             if selector.is_empty() {
                 continue;
             }
+            let parts: Vec<String> = selector.replace('>', " > ").split_whitespace().map(str::to_owned).collect();
+            let types = parts.iter().filter(|p| !p.starts_with(['#', '.', '*', '>'])).count();
             rules.push(Rule {
-                selector: selector.to_string(),
+                selector: parts,
                 declarations: parse_decls(body),
-                specificity: specificity(selector),
+                specificity: (selector.matches('#').count() as u32, selector.matches('.').count() as u32, types as u32),
             });
         }
         rest = &rest[end + 1..];
     }
+    rules.sort_by_key(|r| r.specificity);
     rules
 }
 
@@ -949,7 +921,7 @@ pub(crate) fn render_html(html: &str, base: &str, _width: i32, density: f32) -> 
     let rules = parse_stylesheet(&css.join("\n"));
     let title = find_tag_text(&root, "title").unwrap_or_default();
     let mut builder = Builder::new();
-    render_node(&root, &mut builder, &Style::default(), &rules, base, density);
+    render_node(&root, &mut Vec::new(), &mut builder, &Style::default(), &rules, base, density);
     let background = builder.background;
     let (text, runs, links) = builder.finish();
     Page { title, text, runs, links, background }
@@ -1071,5 +1043,20 @@ mod tests {
         assert_eq!(render_html("<p> </p><br>", "", 0, 1.).text, "");
         let page = render_html("<p style='display:none'>hidden<p>visible", "", 0, 1.);
         assert_eq!(page.text, "visible");
+    }
+
+    #[test]
+    fn cascade_and_ancestors() {
+        let page = render_html("<style>/* theme */ #my-id{color:#abc} p{color:red}
+            main > p{display:none} main .box_1 > p.x{font-weight:bold}
+            .x{color:#1234 !IMPORTANT}</style>
+            <main><p>hidden</p><div class=box_1><p class=x style='color:green'>A</p>
+            <p id=my-id>B</p></div></main>", "", 0, 1.);
+        assert_eq!(page.text, "A\n\nB");
+        assert!(page.runs[0].bold);
+        assert_eq!(page.runs[0].color, Some(0x44112233));
+        assert_eq!(page.runs[1].color, Some(0xffaabbcc));
+        assert_eq!(parse_color("#abcde\u{e1}"), None);
+        assert_eq!(parse_color("#abcdef12"), Some(0x12abcdef));
     }
 }
