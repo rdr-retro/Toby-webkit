@@ -586,7 +586,8 @@ impl Parser {
         ) {
             let op = self.op().to_owned();
             self.i += 1;
-            return Ok(Rc::new(Unary(op, self.expr(16)?)));
+            let min = if op == "new" { 17 } else { 16 };
+            return Ok(Rc::new(Unary(op, self.expr(min)?)));
         }
         let text = self.t().text.clone();
         let kind = self.t().kind;
@@ -633,6 +634,10 @@ impl Parser {
                     }
                 }
                 x = Rc::new(Call(x, args));
+                if min == 17 {
+                    self.depth -= 1;
+                    return Ok(x);
+                }
                 continue;
             }
             if !self.t().newline && matches!(self.op(), "++" | "--") {

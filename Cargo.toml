@@ -9,3 +9,7 @@ publish = false
 [[bin]]
 name = "asteroid-web"
 path = "test/engine.rs"
+
+# Run the interpreter with basic optimization even in the desktop debug build.
+[profile.dev]
+opt-level = 1

@@ -232,3 +232,21 @@ fn binary_data_and_typed_exceptions() {
     let page = super::render_with_scripts(source, "", 1., true);
     assert_eq!(page.title, "Hola!YWI=", "{:?}", page.script_log);
 }
+
+#[test]
+fn object_descriptors_coercion_and_dates() {
+    let source = r#"<script>
+    let o=Object.create(null,{v:{value:3,writable:true},
+      n:{get:function(){return this.v*2},set:function(x){this.v=x/2}}});
+    const key={toString:function(){return 'n'}};
+    o[key]=12;
+    let d=new Date(0);d.setSeconds(62);
+    document.title=o.n+':'+d.getSeconds()+':'+new Date(0).toISOString();
+    </script>"#;
+    let p = super::render_with_scripts(source, "", 1., true);
+    assert_eq!(
+        p.title, "12:2:1970-01-01T00:00:00.000Z",
+        "{:?}",
+        p.script_log
+    );
+}

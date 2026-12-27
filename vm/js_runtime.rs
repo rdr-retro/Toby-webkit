@@ -61,11 +61,13 @@ impl V {
 struct Object {
     props: BTreeMap<String, V>,
     constant: HashSet<String>,
+    accessors: BTreeMap<String, (V, V)>,
     parent: Option<usize>,
     prototype: Option<usize>,
     function: Option<(Tree, usize)>,
     bound: Option<(V, V, Vec<V>)>,
     array: bool,
+    date: Option<f64>,
     dom: Option<String>,
     style: Option<String>,
 }
@@ -115,6 +117,7 @@ struct Vm<'a> {
     steps: usize,
     bytes: usize,
     depth: usize,
+    dynamic_depth: usize,
     owner: usize,
 }
 const GLOBAL: usize = 0;
@@ -198,6 +201,12 @@ impl<'a> Vm<'a> {
         heap[4]
             .props
             .insert("now".into(), Native("performance.now"));
+        let origin = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64()
+            * 1000.;
+        heap[4].props.insert("timeOrigin".into(), Num(origin));
         heap[DOC].props.insert("title".into(), text(title));
         for key in ["getElementById", "querySelector", "addEventListener"] {
             heap[DOC].props.insert(key.into(), Native(key));
@@ -228,6 +237,7 @@ impl<'a> Vm<'a> {
             steps: 0,
             bytes: 0,
             depth: 0,
+            dynamic_depth: 0,
             owner: 0,
         }
     }
@@ -267,7 +277,21 @@ impl<'a> Vm<'a> {
             env = obj.parent?;
         }
     }
-    fn get(&self, base: &V, k: &str) -> Res {
+    fn accessor(&self, id: usize, k: &str) -> Option<(V, V)> {
+        let mut current = Some(id);
+        while let Some(i) = current {
+            let obj = &self.state.heap[i];
+            if let Some(pair) = obj.accessors.get(k) {
+                return Some(pair.clone());
+            }
+            if obj.props.contains_key(k) {
+                break;
+            }
+            current = obj.prototype;
+        }
+        None
+    }
+    fn get(&mut self, base: &V, k: &str) -> Res {
         if matches!(base, U | Null) {
             return Err(Error("property of null or undefined"));
         }
@@ -299,6 +323,13 @@ impl<'a> Vm<'a> {
             }
         }
         if let Obj(i) = base {
+            if let Some((getter, _)) = self.accessor(*i, k) {
+                return if getter == U {
+                    Ok(U)
+                } else {
+                    self.invoke(getter, base.clone(), vec![])
+                };
+            }
             let obj = &self.state.heap[*i];
             if let Some(v) = obj.props.get(k) {
                 return Ok(v.clone());
@@ -310,6 +341,25 @@ impl<'a> Vm<'a> {
                     return Ok(value.clone());
                 }
                 cursor = parent.prototype;
+            }
+            if obj.date.is_some() {
+                for name in [
+                    "getTime",
+                    "valueOf",
+                    "toUTCString",
+                    "toGMTString",
+                    "toISOString",
+                    "setTime",
+                    "toString",
+                    "setSeconds",
+                    "getSeconds",
+                    "setUTCSeconds",
+                    "getUTCSeconds",
+                ] {
+                    if k == name {
+                        return Ok(Native(name));
+                    }
+                }
             }
             if obj.dom.is_some() && k == "setAttribute" {
                 return Ok(Native("setAttribute"));
@@ -389,6 +439,12 @@ impl<'a> Vm<'a> {
         if k.len() > 8192 {
             return Err(Error("property length"));
         }
+        if let Some((_, setter)) = self.accessor(id, &k) {
+            if setter != U {
+                self.invoke(setter, Obj(id), vec![v.clone()])?;
+            }
+            return Ok(v);
+        }
         self.charge(32 + k.len())?;
         let obj = &mut self.state.heap[id];
         if obj.constant.contains(&k) {
@@ -420,12 +476,38 @@ impl<'a> Vm<'a> {
         obj.props.insert(k, v.clone());
         Ok(v)
     }
+    fn primitive(&mut self, value: V, prefer_string: bool) -> Res {
+        let Obj(i) = value else { return Ok(value) };
+        let keys = if prefer_string {
+            ["toString", "valueOf"]
+        } else {
+            ["valueOf", "toString"]
+        };
+        for k in keys {
+            let method = self.get(&value, k)?;
+            if self.callable(&method) {
+                let converted = if method == Native("toString") && self.state.heap[i].array {
+                    self.invoke(Native("join"), value.clone(), vec![])?
+                } else {
+                    self.invoke(method, value.clone(), vec![])?
+                };
+                if !matches!(converted, Obj(_) | Native(_)) {
+                    return Ok(converted);
+                }
+            }
+        }
+        Err(Error("cannot convert object to primitive"))
+    }
+    fn property_key(&mut self, node: &Tree, env: usize) -> Res<String> {
+        let value = self.eval(node, env)?;
+        Ok(self.primitive(value, true)?.string())
+    }
     fn reference(&mut self, t: &Tree, env: usize) -> Res<(usize, String)> {
         match t.as_ref() {
             N::Name(k) => Ok((self.scope(env, k).unwrap_or(GLOBAL), k.clone())),
             N::Get(base, key) => {
                 let obj = self.eval(base, env)?;
-                let k = self.eval(key, env)?.string();
+                let k = self.property_key(key, env)?;
                 if let Obj(id) = obj {
                     Ok((id, k))
                 } else {
@@ -522,13 +604,13 @@ impl<'a> Vm<'a> {
             }
             N::Get(base, key) => {
                 let obj = self.eval(base, env)?;
-                let k = self.eval(key, env)?.string();
+                let k = self.property_key(key, env)?;
                 self.get(&obj, &k)
             }
             N::Call(callee, args) => {
                 let (f, receiver) = if let N::Get(base, key) = callee.as_ref() {
                     let obj = self.eval(base, env)?;
-                    let k = self.eval(key, env)?.string();
+                    let k = self.property_key(key, env)?;
                     (self.get(&obj, &k)?, obj)
                 } else {
                     (self.eval(callee, env)?, Obj(GLOBAL))
@@ -725,6 +807,7 @@ impl<'a> Vm<'a> {
         }
         if op == "delete" {
             let (i, k) = self.reference(x, env)?;
+            self.state.heap[i].accessors.remove(&k);
             self.state.heap[i].props.remove(&k);
             return Ok(Bool(true));
         }
@@ -753,7 +836,11 @@ impl<'a> Vm<'a> {
     fn binary(&mut self, op: &str, l: &Tree, r: &Tree, env: usize) -> Res {
         if op.ends_with('=') && !matches!(op, "===" | "!==" | "==" | "!=" | "<=" | ">=") {
             let (id, key) = self.reference(l, env)?;
-            let old = self.get(&Obj(id), &key)?;
+            let old = if op == "=" {
+                U
+            } else {
+                self.get(&Obj(id), &key)?
+            };
             let v = self.eval(r, env)?;
             let v = if op == "=" {
                 v
@@ -774,6 +861,14 @@ impl<'a> Vm<'a> {
         self.compute(op, a, b)
     }
     fn compute(&mut self, op: &str, a: V, b: V) -> Res {
+        let (a, b) = if matches!(op, "===" | "!==" | "instanceof" | "in")
+            || matches!(op, "==" | "!=")
+                && (matches!(a, Obj(_) | Null | U) && matches!(b, Obj(_) | Null | U))
+        {
+            (a, b)
+        } else {
+            (self.primitive(a, false)?, self.primitive(b, false)?)
+        };
         let (x, y) = (a.number(), b.number());
         Ok(match op {
             "+" if matches!(a, Str(_)) || matches!(b, Str(_)) => {
@@ -925,18 +1020,67 @@ impl<'a> Vm<'a> {
     // Dynamic source remains inside this interpreter, sharing its resource limits.
     fn dynamic(&mut self, value: V, scope: usize) -> Res {
         let Str(source) = value else { return Ok(value) };
-        if source.len() > 131072 || self.depth > 32 {
+        if source.len() > 131072 || self.dynamic_depth >= 4 {
             return Err(Error("dynamic source limit"));
         }
         self.charge(source.len() * 3 + 64)?;
         let program = super::syntax::parse(&source).map_err(|_| Error("dynamic source syntax"))?;
-        self.eval(&program, scope)
+        self.dynamic_depth += 1;
+        let result = self.eval(&program, scope);
+        self.dynamic_depth -= 1;
+        result
     }
     fn native(&mut self, name: &'static str, receiver: V, args: Vec<V>) -> Res {
         let first = arg(&args, 0);
         let second = arg(&args, 1);
         match name {
             "performance.now" => Ok(Num(self.started.elapsed().as_secs_f64() * 1000.0)),
+            "getSeconds" | "setSeconds" | "getUTCSeconds" | "setUTCSeconds" => {
+                let Obj(i) = receiver else {
+                    return Err(Error("invalid date receiver"));
+                };
+                let n = self.state.heap[i].date.ok_or(Error("invalid date"))?;
+                if name.starts_with("get") {
+                    return Ok(Num(n.div_euclid(1000.).rem_euclid(60.)));
+                }
+                let ms = if second == U {
+                    n.rem_euclid(1000.)
+                } else {
+                    second.number().trunc()
+                };
+                let next = n.div_euclid(60000.) * 60000. + first.number().trunc() * 1000. + ms;
+                self.state.heap[i].date = Some(next);
+                Ok(Num(next))
+            }
+            "Date" => {
+                let n = if first == U {
+                    self.native("Date.now", U, vec![])?.number()
+                } else {
+                    first.number()
+                };
+                let Obj(i) = receiver else {
+                    return Err(Error("invalid date receiver"));
+                };
+                if i == GLOBAL {
+                    return Ok(text(date_string(n, false)));
+                }
+                self.state.heap[i].date = Some(n);
+                Ok(receiver)
+            }
+            "getTime" | "valueOf" | "toUTCString" | "toGMTString" | "toISOString" | "setTime" => {
+                let Obj(i) = receiver else {
+                    return Err(Error("invalid date receiver"));
+                };
+                let n = self.state.heap[i].date.ok_or(Error("invalid date"))?;
+                if name == "setTime" {
+                    self.state.heap[i].date = Some(first.number());
+                    return Ok(Num(first.number()));
+                }
+                if name == "getTime" || name == "valueOf" {
+                    return Ok(Num(n));
+                }
+                Ok(text(date_string(n, name == "toISOString")))
+            }
             "Date.now" => Ok(Num(std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -976,10 +1120,17 @@ impl<'a> Vm<'a> {
                     Null => None,
                     _ => return Err(Error("invalid prototype")),
                 };
-                Ok(Obj(self.alloc(Object {
+                let result = Obj(self.alloc(Object {
                     prototype,
                     ..Default::default()
-                })?))
+                })?);
+                if let Obj(desc) = second {
+                    let fields = self.state.heap[desc].props.clone();
+                    for (key, spec) in fields {
+                        self.native("defineProperty", U, vec![result.clone(), text(key), spec])?;
+                    }
+                }
+                Ok(result)
             }
             "getPrototypeOf" => {
                 let Obj(i) = first else {
@@ -992,11 +1143,19 @@ impl<'a> Vm<'a> {
                     return Err(Error("expected object"));
                 };
                 let descriptor = arg(&args, 2);
-                if self.get(&descriptor, "get")? != U || self.get(&descriptor, "set")? != U {
-                    return Err(Error("accessor descriptor"));
+                let key = second.string();
+                let getter = self.get(&descriptor, "get")?;
+                let setter = self.get(&descriptor, "set")?;
+                if getter != U || setter != U {
+                    if getter != U && !self.callable(&getter)
+                        || setter != U && !self.callable(&setter)
+                    {
+                        return Err(Error("invalid accessor"));
+                    }
+                    self.state.heap[i].accessors.insert(key, (getter, setter));
+                    return Ok(first);
                 }
                 let value = self.get(&descriptor, "value")?;
-                let key = second.string();
                 self.put(i, key.clone(), value)?;
                 if !self.get(&descriptor, "writable")?.truth() {
                     self.state.heap[i].constant.insert(key);
@@ -1391,7 +1550,14 @@ impl<'a> Vm<'a> {
                 }
                 Ok(text(s))
             }
-            "toString" => Ok(text(receiver.string())),
+            "toString" => {
+                if let Obj(i) = receiver {
+                    if let Some(n) = self.state.heap[i].date {
+                        return Ok(text(date_string(n, false)));
+                    }
+                }
+                Ok(text(receiver.string()))
+            }
             "toUpperCase" | "toLowerCase" | "trim" | "charAt" | "indexOf" | "slice" | "split" => {
                 let s = receiver.string();
                 self.charge(s.len())?;
@@ -1606,4 +1772,58 @@ fn binary_strings() {
         base64(&base64(&bytes, true).unwrap(), false).unwrap(),
         bytes
     );
+}
+
+fn date_string(ms: f64, iso: bool) -> String {
+    if !ms.is_finite() || ms.abs() > 8.64e15 {
+        return "Invalid Date".into();
+    }
+    let t = ms as i64;
+    let days = t.div_euclid(86400000);
+    let secs = t.div_euclid(1000).rem_euclid(86400);
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    let weekday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days.rem_euclid(7) as usize];
+    let mut year = 1970 + days.div_euclid(146097) * 400;
+    let mut day = days.rem_euclid(146097);
+    let leap = |y: i64| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    loop {
+        let n = if leap(year) { 366 } else { 365 };
+        if day < n {
+            break;
+        }
+        day -= n;
+        year += 1;
+    }
+    let mut month = 1;
+    for len in [
+        31,
+        if leap(year) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ] {
+        if day < len {
+            break;
+        }
+        day -= len;
+        month += 1;
+    }
+    day += 1;
+    if iso {
+        return format!(
+            "{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{:03}Z",
+            t.rem_euclid(1000)
+        );
+    }
+    let name = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][month - 1];
+    format!("{weekday}, {day:02} {name} {year:04} {h:02}:{m:02}:{s:02} GMT")
 }
