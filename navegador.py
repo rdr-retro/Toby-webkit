@@ -67,7 +67,7 @@ class Page:
         self.navigation, self.cookies, self.script_log = None, [], []
         mode = "--paint" if scripts else "--paint-static"
         data = subprocess.run([str(ENGINE), mode, url, mime, *map(str, viewport)], input=raw,
-                              capture_output=True, check=True, timeout=15, creationflags=FLAGS)
+                              capture_output=True, check=True, timeout=120, creationflags=FLAGS)
         for line in data.stdout.decode("ascii").splitlines():
             kind, *p = line.split("\t")
             if kind == "page":
