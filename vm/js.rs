@@ -36,7 +36,10 @@ fn collect(node: &Node, scripts: &mut Vec<(usize, String)>, budget: &mut usize, 
 
 fn find<'a>(node: &'a mut Node, id: &str) -> Option<&'a mut Element> {
     let Node::Element(el) = node else { return None };
-    if el.attr("id") == Some(id) {
+    if el.handle.as_deref() == Some(id)
+        || id.strip_prefix("\0tag:") == Some(&el.tag)
+        || (!id.starts_with('\0') && el.attr("id") == Some(id))
+    {
         return Some(el);
     }
     el.children.iter_mut().find_map(|child| find(child, id))
@@ -338,4 +341,18 @@ fn recycled_frames_preserve_escaped_objects() {
     </script><script>setTimeout(()=>{document.title+='X'},2)</script>"#;
     let page = super::render_with_scripts(html, "", 1., true);
     assert_eq!(page.title, "3:2X", "{:?}", page.script_log);
+}
+
+#[test]
+fn dynamic_links_render_in_webview() {
+    let source = r#"<body><script>
+    const a=document.createElement('a');a.href='/docs';
+    a.appendChild(document.createTextNode('Open docs'));
+    document.body.appendChild(a);
+    const tmp=document.createElement('div');tmp.textContent='placeholder';
+    document.body.appendChild(tmp);document.body.removeChild(tmp);
+    </script></body>"#;
+    let p = super::render_with_scripts(source, "https://example.org/", 1., true);
+    assert_eq!(p.text, "Open docs", "{:?}", p.script_log);
+    assert_eq!(p.links[0].2, "https://example.org/docs");
 }

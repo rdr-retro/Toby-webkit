@@ -24,6 +24,7 @@ pub(crate) struct Page {
 
 #[derive(Debug, Clone)]
 struct Element {
+    handle:Option<String>,
     tag: String,
     attrs: Vec<(String, String)>,
     children: Vec<Node>,
@@ -221,7 +222,7 @@ fn close_to(stack: &mut Vec<Element>, index: usize) {
 
 fn parse_document(src: &str) -> Element {
     let mut p = Parser::new(src);
-    let mut stack = vec![Element { tag: "#document".into(), attrs: vec![], children: vec![] }];
+    let mut stack = vec![Element { handle:None,tag: "#document".into(), attrs: vec![], children: vec![] }];
     while p.peek().is_some() {
         if p.eat_str("<!--") {
             while p.peek().is_some() && !p.eat_str("-->") {
@@ -252,7 +253,7 @@ fn parse_document(src: &str) -> Element {
                     }
                 }
             }
-            let mut el = Element { tag, attrs, children: vec![] };
+            let mut el = Element { handle:None,tag, attrs, children: vec![] };
             if matches!(el.tag.as_str(), "style" | "script" | "title" | "textarea") {
                 let mut text = p.take_raw_close(&el.tag);
                 if matches!(el.tag.as_str(), "title" | "textarea") {

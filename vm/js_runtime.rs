@@ -2,7 +2,7 @@
 #[path = "js_pattern.rs"]
 mod pattern;
 use super::syntax::{Node as N, Tree};
-use super::{find, Node};
+use super::{find, Element, Node};
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 use V::*;
@@ -109,6 +109,7 @@ struct State {
     pending: Vec<Job>,
     elements: BTreeMap<String, usize>,
     writes: Vec<(String, String, String)>,
+    detached: BTreeMap<String, Node>,
     now: u64,
     effects: super::super::ScriptEffects,
 }
@@ -142,7 +143,7 @@ fn arg(args: &[V], i: usize) -> V {
 impl<'a> Vm<'a> {
     fn new(root: &'a mut Node, title: &str, base: &str) -> Self {
         let mut heap = vec![Object::default(); 6];
-        for name in ["this", "window", "globalThis", "self"] {
+        for name in ["this", "window", "globalThis", "self", "parent", "top"] {
             heap[0].props.insert(name.into(), Obj(GLOBAL));
         }
         for (i, key) in ["document", "navigator", "Math", "performance"]
@@ -261,7 +262,13 @@ impl<'a> Vm<'a> {
             * 1000.;
         heap[4].props.insert("timeOrigin".into(), Num(origin));
         heap[DOC].props.insert("title".into(), text(title));
-        for key in ["getElementById", "querySelector", "addEventListener"] {
+        for key in [
+            "getElementById",
+            "querySelector",
+            "addEventListener",
+            "createElement",
+            "createTextNode",
+        ] {
             heap[DOC].props.insert(key.into(), Native(key));
         }
         heap[2]
@@ -272,7 +279,7 @@ impl<'a> Vm<'a> {
         ] {
             heap[3].props.insert(key.into(), Native(key));
         }
-        Self {
+        let mut vm = Self {
             root,
             random: Default::default(),
             sequence: 0,
@@ -287,6 +294,7 @@ impl<'a> Vm<'a> {
                 pending: vec![],
                 elements: BTreeMap::new(),
                 writes: vec![],
+                detached: BTreeMap::new(),
                 now: 0,
                 effects: Default::default(),
             },
@@ -295,7 +303,26 @@ impl<'a> Vm<'a> {
             depth: 0,
             dynamic_depth: 0,
             owner: 0,
+        };
+        vm.bytes = 1_048_576;
+        for (prop, tag) in [
+            ("body", "body"),
+            ("head", "head"),
+            ("documentElement", "html"),
+        ] {
+            let key = format!("\0tag:{tag}");
+            let key = if find(vm.root, &key).is_some() {
+                key
+            } else if tag == "head" {
+                continue;
+            } else {
+                "\0tag:#document".into()
+            };
+            if let Ok(value) = vm.element(key) {
+                vm.state.heap[DOC].props.insert(prop.into(), value);
+            }
         }
+        vm
     }
     fn charge(&mut self, n: usize) -> Res<()> {
         self.bytes = self.bytes.checked_sub(n).ok_or(Error("memory budget"))?;
@@ -422,8 +449,12 @@ impl<'a> Vm<'a> {
                     }
                 }
             }
-            if obj.dom.is_some() && k == "setAttribute" {
-                return Ok(Native("setAttribute"));
+            if obj.dom.is_some() {
+                for name in ["setAttribute", "appendChild", "removeChild", "getAttribute"] {
+                    if k == name {
+                        return Ok(Native(name));
+                    }
+                }
             }
             if obj.array {
                 for name in [
@@ -1183,7 +1214,14 @@ impl<'a> Vm<'a> {
             return Err(Error("missing DOM target"));
         };
         let class = el.attr("class").unwrap_or("").to_string();
-        let content = el.text();
+        let content = if key.starts_with("\0tag:") {
+            String::new()
+        } else {
+            el.text()
+        };
+        self.wrap_element(key, class, content)
+    }
+    fn wrap_element(&mut self, key: String, class: String, content: String) -> Res {
         self.charge(content.len() + key.len() + class.len())?;
         let style = self.alloc(Object {
             style: Some(key.clone()),
@@ -1526,6 +1564,81 @@ impl<'a> Vm<'a> {
                 self.invoke(receiver, first, values)
             }
             "call" => self.invoke(receiver, first, args.into_iter().skip(1).collect()),
+            "createElement" | "createTextNode" => {
+                let tag = if name == "createTextNode" {
+                    "span".to_string()
+                } else {
+                    first.string().to_ascii_lowercase()
+                };
+                if tag.is_empty() || !tag.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+                    return Err(Error("invalid tag"));
+                }
+                if self.state.elements.len() > 512 {
+                    return Err(Error("DOM budget"));
+                }
+                let key = format!("\0node:{}", self.state.elements.len());
+                let content = if name == "createTextNode" {
+                    first.string()
+                } else {
+                    String::new()
+                };
+                let node = Node::Element(Element {
+                    tag,
+                    handle: Some(key.clone()),
+                    attrs: vec![],
+                    children: vec![Node::Text(content.clone())],
+                });
+                self.state.detached.insert(key.clone(), node);
+                self.wrap_element(key, String::new(), content)
+            }
+            "appendChild" | "removeChild" => {
+                let (Obj(parent), Obj(child)) = (receiver, first.clone()) else {
+                    return Err(Error("expected DOM node"));
+                };
+                let id = self.state.heap[parent]
+                    .dom
+                    .clone()
+                    .ok_or(Error("missing parent"))?;
+                let key = self.state.heap[child]
+                    .dom
+                    .clone()
+                    .ok_or(Error("missing child"))?;
+                if id == key || self.state.writes.len() >= 128 || !key.starts_with("\0node:") {
+                    return Err(Error("unsupported DOM move"));
+                }
+                self.state.writes.push((id, name.into(), key));
+                self.state.heap[child].props.insert(
+                    "parentNode".into(),
+                    if name == "appendChild" {
+                        Obj(parent)
+                    } else {
+                        Null
+                    },
+                );
+                Ok(first)
+            }
+            "getAttribute" => {
+                let Obj(i) = receiver else {
+                    return Err(Error("expected element"));
+                };
+                let id = self.state.heap[i]
+                    .dom
+                    .as_ref()
+                    .ok_or(Error("expected element"))?;
+                let attr = first.string();
+                if let Some((_, _, v)) = self
+                    .state
+                    .writes
+                    .iter()
+                    .rev()
+                    .find(|(target, k, _)| target == id && k == &attr)
+                {
+                    return Ok(text(v));
+                }
+                Ok(find(self.root, id)
+                    .and_then(|el| el.attr(&attr))
+                    .map_or(Null, text))
+            }
             "getElementById" => self.element(first.string()),
             "querySelector" => {
                 let s = first.string();
@@ -1539,7 +1652,7 @@ impl<'a> Vm<'a> {
                 let k = first.string().to_ascii_lowercase();
                 if !matches!(
                     k.as_str(),
-                    "style" | "class" | "title" | "value" | "hidden" | "aria-label"
+                    "style" | "class" | "title" | "value" | "hidden" | "aria-label" | "href" | "id"
                 ) {
                     return Err(Error("unsupported attribute"));
                 }
@@ -1966,8 +2079,41 @@ impl<'a> Vm<'a> {
         }
     }
     fn flush(&mut self, title: &mut String) -> Res<()> {
+        let mut copy = if self.state.writes.is_empty() {
+            None
+        } else {
+            Some(self.root.clone())
+        };
         for (id, key, value) in self.state.writes.drain(..) {
-            let el = find(self.root, &id).ok_or(Error("missing DOM target"))?;
+            let child = if key == "appendChild" {
+                self.state.detached.remove(&value)
+            } else {
+                None
+            };
+            let el = find(copy.as_mut().unwrap(), &id)
+                .or_else(|| {
+                    self.state
+                        .detached
+                        .values_mut()
+                        .find_map(|node| find(node, &id))
+                })
+                .ok_or(Error("missing DOM target"))?;
+            if key == "appendChild" {
+                el.children.push(child.ok_or(Error("missing child"))?);
+                continue;
+            }
+            if key == "removeChild" {
+                let pos = el
+                    .children
+                    .iter()
+                    .position(
+                        |node| matches!(node,Node::Element(e) if e.handle.as_ref()==Some(&value)),
+                    )
+                    .ok_or(Error("missing child"))?;
+                let removed = el.children.remove(pos);
+                self.state.detached.insert(value, removed);
+                continue;
+            }
             match key.as_str() {
                 "innerText" | "textContent" => el.children = vec![Node::Text(value)],
                 "color" | "display" | "font-weight" if !value.contains(';') => {
@@ -1975,12 +2121,15 @@ impl<'a> Vm<'a> {
                     el.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("style"));
                     el.attrs.push(("style".into(), style));
                 }
-                "class" | "style" | "title" | "value" | "hidden" | "aria-label" => {
+                "class" | "style" | "title" | "value" | "hidden" | "aria-label" | "href" | "id" => {
                     el.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case(&key));
                     el.attrs.push((key, value));
                 }
                 _ => {}
             }
+        }
+        if let Some(root) = copy {
+            *self.root = root;
         }
         *title = self.state.heap[DOC]
             .props
