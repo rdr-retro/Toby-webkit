@@ -1,4 +1,6 @@
 //! Bounded, per-document JS evaluator. No host eval or native handles.
+#[path = "js_pattern.rs"]
+mod pattern;
 use super::syntax::{Node as N, Tree};
 use super::{find, Node};
 use std::collections::{BTreeMap, HashSet};
@@ -63,6 +65,8 @@ struct Object {
     constant: HashSet<String>,
     accessors: BTreeMap<String, (V, V)>,
     parent: Option<usize>,
+    captured: bool,
+    read_arguments: bool,
     prototype: Option<usize>,
     function: Option<(Tree, usize)>,
     bound: Option<(V, V, Vec<V>)>,
@@ -100,6 +104,7 @@ struct Job {
 #[derive(Clone)]
 struct State {
     heap: Vec<Object>,
+    free: Vec<usize>,
     prototypes: BTreeMap<&'static str, usize>,
     pending: Vec<Job>,
     elements: BTreeMap<String, usize>,
@@ -124,6 +129,12 @@ struct Vm<'a> {
 const GLOBAL: usize = 0;
 const DOC: usize = 1;
 const LOCATION: usize = 5;
+fn array_index(k: &str) -> Option<u32> {
+    if k.starts_with('+') || (k.starts_with('0') && k.len() > 1) {
+        return None;
+    }
+    k.parse::<u32>().ok().filter(|n| *n < u32::MAX)
+}
 fn arg(args: &[V], i: usize) -> V {
     args.get(i).cloned().unwrap_or(U)
 }
@@ -146,6 +157,7 @@ impl<'a> Vm<'a> {
             "ReferenceError",
             "SyntaxError",
             "Date",
+            "RegExp",
             "Symbol",
             "atob",
             "btoa",
@@ -212,6 +224,7 @@ impl<'a> Vm<'a> {
             "ReferenceError",
             "SyntaxError",
             "Date",
+            "RegExp",
             "Symbol",
         ] {
             let parent = match key {
@@ -267,6 +280,7 @@ impl<'a> Vm<'a> {
             last_string: None,
             state: State {
                 heap,
+                free: Vec::new(),
                 prototypes,
                 pending: vec![],
                 elements: BTreeMap::new(),
@@ -286,7 +300,11 @@ impl<'a> Vm<'a> {
         Ok(())
     }
     fn alloc(&mut self, object: Object) -> Res<usize> {
-        if self.state.heap.len() >= 24576 {
+        if let Some(i) = self.state.free.pop() {
+            self.state.heap[i] = object;
+            return Ok(i);
+        }
+        if self.state.heap.len() >= 49152 {
             return Err(Error("object budget"));
         }
         self.charge(96)?;
@@ -439,6 +457,8 @@ impl<'a> Vm<'a> {
                 return Ok(s.chars().nth(i).map_or(U, |c| text(c.to_string())));
             }
             for m in [
+                "replace",
+                "match",
                 "toUpperCase",
                 "toLowerCase",
                 "slice",
@@ -510,17 +530,29 @@ impl<'a> Vm<'a> {
             }
             return Ok(v);
         }
-        self.charge(32 + k.len())?;
+        if !self.state.heap[id].props.contains_key(&k) {
+            self.charge(32 + k.len())?;
+        }
         let obj = &mut self.state.heap[id];
         if obj.constant.contains(&k) {
             return Err(Error("assignment to constant"));
         }
         if obj.array {
-            if let Ok(i) = k.parse::<usize>() {
-                if i >= 16384 {
+            if k == "length" {
+                let n = v.number();
+                if n.fract() != 0. || !(0.0..=u32::MAX as f64).contains(&n) {
                     return Err(Error("array length"));
                 }
-                if obj.props["length"].number() <= i as f64 {
+                if obj.props.get("length").is_some_and(|len| len.number() > n) {
+                    obj.props
+                        .retain(|key, _| !array_index(key).is_some_and(|i| i as f64 >= n));
+                }
+            } else if let Some(i) = array_index(&k) {
+                if obj
+                    .props
+                    .get("length")
+                    .is_none_or(|v| v.number() <= i as f64)
+                {
                     obj.props.insert("length".into(), Num((i + 1) as f64));
                 }
             }
@@ -619,18 +651,18 @@ impl<'a> Vm<'a> {
             }
             N::Pattern(raw) => {
                 let (pattern, flags) = raw[1..].rsplit_once('/').ok_or(Error("invalid pattern"))?;
-                let id = self.alloc(Object::default())?;
-                self.put(id, "source".into(), text(pattern))?;
-                self.put(id, "flags".into(), text(flags))?;
-                self.put(id, "lastIndex".into(), Num(0.))?;
-                self.put(id, "test".into(), Native("test"))?;
-                Ok(Obj(id))
+                self.regexp(pattern, flags)
             }
             N::Name(k) => match k.as_str() {
                 "true" => Ok(Bool(true)),
                 "false" => Ok(Bool(false)),
                 "null" => Ok(Null),
                 "undefined" => Ok(U),
+                "arguments" => {
+                    let i = self.scope(env, k).ok_or(Error("unbound identifier"))?;
+                    self.state.heap[i].read_arguments = true;
+                    Ok(self.state.heap[i].props[k].clone())
+                }
                 _ => self
                     .scope(env, k)
                     .map(|id| self.state.heap[id].props[k].clone())
@@ -651,7 +683,15 @@ impl<'a> Vm<'a> {
                 }
                 Ok(Obj(i))
             }
-            N::Fn(_, params, _, arrow) => {
+            N::Fn(_, params, _, arrow, ..) => {
+                let mut scope = Some(env);
+                while let Some(i) = scope {
+                    if self.state.heap[i].captured {
+                        break;
+                    }
+                    self.state.heap[i].captured = true;
+                    scope = self.state.heap[i].parent;
+                }
                 let id = self.alloc(Object {
                     function: Some((t.clone(), env)),
                     ..Default::default()
@@ -1024,13 +1064,14 @@ impl<'a> Vm<'a> {
             .function
             .clone()
             .ok_or(Error("not a function"))?;
-        let N::Fn(name, params, body, arrow) = tree.as_ref() else {
+        let N::Fn(name, params, body, arrow, ..) = tree.as_ref() else {
             return Err(Error("invalid function"));
         };
         let env = self.alloc(Object {
             parent: Some(parent),
             ..Default::default()
         })?;
+        let mut arguments = None;
         if !arrow {
             self.put(
                 env,
@@ -1042,6 +1083,9 @@ impl<'a> Vm<'a> {
                 },
             )?;
             let arr = self.array(args.clone())?;
+            if let Obj(i) = arr {
+                arguments = Some(i);
+            }
             self.put(env, "arguments".into(), arr)?;
         }
         if !name.is_empty() {
@@ -1050,7 +1094,19 @@ impl<'a> Vm<'a> {
         for (i, key) in params.iter().enumerate() {
             self.put(env, key.clone(), arg(&args, i))?;
         }
-        match self.eval(body, env) {
+        let outcome = self.eval(body, env);
+        // Only lexical closures and explicit reads can retain an activation.
+        if !self.state.heap[env].captured {
+            if !self.state.heap[env].read_arguments {
+                if let Some(i) = arguments {
+                    self.state.heap[i] = Object::default();
+                    self.state.free.push(i);
+                }
+            }
+            self.state.heap[env] = Object::default();
+            self.state.free.push(env);
+        }
+        match outcome {
             Ok(_) => Ok(U),
             Err(Flow::Return(v)) => Ok(v),
             e => e,
@@ -1089,11 +1145,140 @@ impl<'a> Vm<'a> {
             return Err(Error("dynamic source limit"));
         }
         self.charge(source.len() * 3 + 64)?;
-        let program = super::syntax::parse(&source).map_err(|_| Error("dynamic source syntax"))?;
+        let program = match super::syntax::parse(&source) {
+            Ok(program) => program,
+            Err(at) => {
+                let error = self.native(
+                    "SyntaxError",
+                    U,
+                    vec![text(format!("Invalid script at byte {at}"))],
+                )?;
+                return Err(Flow::Throw(error));
+            }
+        };
         self.dynamic_depth += 1;
         let result = self.eval(&program, scope);
         self.dynamic_depth -= 1;
         result
+    }
+    fn regexp(&mut self, pattern: &str, flags: &str) -> Res {
+        let id = self.alloc(Object {
+            prototype: self.state.prototypes.get("RegExp").copied(),
+            ..Default::default()
+        })?;
+        self.put(id, "source".into(), text(pattern))?;
+        self.put(id, "flags".into(), text(flags))?;
+        self.put(id, "lastIndex".into(), Num(0.))?;
+        for key in ["test", "exec"] {
+            self.put(id, key.into(), Native(key))?;
+        }
+        Ok(Obj(id))
+    }
+    fn strings(&mut self, name: &str, receiver: V, first: V, replacement: V) -> Res {
+        let (input, pattern) = if matches!(name, "test" | "exec") {
+            (first.string(), receiver)
+        } else {
+            (receiver.string(), first)
+        };
+        self.charge(input.len())?;
+        let (hits, global) = if let Obj(_) = pattern {
+            let src = self.get(&pattern, "source")?.string();
+            let flags = self.get(&pattern, "flags")?.string();
+            (
+                pattern::find(&input, &src, &flags).map_err(Error)?,
+                flags.contains('g'),
+            )
+        } else if name == "match" {
+            (
+                pattern::find(&input, &pattern.string(), "").map_err(Error)?,
+                false,
+            )
+        } else {
+            let literal = pattern.string();
+            (
+                input
+                    .find(&literal)
+                    .map(|i| pattern::Hit {
+                        start: i,
+                        end: i + literal.len(),
+                        groups: [None; 9],
+                    })
+                    .into_iter()
+                    .collect(),
+                false,
+            )
+        };
+        if name == "test" {
+            return Ok(Bool(!hits.is_empty()));
+        }
+        if name == "exec" || name == "match" {
+            let Some(first) = hits.first() else {
+                return Ok(Null);
+            };
+            if global && name == "match" {
+                return self.array(hits.iter().map(|h| text(&input[h.start..h.end])).collect());
+            }
+            let mut parts = vec![text(&input[first.start..first.end])];
+            for g in first.groups.iter().flatten() {
+                parts.push(text(&input[g.0..g.1]))
+            }
+            let array = self.array(parts)?;
+            if let Obj(id) = array {
+                self.put(id, "index".into(), Num(first.start as f64))?;
+            }
+            return Ok(array);
+        }
+        let mut result = String::new();
+        let mut offset = 0;
+        for hit in hits {
+            result.push_str(&input[offset..hit.start]);
+            let found = &input[hit.start..hit.end];
+            if self.callable(&replacement) {
+                let mut args = vec![text(found)];
+                for g in hit.groups.iter().flatten() {
+                    args.push(text(&input[g.0..g.1]))
+                }
+                args.push(Num(hit.start as f64));
+                args.push(text(&input));
+                let inserted = self.invoke(replacement.clone(), U, args)?.string();
+                self.charge(inserted.len())?;
+                result.push_str(&inserted);
+            } else {
+                let template = replacement.string();
+                self.charge(template.len())?;
+                let mut chars = template.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '$' {
+                        match chars.peek().copied() {
+                            Some('$') => {
+                                chars.next();
+                                result.push('$');
+                                continue;
+                            }
+                            Some('&') => {
+                                chars.next();
+                                self.charge(found.len())?;
+                                result.push_str(found);
+                                continue;
+                            }
+                            Some(n @ '1'..='9') => {
+                                if let Some((a, b)) = hit.groups[n as usize - '1' as usize] {
+                                    chars.next();
+                                    self.charge(b - a)?;
+                                    result.push_str(&input[a..b]);
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    result.push(c);
+                }
+            }
+            offset = hit.end;
+        }
+        result.push_str(&input[offset..]);
+        Ok(text(result))
     }
     fn native(&mut self, name: &'static str, receiver: V, args: Vec<V>) -> Res {
         let first = arg(&args, 0);
@@ -1109,6 +1294,19 @@ impl<'a> Vm<'a> {
                 self.state.effects.navigation = Some(url);
                 Ok(U)
             }
+            "RegExp" => self.regexp(
+                &if first == U {
+                    String::new()
+                } else {
+                    first.string()
+                },
+                &if second == U {
+                    String::new()
+                } else {
+                    second.string()
+                },
+            ),
+            "test" | "exec" | "replace" | "match" => self.strings(name, receiver, first, second),
             "performance.now" => Ok(Num(self.started.elapsed().as_secs_f64() * 1000.0)),
             "getSeconds" | "setSeconds" | "getUTCSeconds" | "setUTCSeconds" => {
                 let Obj(i) = receiver else {
@@ -1327,7 +1525,7 @@ impl<'a> Vm<'a> {
             // No background network queue is provided by this embedder.
             "sendBeacon" => Ok(Bool(false)),
             "Number" => Ok(Num(first.number())),
-            "String" => Ok(text(first.string())),
+            "String" => Ok(text(self.primitive(first, true)?.string())),
             "Boolean" => Ok(Bool(first.truth())),
             "Object" => Ok(Obj(self.alloc(Object::default())?)),
             "random" => {
@@ -1338,7 +1536,7 @@ impl<'a> Vm<'a> {
             }
             "Array" => {
                 if let [Num(n)] = args.as_slice() {
-                    if n.fract() != 0. || !(0.0..=16384.).contains(n) {
+                    if n.fract() != 0. || !(0.0..=u32::MAX as f64).contains(n) {
                         return Err(Error("array length"));
                     }
                     let array = self.array(vec![])?;
@@ -1430,9 +1628,6 @@ impl<'a> Vm<'a> {
             }
             "forEach" | "map" | "filter" | "some" | "every" | "array.indexOf" | "array.slice" => {
                 let len = self.get(&receiver, "length")?.number() as usize;
-                if len > 16384 {
-                    return Err(Error("array length"));
-                }
                 let mut out = vec![];
                 let pos = |n: i64| {
                     if n < 0 {
@@ -1455,14 +1650,30 @@ impl<'a> Vm<'a> {
                 } else {
                     len
                 };
-                for i in start..stop {
-                    if let Obj(index) = receiver {
-                        if name != "array.slice"
-                            && !self.state.heap[index].props.contains_key(&i.to_string())
-                        {
-                            continue;
-                        }
-                    }
+                let mut indices: Vec<_> = if let Obj(index) = receiver {
+                    self.state.heap[index]
+                        .props
+                        .keys()
+                        .filter_map(|s| array_index(s).map(|i| i as usize))
+                        .filter(|i| *i >= start && *i < stop)
+                        .collect()
+                } else if stop.saturating_sub(start) <= 65536 {
+                    (start..stop).collect()
+                } else {
+                    return Err(Error("enumeration budget"));
+                };
+                self.charge(indices.len() * 8)?;
+                indices.sort_unstable();
+                let indexed = if matches!(name, "array.slice" | "map") {
+                    let Obj(id) = self.array(vec![])? else {
+                        unreachable!()
+                    };
+                    self.put(id, "length".into(), Num(stop.saturating_sub(start) as f64))?;
+                    Some(id)
+                } else {
+                    None
+                };
+                for i in indices {
                     let item = self.get(&receiver, &i.to_string())?;
                     if name == "array.indexOf" {
                         if item == first {
@@ -1471,7 +1682,7 @@ impl<'a> Vm<'a> {
                         continue;
                     }
                     if name == "array.slice" {
-                        out.push(item);
+                        self.put(indexed.unwrap(), (i - start).to_string(), item)?;
                         continue;
                     }
                     let v = self.invoke(
@@ -1480,7 +1691,9 @@ impl<'a> Vm<'a> {
                         vec![item.clone(), Num(i as f64), receiver.clone()],
                     )?;
                     match name {
-                        "map" => out.push(v),
+                        "map" => {
+                            self.put(indexed.unwrap(), i.to_string(), v)?;
+                        }
                         "filter" if v.truth() => out.push(item),
                         "some" if v.truth() => return Ok(Bool(true)),
                         "every" if !v.truth() => return Ok(Bool(false)),
@@ -1488,6 +1701,7 @@ impl<'a> Vm<'a> {
                     }
                 }
                 match name {
+                    "map" | "array.slice" => Ok(Obj(indexed.unwrap())),
                     "forEach" => Ok(U),
                     "array.indexOf" => Ok(Num(-1.)),
                     "some" => Ok(Bool(false)),
@@ -1586,8 +1800,8 @@ impl<'a> Vm<'a> {
                     .get("length")
                     .ok_or(Error("array length"))?
                     .number() as usize;
-                if len > 16384 {
-                    return Err(Error("array length"));
+                if name == "join" && len > 65536 {
+                    return Err(Error("join length"));
                 }
                 if name == "push" {
                     for (n, item) in args.into_iter().enumerate() {
@@ -1599,11 +1813,14 @@ impl<'a> Vm<'a> {
                     if len == 0 {
                         return Ok(U);
                     }
-                    self.put(i, "length".into(), Num((len - 1) as f64))?;
-                    return Ok(self.state.heap[i]
+                    let item = self.state.heap[i]
                         .props
                         .remove(&(len - 1).to_string())
-                        .unwrap_or(U));
+                        .unwrap_or(U);
+                    self.state.heap[i]
+                        .props
+                        .insert("length".into(), Num((len - 1) as f64));
+                    return Ok(item);
                 }
                 let sep = if matches!(first, U) {
                     ",".to_string()
@@ -1618,7 +1835,7 @@ impl<'a> Vm<'a> {
                     }
                     let v = self.get(&Obj(i), &n.to_string())?;
                     if !matches!(v, U | Null) {
-                        let item = v.string();
+                        let item = self.primitive(v, true)?.string();
                         self.charge(item.len())?;
                         s.push_str(&item);
                     }
@@ -1627,6 +1844,11 @@ impl<'a> Vm<'a> {
             }
             "toString" => {
                 if let Obj(i) = receiver {
+                    if let Some((tree, _)) = &self.state.heap[i].function {
+                        if let N::Fn(_, _, _, _, source, range) = tree.as_ref() {
+                            return Ok(text(&source[range.clone()]));
+                        }
+                    }
                     if let Some(n) = self.state.heap[i].date {
                         return Ok(text(date_string(n, false)));
                     }
@@ -1739,7 +1961,8 @@ pub(super) fn execute(
     }
     // A snapshot renderer advances a virtual clock instead of sleeping the VM.
     let mut event_budget = 16_000_000usize;
-    let mut event_memory = 24_000_000usize;
+    // The limit counts cumulative allocation, including temporary frames.
+    let mut event_memory = 40_000_000usize;
     for _ in 0..128 {
         let Some((index, _)) = vm
             .state

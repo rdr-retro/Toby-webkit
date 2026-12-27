@@ -283,3 +283,44 @@ fn navigation_is_same_origin_and_separate_from_rendering() {
         );
     }
 }
+
+#[test]
+fn patterns_and_activation_lifetimes() {
+    let source = r#"<script>
+    function capture(x){return ()=>x}
+    function args(){return arguments}
+    let saved=args(7);let f=capture(2);
+    function temp(x){return x+1}
+    for(let i=0;i<80;i++)temp(i);
+    const re=new RegExp('([a-z]+)-([0-9]+)','ig');
+    document.title='Ab-7 cd-2'.replace(re,'$2:$1')+'/'+saved[0]+'/'+f();
+    </script>"#;
+    let p = super::render_with_scripts(source, "", 1., true);
+    assert_eq!(p.title, "7:Ab 2:cd/7/2", "{:?}", p.script_log);
+}
+#[test]
+fn sparse_length_and_pop() {
+    let source="<script>let a=Array(20000);a.push('end');let tail=a.pop();a[101]=3;a.length=1;document.title=tail+':'+a[101];</script>";
+    assert_eq!(
+        super::render_with_scripts(source, "", 1., true).title,
+        "end:undefined"
+    );
+}
+
+#[test]
+fn syntax_errors_in_eval_are_catchable() {
+    let source = "<script>try {eval('2+')} catch(e) { document.title=e.name; }</script>";
+    assert_eq!(
+        super::render_with_scripts(source, "", 1., true).title,
+        "SyntaxError"
+    );
+}
+
+#[test]
+fn sparse_methods_preserve_indices() {
+    let html="<script>let a=Array(40000);a[39999]=6;let b=a.map(x=>x+1);document.title=b.length+':'+b.slice(-1).pop();</script>";
+    assert_eq!(
+        super::render_with_scripts(html, "", 1., true).title,
+        "40000:7"
+    );
+}

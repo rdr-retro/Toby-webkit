@@ -12,7 +12,14 @@ pub(super) enum Node {
     Num(f64),
     Object(Vec<(String, Tree)>),
     Array(Vec<Tree>),
-    Fn(String, Vec<String>, Tree, bool),
+    Fn(
+        String,
+        Vec<String>,
+        Tree,
+        bool,
+        Rc<str>,
+        std::ops::Range<usize>,
+    ),
     Get(Tree, Tree),
     Call(Tree, Vec<Tree>),
     Unary(String, Tree),
@@ -243,12 +250,14 @@ fn tokenize(source: &str) -> Parse<Vec<Token>> {
 }
 
 struct Parser {
+    source: Rc<str>,
     tokens: Vec<Token>,
     i: usize,
     depth: usize,
 }
 pub(super) fn parse(s: &str) -> Parse<Tree> {
     let mut p = Parser {
+        source: Rc::from(s),
         tokens: tokenize(s)?,
         i: 0,
         depth: 0,
@@ -381,7 +390,7 @@ impl Parser {
         }
         if self.eat("function") {
             let name = self.id()?;
-            let fun = self.function(name.clone())?;
+            let fun = self.function(name.clone(), self.tokens[self.i - 2].offset)?;
             return Ok(Decl("function".into(), vec![(name, fun)]));
         }
         if self.eat("if") {
@@ -509,18 +518,33 @@ impl Parser {
         }
         Ok(args)
     }
-    fn function(&mut self, name: String) -> Parse<Tree> {
+    fn function(&mut self, name: String, start: usize) -> Parse<Tree> {
         self.need("(")?;
         let params = self.params()?;
-        Ok(Rc::new(Fn(name, params, self.block()?, false)))
+        let body = self.block()?;
+        Ok(Rc::new(Fn(
+            name,
+            params,
+            body,
+            false,
+            self.source.clone(),
+            start..self.tokens[self.i - 1].offset + 1,
+        )))
     }
-    fn arrow(&mut self, params: Vec<String>) -> Parse<Tree> {
+    fn arrow(&mut self, params: Vec<String>, start: usize) -> Parse<Tree> {
         let body = if self.op() == "{" {
             self.block()?
         } else {
             Rc::new(Return(self.expr(2)?))
         };
-        Ok(Rc::new(Fn(String::new(), params, body, true)))
+        Ok(Rc::new(Fn(
+            String::new(),
+            params,
+            body,
+            true,
+            self.source.clone(),
+            start..self.t().offset,
+        )))
     }
     fn atom(&mut self) -> Parse<Tree> {
         let start = self.t().offset;
@@ -528,7 +552,7 @@ impl Parser {
             let save = self.i;
             if let Ok(params) = self.params() {
                 if self.eat("=>") {
-                    return self.arrow(params);
+                    return self.arrow(params, start);
                 }
             }
             self.i = save;
@@ -542,7 +566,7 @@ impl Parser {
             } else {
                 String::new()
             };
-            return self.function(name);
+            return self.function(name, start);
         }
         if self.eat("[") {
             let mut elems = vec![];
@@ -603,7 +627,7 @@ impl Parser {
             }),
             Kind::String => Text(text),
             Kind::Regex => Pattern(text),
-            Kind::Id if self.eat("=>") => return self.arrow(vec![text]),
+            Kind::Id if self.eat("=>") => return self.arrow(vec![text], start),
             Kind::Id => Name(text),
             _ => return Err(start),
         }))
