@@ -114,7 +114,7 @@ class Tree:
             node = Node(p)
             self.parents[-1].children.append(node)
             self.parents.append(node)
-            if node.tag == "img" and node.url:
+            if node.tag in ("img", "video") and node.url:
                 self.images[node.url] = None
             if node.bg_image:
                 self.images[node.bg_image] = None
@@ -217,8 +217,8 @@ class Layout:
                 natural_h = max(18, natural_h)
             if n.tag == "textarea":
                 natural_h *= 2
-        elif n.tag in ("img", "svg"):
-            photo = self.photo(n) if n.tag == "img" else None
+        elif n.tag in ("img", "svg", "video"):
+            photo = self.photo(n) if n.tag in ("img", "video") else None
             if photo:
                 iw, ih = photo.width(), photo.height()
             elif n.tag == "svg":
@@ -724,6 +724,11 @@ class Painter(Layout):
                 if abs(image.width()-box.cw) > 1 or abs(image.height()-box.ch) > 1:
                     image = self.resize(type("N", (), {"url": url})(), image, round(box.cw), round(box.ch))
                 c.create_image(x+box.cw/2, y+box.ch/2, image=image, tags="image")
+                if n.tag == "video":
+                    r = 34
+                    cx, cy = x+box.cw/2, y+box.ch/2
+                    c.create_oval(cx-r, cy-r, cx+r, cy+r, fill="#000000", outline="#ffffff", width=2)
+                    c.create_text(cx+3, cy, text="\u25b6", fill="#ffffff", font=("sans-serif", 26))
         if control and not (is_button(n) and box.children):
             self.control(n, left, top, w, h, fg, bg, backdrop, outline)
         elif n.tag == "svg":
@@ -771,12 +776,17 @@ class Painter(Layout):
                 for colour, shapes in groups:
                     for sh in shapes:
                         c.create_polygon(sh, fill=colour, outline="", tags="svg")
-        elif n.tag == "img":
+        elif n.tag in ("img", "video"):
             image = self.photo(n)
             if image and box.cw > 0 and box.ch > 0:
                 if abs(image.width()-box.cw) > 1 or abs(image.height()-box.ch) > 1:
                     image = self.resize(n, image, round(box.cw), round(box.ch))
                 c.create_image(x+box.cw/2, y+box.ch/2, image=image, tags="image")
+                if n.tag == "video":
+                    r = 34
+                    cx, cy = x+box.cw/2, y+box.ch/2
+                    c.create_oval(cx-r, cy-r, cx+r, cy+r, fill="#000000", outline="#ffffff", width=2)
+                    c.create_text(cx+3, cy, text="\u25b6", fill="#ffffff", font=("sans-serif", 26))
             elif n.label:
                 c.create_text(x+box.cw/2, y+box.ch/2, text=n.label, font=self.font(n), fill=fg)
         elif n.tag == "li":
