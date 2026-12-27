@@ -27,6 +27,7 @@ enum Target {
 struct Parser<'a> {
     rest: &'a str,
     budget: usize,
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -54,7 +55,26 @@ impl Parser<'_> {
 
     fn atom(&mut self, vars: &HashMap<String, Value>) -> Option<Value> {
         self.rest = self.rest.trim_start();
+        if self.eat("(") {
+            if self.depth >= 24 {
+                return None;
+            }
+            self.depth += 1;
+            let v = self.expression(vars)?;
+            self.depth -= 1;
+            return self.eat(")").then_some(v);
+        }
         let first = self.rest.chars().next()?;
+        if first.is_ascii_digit() || matches!(first, '-' | '.') {
+            let start = usize::from(first == '-');
+            let n = start
+                + self.rest[start..]
+                    .find(|c: char| !c.is_ascii_digit() && c != '.')
+                    .unwrap_or(self.rest.len() - start);
+            let number = self.rest[..n].parse().ok()?;
+            self.rest = &self.rest[n..];
+            return Some(Value::Number(number));
+        }
         if matches!(first, '\'' | '"') {
             let mut chars = self.rest[1..].chars();
             let mut s = String::new();
@@ -77,18 +97,48 @@ impl Parser<'_> {
             }
             return None;
         }
-        let name = self.word()?;
-        if first.is_ascii_digit() {
-            Some(Value::Number(name.parse().ok()?))
-        } else {
-            vars.get(&name).cloned()
+        vars.get(&self.word()?).cloned()
+    }
+
+    fn product(&mut self, vars: &HashMap<String, Value>) -> Option<Value> {
+        let mut v = self.atom(vars)?;
+        loop {
+            let op = if self.eat("*") {
+                '*'
+            } else if self.eat("/") {
+                '/'
+            } else if self.eat("%") {
+                '%'
+            } else {
+                break;
+            };
+            let (Value::Number(a), Value::Number(b)) = (v, self.atom(vars)?) else {
+                return None;
+            };
+            v = Value::Number(match op {
+                '*' => a * b,
+                '/' => a / b,
+                _ => a % b,
+            });
         }
+        Some(v)
     }
 
     fn expression(&mut self, vars: &HashMap<String, Value>) -> Option<Value> {
-        let mut value = self.atom(vars)?;
-        while self.eat("+") {
-            let rhs = self.atom(vars)?;
+        let mut value = self.product(vars)?;
+        loop {
+            let minus = self.eat("-");
+            if !minus && !self.eat("+") {
+                break;
+            }
+            let rhs = self.product(vars)?;
+            if minus {
+                let (Value::Number(a), Value::Number(b)) = (value, rhs) else {
+                    return None;
+                };
+                value = Value::Number(a - b);
+                continue;
+            }
             value = match (value, rhs) {
                 (Value::Number(a), Value::Number(b)) => Value::Number(a + b),
                 (a, b) => {
@@ -108,13 +158,29 @@ impl Parser<'_> {
         if matches!(first.as_str(), "let" | "const" | "var") {
             return Some(Target::Variable(self.word()?));
         }
-        if first != "document" || !self.eat(".") {
+        if vars.contains_key(&first) {
+            return Some(Target::Variable(first));
+        }
+        if first == "window" && self.eat(".") && self.eat("document") {
+            if !self.eat(".") {
+                return None;
+            }
+        } else if first != "document" || !self.eat(".") {
             return None;
         }
         match self.word()?.as_str() {
             "title" => Some(Target::Title),
-            "getElementById" if self.eat("(") => {
-                let id = self.expression(vars)?.string();
+            method @ ("getElementById" | "querySelector") if self.eat("(") => {
+                let mut id = self.expression(vars)?.string();
+                if method == "querySelector" {
+                    id = id.strip_prefix('#')?.to_owned();
+                    if !id
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+                    {
+                        return None;
+                    }
+                }
                 if !self.eat(")") || !self.eat(".") {
                     return None;
                 }
@@ -138,6 +204,7 @@ impl Parser<'_> {
     fn program(&mut self) -> Option<Vec<(Target, String)>> {
         let mut vars = HashMap::new();
         let mut writes = Vec::new();
+        let mut constants = std::collections::HashSet::new();
         while !self.rest.trim().is_empty() {
             if self.eat("//") {
                 self.rest = self.rest.split_once('\n').map_or("", |(_, tail)| tail);
@@ -146,6 +213,14 @@ impl Parser<'_> {
             if self.eat(";") {
                 continue;
             }
+            if self.eat("/*") {
+                self.rest = self.rest.split_once("*/")?.1;
+                continue;
+            }
+            let is_const = self
+                .rest
+                .strip_prefix("const")
+                .is_some_and(|s| s.starts_with(char::is_whitespace));
             let target = self.target(&vars)?;
             if !self.eat("=") {
                 return None;
@@ -156,6 +231,12 @@ impl Parser<'_> {
             }
             match target {
                 Target::Variable(name) => {
+                    if constants.contains(&name) {
+                        return None;
+                    }
+                    if is_const {
+                        constants.insert(name.clone());
+                    }
                     vars.insert(name, value);
                 }
                 _ => writes.push((target, value.string())),
@@ -212,6 +293,7 @@ pub(super) fn run(root: &mut Node, title: &mut String) {
         let mut parser = Parser {
             rest: &src,
             budget: 65536,
+            depth: 0,
         };
         let Some(writes) = parser.program() else {
             continue;
@@ -244,4 +326,19 @@ pub(super) fn run(root: &mut Node, title: &mut String) {
             }
         }
     }
+}
+
+#[test]
+fn arithmetic_and_selector() {
+    let html = r#"<b id="total"></b><script>
+    /* subtotal */ let n = 3 + 2 * 4; n = (n - 1) / 2;
+    window.document.querySelector('#total').innerText = 'Total ' + n;
+    document.title = 'IVA ' + (n * 0.2);</script>"#;
+    let page = super::render_with_scripts(html, "", 1., true);
+    assert_eq!(page.text, "Total 5");
+    assert_eq!(page.title, "IVA 1");
+    let html = "<script>const a = 1; a = 2; document.title = a;</script>";
+    assert!(super::render_with_scripts(html, "", 1., true)
+        .title
+        .is_empty());
 }
