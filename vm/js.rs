@@ -42,7 +42,13 @@ fn find<'a>(node: &'a mut Node, id: &str) -> Option<&'a mut Element> {
     el.children.iter_mut().find_map(|child| find(child, id))
 }
 
-pub(super) fn run(root: &mut Node, title: &mut String, log: &mut Vec<String>) -> (usize, usize) {
+pub(super) fn run(
+    root: &mut Node,
+    title: &mut String,
+    log: &mut Vec<String>,
+    base: &str,
+    effects: &mut super::ScriptEffects,
+) -> (usize, usize) {
     let mut scripts = Vec::new();
     let (mut total, mut budget) = (0, 524288);
     collect(root, &mut scripts, &mut budget, &mut total);
@@ -55,7 +61,9 @@ pub(super) fn run(root: &mut Node, title: &mut String, log: &mut Vec<String>) ->
         std::thread::Builder::new()
             .name("asteroid-js".into())
             .stack_size(16 * 1024 * 1024)
-            .spawn_scoped(scope, || runtime::execute(root, title, scripts, log))
+            .spawn_scoped(scope, || {
+                runtime::execute(root, title, scripts, log, base, effects)
+            })
             .ok()
             .and_then(|worker| worker.join().ok())
     })
@@ -249,4 +257,29 @@ fn object_descriptors_coercion_and_dates() {
         "{:?}",
         p.script_log
     );
+}
+
+#[test]
+fn navigation_is_same_origin_and_separate_from_rendering() {
+    let html="<script>document.cookie='lang=es; Path=/';document.title=document.cookie;location.replace(location.pathname+'?next')</script>";
+    let p = super::render_with_scripts(html, "https://example.org/start?first", 1., true);
+    assert_eq!(p.title, "lang=es");
+    assert_eq!(
+        p.effects.navigation.as_deref(),
+        Some("https://example.org/start?next")
+    );
+    for dest in [
+        "//other.example/path",
+        "https://example.org@other.com/",
+        "javascript:alert(1)",
+        "https://example.org.evil/",
+    ] {
+        let html = format!("<script>location.href='{dest}'</script>");
+        assert!(
+            super::render_with_scripts(&html, "https://example.org/", 1., true)
+                .effects
+                .navigation
+                .is_none()
+        );
+    }
 }

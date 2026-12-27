@@ -105,6 +105,7 @@ struct State {
     elements: BTreeMap<String, usize>,
     writes: Vec<(String, String, String)>,
     now: u64,
+    effects: super::super::ScriptEffects,
 }
 struct Vm<'a> {
     state: State,
@@ -122,12 +123,13 @@ struct Vm<'a> {
 }
 const GLOBAL: usize = 0;
 const DOC: usize = 1;
+const LOCATION: usize = 5;
 fn arg(args: &[V], i: usize) -> V {
     args.get(i).cloned().unwrap_or(U)
 }
 impl<'a> Vm<'a> {
-    fn new(root: &'a mut Node, title: &str) -> Self {
-        let mut heap = vec![Object::default(); 5];
+    fn new(root: &'a mut Node, title: &str, base: &str) -> Self {
+        let mut heap = vec![Object::default(); 6];
         for name in ["this", "window", "globalThis", "self"] {
             heap[0].props.insert(name.into(), Obj(GLOBAL));
         }
@@ -160,6 +162,43 @@ impl<'a> Vm<'a> {
         ] {
             heap[0].props.insert(key.into(), Native(key));
         }
+        let (scheme, rest) = base.split_once("://").unwrap_or(("", base));
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let path = rest[host.len()..].split(['?', '#']).next().unwrap_or("");
+        let search = base
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split_once('?')
+            .map_or(String::new(), |(_, q)| format!("?{q}"));
+        let hash = base
+            .split_once('#')
+            .map_or(String::new(), |(_, h)| format!("#{h}"));
+        for i in [GLOBAL, DOC] {
+            heap[i].props.insert("location".into(), Obj(LOCATION));
+        }
+        heap[DOC].props.insert("URL".into(), text(base));
+        heap[DOC].props.insert("cookie".into(), text(""));
+        heap[LOCATION].props.extend([
+            ("href".into(), text(base)),
+            ("search".into(), text(search)),
+            ("hash".into(), text(hash)),
+            ("protocol".into(), text(format!("{scheme}:"))),
+            ("host".into(), text(host)),
+            (
+                "hostname".into(),
+                text(host.split(':').next().unwrap_or("")),
+            ),
+            ("origin".into(), text(format!("{scheme}://{host}"))),
+            (
+                "pathname".into(),
+                text(if path.is_empty() { "/" } else { path }),
+            ),
+            ("replace".into(), Native("location.replace")),
+            ("assign".into(), Native("location.assign")),
+            ("reload".into(), Native("location.reload")),
+            ("toString".into(), Native("location.toString")),
+        ]);
         let mut prototypes = BTreeMap::new();
         for key in [
             "Object",
@@ -233,6 +272,7 @@ impl<'a> Vm<'a> {
                 elements: BTreeMap::new(),
                 writes: vec![],
                 now: 0,
+                effects: Default::default(),
             },
             steps: 0,
             bytes: 0,
@@ -436,6 +476,31 @@ impl<'a> Vm<'a> {
             || matches!(v,Obj(i) if (self.state.heap[*i].function.is_some() || self.state.heap[*i].bound.is_some()))
     }
     fn put(&mut self, id: usize, k: String, v: V) -> Res {
+        if (id == LOCATION && k == "href") || ((id == DOC || id == GLOBAL) && k == "location") {
+            self.state.effects.navigation = Some(v.string());
+            return Ok(v);
+        }
+        if id == DOC && k == "cookie" {
+            let value = v.string();
+            if value.len() <= 4096
+                && self.state.effects.cookies.len() < 32
+                && !value.chars().any(char::is_control)
+            {
+                if let Some((name, _)) = value.split(';').next().unwrap_or("").split_once('=') {
+                    let old = self.state.heap[DOC].props["cookie"].string();
+                    let mut visible: Vec<_> = old
+                        .split("; ")
+                        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some(name))
+                        .collect();
+                    visible.push(value.split(';').next().unwrap_or(""));
+                    self.state.heap[DOC]
+                        .props
+                        .insert(k, text(visible.join("; ")));
+                    self.state.effects.cookies.push(value);
+                }
+            }
+            return Ok(v);
+        }
         if k.len() > 8192 {
             return Err(Error("property length"));
         }
@@ -1034,6 +1099,16 @@ impl<'a> Vm<'a> {
         let first = arg(&args, 0);
         let second = arg(&args, 1);
         match name {
+            "location.toString" => Ok(self.state.heap[LOCATION].props["href"].clone()),
+            "location.replace" | "location.assign" | "location.reload" => {
+                let url = if name == "location.reload" {
+                    self.state.heap[LOCATION].props["href"].string()
+                } else {
+                    first.string()
+                };
+                self.state.effects.navigation = Some(url);
+                Ok(U)
+            }
             "performance.now" => Ok(Num(self.started.elapsed().as_secs_f64() * 1000.0)),
             "getSeconds" | "setSeconds" | "getUTCSeconds" | "setUTCSeconds" => {
                 let Obj(i) = receiver else {
@@ -1635,8 +1710,10 @@ pub(super) fn execute(
     title: &mut String,
     scripts: Vec<(usize, String)>,
     log: &mut Vec<String>,
+    base: &str,
+    effects: &mut super::super::ScriptEffects,
 ) -> usize {
-    let mut vm = Vm::new(root, title);
+    let mut vm = Vm::new(root, title, base);
     let mut completed = HashSet::new();
     for (number, source) in scripts {
         let tree = match super::syntax::parse(&source) {
@@ -1701,6 +1778,11 @@ pub(super) fn execute(
     for n in &indices {
         log.push(format!("#{n} completed"))
     }
+    *effects = vm.state.effects;
+    effects.navigation = effects
+        .navigation
+        .as_deref()
+        .and_then(|href| super::super::same_origin_url(base, href));
     indices.len()
 }
 

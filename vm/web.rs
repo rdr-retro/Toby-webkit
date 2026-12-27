@@ -6,6 +6,7 @@ use crate::gui::TextRun;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Page {
+    pub effects:ScriptEffects,
     pub scripts: (usize,usize),
     pub script_log: Vec<String>,
     pub forms: Vec<GetForm>,
@@ -733,7 +734,7 @@ impl Builder {
             .collect();
         for w in &mut self.widgets { w.start = shift(w.start); }
         let centered = self.centered.into_iter().map(shift).collect();
-        Page { scripts, script_log: vec![], title, text: trimmed, runs, links, forms: self.forms, widgets: self.widgets,
+        Page { effects:ScriptEffects::default(), scripts, script_log: vec![], title, text: trimmed, runs, links, forms: self.forms, widgets: self.widgets,
             centered, background: self.background }
     }
 }
@@ -882,8 +883,26 @@ fn find_tag_text(root: &Node, tag: &str) -> Option<String> {
         }
     }
 }
+#[derive(Clone,Debug,Default)]
+pub(crate) struct ScriptEffects {
+    pub navigation:Option<String>,
+    pub cookies:Vec<String>,
+}
+
+fn same_origin_url(base:&str,href:&str)->Option<String>{
+    if href.len()>8192 || href.contains('\\') || href.chars().any(|c|c.is_control()||c.is_whitespace()) {return None;}
+    let host=base.strip_prefix("https://")?.split(['/', '?', '#']).next()?;
+    if host.is_empty() || !host.bytes().all(|b|b.is_ascii_alphanumeric()||b".-:".contains(&b)) {return None;}
+    let target=resolve_url(base,href);
+    if !target.starts_with(&format!("https://{host}/")){return None;}
+    Some(target.split('#').next()?.to_string())
+}
+
 fn resolve_url(base: &str, href: &str) -> String {
     let href = href.trim();
+    if href.starts_with('?') {
+        return format!("{}{}",base.split(['?', '#']).next().unwrap_or(base),href);
+    }
     if href.is_empty()
         || href.starts_with('#')
         || href.starts_with("javascript:")
@@ -1036,20 +1055,22 @@ pub(crate) fn render_with_scripts(html: &str, base: &str, density: f32, enabled:
     let mut root = Node::Element(parse_document(html));
     let mut title = find_tag_text(&root, "title").unwrap_or_default();
     let mut log = Vec::new();
-    let scripts = if enabled { js::run(&mut root, &mut title, &mut log) } else { (0,0) };
+    let mut effects=ScriptEffects::default();
+    let scripts = if enabled { js::run(&mut root, &mut title, &mut log,base,&mut effects) } else { (0,0) };
     let mut css = Vec::new();
     collect_css(&root, &mut css);
     let rules = parse_stylesheet(&css.join("\n"));
     let mut builder = Builder::new();
     render_node(&root, &mut Vec::new(), &mut builder, &Style::default(), &rules, base, density);
     let mut page=builder.finish(title, scripts);
+    page.effects=effects;
     page.script_log=log;
     page
 }
 
 pub(crate) fn empty_page(title: &str) -> Page {
     Page {
-        scripts: (0,0), script_log: vec![], forms: vec![], widgets: vec![], centered: vec![],
+        effects:ScriptEffects::default(), scripts: (0,0), script_log: vec![], forms: vec![], widgets: vec![], centered: vec![],
         title: title.to_string(),
         text: String::new(),
         runs: Vec::new(),

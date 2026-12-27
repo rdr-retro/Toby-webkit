@@ -183,6 +183,8 @@ fn paint(page: web::Page) {
     );
     println!("scripts\t{}\t{}",page.scripts.0,page.scripts.1);
     for entry in &page.script_log {println!("script-log\t{entry}");}
+    if let Some(url)=page.effects.navigation{println!("navigate\t{}",hex(&url));}
+    for cookie in page.effects.cookies{println!("cookie\t{}",hex(&cookie));}
     for r in page.runs {
         println!(
             "run\t{}\t{}\t{:06x}\t{}\t{}\t{}\t{}\t{}",
