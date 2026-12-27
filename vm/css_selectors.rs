@@ -384,6 +384,20 @@ fn test(path: &[&Element], parts: &[String], depth: u8, budget: &mut usize) -> O
     Some(false)
 }
 
+pub(super) fn selectors(input: &str) -> Option<Vec<Vec<String>>> {
+    if input.len() > 8192 {
+        return None;
+    }
+    css_values::split(input, ',')
+        .into_iter()
+        .map(|s| {
+            let parts = tokens(s)?;
+            specificity(&parts, 0, &mut 2048)?;
+            Some(parts)
+        })
+        .collect()
+}
+
 pub(super) fn matches(path: &[&Element], selector: &[String]) -> bool {
     test(path, selector, 0, &mut 2048).unwrap_or(false)
 }

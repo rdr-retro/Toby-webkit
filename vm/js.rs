@@ -45,6 +45,78 @@ fn find<'a>(node: &'a mut Node, id: &str) -> Option<&'a mut Element> {
     el.children.iter_mut().find_map(|child| find(child, id))
 }
 
+// Bind wrappers to a specific element. HTML IDs are mutable and may be absent
+// or duplicated, while handles survive the renderer's transactional DOM clones.
+fn assign_handles(node: &mut Node, next: &mut usize) {
+    if let Node::Element(el) = node {
+        if el.handle.is_none() {
+            el.handle = Some(format!("\0parsed:{}", *next));
+            *next += 1;
+        }
+        for child in &mut el.children {
+            assign_handles(child, next);
+        }
+    }
+}
+
+enum Query<'a> {
+    Id(&'a str),
+    Tag(&'a str),
+    Name(&'a str),
+    Classes(Vec<&'a str>),
+    Css(Vec<Vec<String>>),
+}
+
+impl Query<'_> {
+    fn accepts(&self, path: &[&Element], el: &Element) -> bool {
+        match self {
+            Self::Id(id) => !id.is_empty() && el.attr("id") == Some(*id),
+            Self::Tag(tag) => *tag == "*" || el.tag.eq_ignore_ascii_case(tag),
+            Self::Name(name) => el.attr("name") == Some(*name),
+            Self::Classes(list) => !list.is_empty() && list.iter().all(|c| el.class(c)),
+            Self::Css(selectors) => selectors
+                .iter()
+                .any(|parts| super::css_selectors::matches(path, parts)),
+        }
+    }
+    fn visit<'a>(
+        &self,
+        node: &'a Node,
+        path: &mut Vec<&'a Element>,
+        single: bool,
+        out: &mut Vec<String>,
+        budget: &mut usize,
+    ) -> Result<(), &'static str> {
+        let Node::Element(el) = node else {
+            return Ok(());
+        };
+        let cost = match self {
+            Self::Css(list) => list.len(),
+            _ => 1,
+        };
+        *budget = budget.checked_sub(cost).ok_or("step budget")?;
+        path.push(el);
+        if el.tag != "#document" && self.accepts(path, el) {
+            if out.len() >= 512 {
+                return Err("DOM budget");
+            }
+            if let Some(key) = &el.handle {
+                out.push(key.clone());
+            }
+        }
+        if el.tag != "template" {
+            for child in &el.children {
+                if single && !out.is_empty() {
+                    break;
+                }
+                self.visit(child, path, single, out, budget)?;
+            }
+        }
+        path.pop();
+        Ok(())
+    }
+}
+
 pub(super) fn run(
     root: &mut Node,
     title: &mut String,
@@ -58,6 +130,7 @@ pub(super) fn run(
     if scripts.is_empty() {
         return (0, total);
     }
+    assign_handles(root, &mut 0);
     // The host may enter through a small Android VM or GUI thread stack.
     // Keep recursive parsing and evaluation off that stack.
     let completed = std::thread::scope(|scope| {
@@ -416,8 +489,7 @@ fn document_events_have_receivers_and_observe_the_lifecycle() {
     </script>"#;
     let page = super::render_with_scripts(source, "", 1., true);
     assert_eq!(
-        page.title,
-        "loading/DOMContentLoaded/interactive/bubble/load/complete/timer",
+        page.title, "loading/DOMContentLoaded/interactive/bubble/load/complete/timer",
         "{:?}",
         page.script_log
     );
@@ -463,4 +535,68 @@ fn location_component_changes_and_missing_dom_targets() {
     let p = super::render_with_scripts(fragment, base, 1., true);
     assert!(p.effects.navigation.is_none());
     assert_eq!(p.title, "https://example.org/doc?old#next%20step");
+}
+
+#[test]
+fn css_queries_keep_dom_order_identity_and_distinct_nodes_without_ids() {
+    let source = r#"<body><article id="box"><p class="a">one</p><p class="a" data-kind="x,y">two</p></article>
+    <script>
+    const nodes=document.querySelectorAll('article > p:last-child, p.a');
+    const chosen=document.querySelector('article .a[data-kind="x,y"]');
+    if(nodes.length===2 && nodes.item(1)===chosen && nodes.item(2)===null &&
+       document.getElementById('box')===document.querySelector('#box') &&
+       document.querySelector('body')===document.body && nodes[0]!==nodes[1]){
+        chosen.textContent='changed';
+        document.title=nodes[0].tagName+'/'+nodes[0].textContent;
+    }
+    </script></body>"#;
+    let page = super::render_with_scripts(source, "", 1., true);
+    assert_eq!(page.title, "P/one", "{:?}", page.script_log);
+    assert!(page.text.contains("changed"));
+}
+
+#[test]
+fn live_tag_collections_and_static_selector_snapshots_diverge_after_dom_changes() {
+    let source = r#"<body><p>one</p><script>
+    let tags=document.getElementsByTagName('P');
+    let original=document.querySelectorAll('p');
+    let p=document.createElement('p');p.className='new';p.textContent='two';
+    document.body.appendChild(p);
+    document.title=original.length+'/'+tags.length+'/'+(tags[1]===document.querySelector('.new'));
+    </script><script>
+    document.body.removeChild(tags[0]);
+    document.title+='/'+tags.length+'/'+original[0].textContent;
+    </script></body>"#;
+    let page = super::render_with_scripts(source, "", 1., true);
+    assert_eq!(page.title, "1/2/true/1/one", "{:?}", page.script_log);
+}
+
+#[test]
+fn invalid_selectors_throw_and_dom_queries_do_not_commit_partial_writes() {
+    let source = r#"<div id="origin">safe</div><script>
+    try {document.querySelector('div, >');} catch(e) { document.title=e.name; }
+    </script><script>
+    let el=document.querySelector('div');el.className='edited';
+    document.querySelector('.edited').textContent='discard';
+    throw 1;
+    </script>"#;
+    let page = super::render_with_scripts(source, "", 1., true);
+    assert_eq!(page.title, "SyntaxError", "{:?}", page.script_log);
+    assert_eq!(page.text, "safe");
+}
+
+#[test]
+fn json_parse_is_data_and_rejects_javascript_expressions() {
+    let source = r#"<script>
+    const data=JSON.parse('{"rows":[-1.2e2,true,null,"x\\u0020y"]}');
+    document.title=data.rows[0]+'/'+data.rows[3];
+    try{JSON.parse('{"x":(document.title="bad")}')}catch(e){document.title+='/'+e.name;}
+    try{JSON.parse('[01]')}catch(e){document.title+='/'+e.name;}
+    </script>"#;
+    let page = super::render_with_scripts(source, "", 1., true);
+    assert_eq!(
+        page.title, "-120/x y/SyntaxError/SyntaxError",
+        "{:?}",
+        page.script_log
+    );
 }

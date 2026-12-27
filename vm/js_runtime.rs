@@ -81,6 +81,7 @@ struct Object {
     array: bool,
     date: Option<f64>,
     dom: Option<String>,
+    collection: Option<(&'static str, Rc<str>, u64)>,
     style: Option<String>,
 }
 #[derive(Debug)]
@@ -127,6 +128,7 @@ struct State {
     phase: &'static str,
     elements: BTreeMap<String, usize>,
     writes: Vec<(String, String, String)>,
+    dom_version: u64,
     detached: BTreeMap<String, Node>,
     now: u64,
     effects: super::super::ScriptEffects,
@@ -276,6 +278,12 @@ impl<'a> Vm<'a> {
         heap[prototypes["Object"]]
             .props
             .insert("hasOwnProperty".into(), Native("hasOwnProperty"));
+        let json = heap.len();
+        heap.push(Object {
+            props: BTreeMap::from([("parse".into(), Native("JSON.parse"))]),
+            ..Default::default()
+        });
+        heap[GLOBAL].props.insert("JSON".into(), Obj(json));
         heap[0].props.insert("NaN".into(), Num(f64::NAN));
         heap[0].props.insert("Infinity".into(), Num(f64::INFINITY));
         heap[4]
@@ -291,6 +299,10 @@ impl<'a> Vm<'a> {
         for key in [
             "getElementById",
             "querySelector",
+            "querySelectorAll",
+            "getElementsByTagName",
+            "getElementsByName",
+            "getElementsByClassName",
             "createElement",
             "createTextNode",
         ] {
@@ -321,6 +333,7 @@ impl<'a> Vm<'a> {
                 phase: "loading",
                 elements: BTreeMap::new(),
                 writes: vec![],
+                dom_version: 0,
                 detached: BTreeMap::new(),
                 now: 0,
                 effects: Default::default(),
@@ -442,6 +455,20 @@ impl<'a> Vm<'a> {
             }
         }
         if let Obj(i) = base {
+            // HTMLCollection reads reflect pending DOM changes. Static
+            // querySelectorAll lists never carry a refresh descriptor.
+            if let Some((method, input, version)) = &self.state.heap[*i].collection {
+                if *version != self.state.dom_version {
+                    let method = *method;
+                    let input = input.clone();
+                    let Obj(new) = self.query(method, &input)? else {
+                        return Err(Error("invalid collection"));
+                    };
+                    let replacement = std::mem::take(&mut self.state.heap[new]);
+                    self.state.heap[*i] = replacement;
+                    self.state.free.push(new);
+                }
+            }
             if let Some((getter, _)) = self.accessor(*i, k) {
                 return if getter == U {
                     Ok(U)
@@ -481,7 +508,14 @@ impl<'a> Vm<'a> {
                 }
             }
             if obj.dom.is_some() {
-                for name in ["setAttribute", "appendChild", "removeChild", "getAttribute"] {
+                for name in [
+                    "setAttribute",
+                    "appendChild",
+                    "removeChild",
+                    "getAttribute",
+                    "addEventListener",
+                    "removeEventListener",
+                ] {
                     if k == name {
                         return Ok(Native(name));
                     }
@@ -743,6 +777,7 @@ impl<'a> Vm<'a> {
                 "className" => "class",
                 x => x,
             };
+            self.state.dom_version += 1;
             self.state
                 .writes
                 .push((target.clone(), prop.into(), v.string()));
@@ -1472,13 +1507,91 @@ impl<'a> Vm<'a> {
         let Some(el) = find(self.root, &key) else {
             return Ok(Null);
         };
+        let lookup = el.handle.clone().unwrap_or_else(|| key.clone());
+        if let Some(&id) = self.state.elements.get(&lookup) {
+            return Ok(Obj(id));
+        }
         let class = el.attr("class").unwrap_or("").to_string();
+        let id = el.attr("id").unwrap_or("").to_string();
+        let tag = el.tag.to_ascii_uppercase();
         let content = if key.starts_with("\0tag:") {
             String::new()
         } else {
             el.text()
         };
-        self.wrap_element(key, class, content)
+        self.charge(id.len() + tag.len())?;
+        let value = self.wrap_element(lookup, class, content)?;
+        if let Obj(index) = value {
+            self.state.heap[index].props.extend([
+                ("tagName".into(), text(&tag)),
+                ("nodeName".into(), text(tag)),
+                ("id".into(), text(id)),
+            ]);
+        }
+        Ok(value)
+    }
+    fn query(&mut self, method: &'static str, input: &str) -> Res {
+        use super::Query;
+        self.charge(input.len())?;
+        let single = matches!(method, "querySelector" | "getElementById");
+        let query = match method {
+            "getElementById" => Query::Id(input),
+            "getElementsByTagName" => Query::Tag(input),
+            "getElementsByName" => Query::Name(input),
+            "getElementsByClassName" => Query::Classes(input.split_ascii_whitespace().collect()),
+            _ => match super::super::css_selectors::selectors(input) {
+                Some(selectors) => Query::Css(selectors),
+                None => {
+                    let exception =
+                        self.native("SyntaxError", U, vec![text("Invalid selector")])?;
+                    return Err(Flow::Throw(exception));
+                }
+            },
+        };
+        let mut keys = vec![];
+        // Preview the current script's mutations without committing them.
+        // On an exception the embedding renderer rolls the script back.
+        let snapshot = if self.state.writes.is_empty() {
+            None
+        } else {
+            let mut root = self.root.clone();
+            Self::apply_writes(
+                &mut root,
+                &mut self.state.detached.clone(),
+                self.state.writes.clone(),
+            )?;
+            Some(root)
+        };
+        query
+            .visit(
+                snapshot.as_ref().unwrap_or(self.root),
+                &mut vec![],
+                single,
+                &mut keys,
+                &mut self.steps,
+            )
+            .map_err(Error)?;
+        if self.started.elapsed().as_secs() >= 6 {
+            return Err(Error("time budget"));
+        }
+        if single {
+            return keys.pop().map_or(Ok(Null), |key| self.element(key));
+        }
+        let values = keys
+            .into_iter()
+            .map(|key| self.element(key))
+            .collect::<Res<Vec<_>>>()?;
+        let result = self.array(values)?;
+        if let Obj(i) = result {
+            self.state.heap[i]
+                .props
+                .insert("item".into(), Native("item"));
+            if method != "querySelectorAll" {
+                self.state.heap[i].collection =
+                    Some((method, Rc::from(input), self.state.dom_version));
+            }
+        }
+        Ok(result)
     }
     fn wrap_element(&mut self, key: String, class: String, content: String) -> Res {
         self.charge(content.len() + key.len() + class.len())?;
@@ -1644,6 +1757,22 @@ impl<'a> Vm<'a> {
         let first = arg(&args, 0);
         let second = arg(&args, 1);
         match name {
+            "JSON.parse" => {
+                let input = self.primitive(first, true)?.string();
+                if self.callable(&second) {
+                    return Err(Error("unsupported JSON reviver"));
+                }
+                self.charge(input.len())?;
+                let mut parser = Json(&input);
+                match parser.value(self, 0) {
+                    Ok(value) if parser.ws().is_empty() => Ok(value),
+                    Ok(_) | Err(Error("invalid JSON")) => {
+                        let ex = self.native("SyntaxError", U, vec![text("Invalid JSON")])?;
+                        Err(Flow::Throw(ex))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             "encodeURIComponent" => {
                 let value = self.primitive(first, true)?.string();
                 Ok(text(self.url_encode(&value, "component")?))
@@ -1846,13 +1975,20 @@ impl<'a> Vm<'a> {
                     String::new()
                 };
                 let node = Node::Element(Element {
-                    tag,
+                    tag: tag.clone(),
                     handle: Some(key.clone()),
                     attrs: vec![],
                     children: vec![Node::Text(content.clone())],
                 });
                 self.state.detached.insert(key.clone(), node);
-                self.wrap_element(key, String::new(), content)
+                let tag_name = tag.to_ascii_uppercase();
+                let el = self.wrap_element(key, String::new(), content)?;
+                if let Obj(i) = el {
+                    self.state.heap[i]
+                        .props
+                        .insert("tagName".into(), text(tag_name));
+                }
+                Ok(el)
             }
             "appendChild" | "removeChild" => {
                 let (Obj(parent), Obj(child)) = (receiver, first.clone()) else {
@@ -1866,9 +2002,13 @@ impl<'a> Vm<'a> {
                     .dom
                     .clone()
                     .ok_or(Error("missing child"))?;
-                if id == key || self.state.writes.len() >= 128 || !key.starts_with("\0node:") {
+                if id == key
+                    || self.state.writes.len() >= 128
+                    || name == "appendChild" && !key.starts_with("\0node:")
+                {
                     return Err(Error("unsupported DOM move"));
                 }
+                self.state.dom_version += 1;
                 self.state.writes.push((id, name.into(), key));
                 self.state.heap[child].props.insert(
                     "parentNode".into(),
@@ -1902,11 +2042,15 @@ impl<'a> Vm<'a> {
                     .and_then(|el| el.attr(&attr))
                     .map_or(Null, text))
             }
-            "getElementById" => self.element(first.string()),
-            "querySelector" => {
-                let s = first.string();
-                let id = s.strip_prefix('#').ok_or(Error("unsupported selector"))?;
-                self.element(id.into())
+            "getElementById"
+            | "querySelector"
+            | "querySelectorAll"
+            | "getElementsByTagName"
+            | "getElementsByName"
+            | "getElementsByClassName" => self.query(name, &first.string()),
+            "item" => {
+                let v = self.get(&receiver, &(first.int() as u32).to_string())?;
+                Ok(if v == U { Null } else { v })
             }
             "setAttribute" => {
                 let Obj(i) = receiver else {
@@ -1926,6 +2070,7 @@ impl<'a> Vm<'a> {
                 if self.state.writes.len() >= 128 {
                     return Err(Error("DOM budget"));
                 }
+                self.state.dom_version += 1;
                 self.state.writes.push((id, k, second.string()));
                 Ok(U)
             }
@@ -1950,8 +2095,10 @@ impl<'a> Vm<'a> {
                 Ok(U)
             }
             "addEventListener" | "removeEventListener" => {
-                let Obj(target @ (GLOBAL | DOC)) = receiver else {
-                    return Err(Error("invalid event target"));
+                let target = match receiver {
+                    Obj(target @ (GLOBAL | DOC)) => target,
+                    Obj(i) if self.state.heap[i].dom.is_some() => return Ok(U),
+                    _ => return Err(Error("invalid event target")),
                 };
                 let kind = match first.string().as_str() {
                     "DOMContentLoaded" => Task::Ready(target),
@@ -2364,25 +2511,19 @@ impl<'a> Vm<'a> {
             _ => Err(Error("unsupported host API")),
         }
     }
-    fn flush(&mut self, title: &mut String) -> Res<()> {
-        let mut copy = if self.state.writes.is_empty() {
-            None
-        } else {
-            Some(self.root.clone())
-        };
-        for (id, key, value) in self.state.writes.drain(..) {
+    fn apply_writes(
+        root: &mut Node,
+        detached: &mut BTreeMap<String, Node>,
+        writes: Vec<(String, String, String)>,
+    ) -> Res<()> {
+        for (id, key, value) in writes {
             let child = if key == "appendChild" {
-                self.state.detached.remove(&value)
+                detached.remove(&value)
             } else {
                 None
             };
-            let el = find(copy.as_mut().unwrap(), &id)
-                .or_else(|| {
-                    self.state
-                        .detached
-                        .values_mut()
-                        .find_map(|node| find(node, &id))
-                })
+            let el = find(root, &id)
+                .or_else(|| detached.values_mut().find_map(|node| find(node, &id)))
                 .ok_or(Error("missing DOM target"))?;
             if key == "appendChild" {
                 el.children.push(child.ok_or(Error("missing child"))?);
@@ -2397,7 +2538,7 @@ impl<'a> Vm<'a> {
                     )
                     .ok_or(Error("missing child"))?;
                 let removed = el.children.remove(pos);
-                self.state.detached.insert(value, removed);
+                detached.insert(value, removed);
                 continue;
             }
             match key.as_str() {
@@ -2414,6 +2555,21 @@ impl<'a> Vm<'a> {
                 _ => {}
             }
         }
+        Ok(())
+    }
+    fn flush(&mut self, title: &mut String) -> Res<()> {
+        let mut copy = if self.state.writes.is_empty() {
+            None
+        } else {
+            Some(self.root.clone())
+        };
+        if let Some(root) = copy.as_mut() {
+            Self::apply_writes(
+                root,
+                &mut self.state.detached,
+                std::mem::take(&mut self.state.writes),
+            )?;
+        }
         if let Some(root) = copy {
             *self.root = root;
         }
@@ -2422,6 +2578,150 @@ impl<'a> Vm<'a> {
             .get("title")
             .map_or(String::new(), V::string);
         Ok(())
+    }
+}
+
+// JSON is data. Parse its restricted grammar directly, without calling eval.
+struct Json<'a>(&'a str);
+impl<'a> Json<'a> {
+    fn ws(&mut self) -> &'a str {
+        self.0 = self.0.trim_start_matches([' ', '\n', '\r', '\t']);
+        self.0
+    }
+    fn eat(&mut self, pattern: &str) -> bool {
+        if let Some(rest) = self.0.strip_prefix(pattern) {
+            self.0 = rest;
+            true
+        } else {
+            false
+        }
+    }
+    fn string(&mut self) -> Res<String> {
+        if !self.eat("\"") {
+            return Err(Error("invalid JSON"));
+        }
+        let mut units = Vec::new();
+        loop {
+            let c = self.0.chars().next().ok_or(Error("invalid JSON"))?;
+            self.0 = &self.0[c.len_utf8()..];
+            match c {
+                '"' => return Ok(String::from_utf16_lossy(&units)),
+                '\\' => {
+                    let escape = self.0.chars().next().ok_or(Error("invalid JSON"))?;
+                    self.0 = &self.0[escape.len_utf8()..];
+                    units.push(match escape {
+                        'n' => 10,
+                        'r' => 13,
+                        't' => 9,
+                        'f' => 12,
+                        'b' => 8,
+                        '/' | '\\' | '"' => escape as u16,
+                        'u' => {
+                            let digits = self
+                                .0
+                                .get(..4)
+                                .filter(|s| s.bytes().all(|c| c.is_ascii_hexdigit()))
+                                .ok_or(Error("invalid JSON"))?;
+                            self.0 = &self.0[4..];
+                            u16::from_str_radix(digits, 16).map_err(|_| Error("invalid JSON"))?
+                        }
+                        _ => return Err(Error("invalid JSON")),
+                    })
+                }
+                c if c < ' ' => return Err(Error("invalid JSON")),
+                _ => units.extend_from_slice(c.encode_utf16(&mut [0; 2])),
+            }
+        }
+    }
+    fn digits(&mut self) -> Res<()> {
+        let len = self.0.bytes().take_while(u8::is_ascii_digit).count();
+        if len == 0 {
+            return Err(Error("invalid JSON"));
+        }
+        self.0 = &self.0[len..];
+        Ok(())
+    }
+    fn value(&mut self, vm: &mut Vm<'_>, depth: usize) -> Res {
+        if depth >= 96 {
+            return Err(Error("JSON depth"));
+        }
+        vm.tick()?;
+        self.ws();
+        if self.eat("null") {
+            return Ok(Null);
+        }
+        if self.eat("false") {
+            return Ok(Bool(false));
+        }
+        if self.eat("true") {
+            return Ok(Bool(true));
+        }
+        if self.0.starts_with('"') {
+            return Ok(text(self.string()?));
+        }
+        if self.eat("[") {
+            let mut list = vec![];
+            self.ws();
+            if !self.eat("]") {
+                loop {
+                    list.push(self.value(vm, depth + 1)?);
+                    self.ws();
+                    if self.eat("]") {
+                        break;
+                    }
+                    if !self.eat(",") {
+                        return Err(Error("invalid JSON"));
+                    }
+                }
+            }
+            return vm.array(list);
+        }
+        if self.eat("{") {
+            let mut props = BTreeMap::new();
+            self.ws();
+            if !self.eat("}") {
+                loop {
+                    self.ws();
+                    let key = self.string()?;
+                    self.ws();
+                    if !self.eat(":") {
+                        return Err(Error("invalid JSON"));
+                    }
+                    vm.charge(key.len() + 32)?;
+                    props.insert(key, self.value(vm, depth + 1)?);
+                    self.ws();
+                    if self.eat("}") {
+                        break;
+                    }
+                    if !self.eat(",") {
+                        return Err(Error("invalid JSON"));
+                    }
+                }
+            }
+            return Ok(Obj(vm.alloc(Object {
+                props,
+                prototype: vm.state.prototypes.get("Object").copied(),
+                ..Default::default()
+            })?));
+        }
+        let start = self.0;
+        self.eat("-");
+        if !self.eat("0") {
+            self.digits()?;
+        }
+        if self.eat(".") {
+            self.digits()?;
+        }
+        if self.eat("e") || self.eat("E") {
+            if !self.eat("+") {
+                self.eat("-");
+            }
+            self.digits()?;
+        }
+        start[..start.len() - self.0.len()]
+            .parse()
+            .map(Num)
+            .map_err(|_| Error("invalid JSON"))
     }
 }
 
