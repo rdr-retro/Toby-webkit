@@ -26,16 +26,24 @@ mod android {
     pub fn http_request(
         _: &str,
         url: &str,
-        _: &[(String, String)],
+        headers: &[(String, String)],
         _: &[u8],
-        _: bool,
+        follow: bool,
         _: i32,
         _: i32,
     ) -> Result<Response, String> {
-        let out = std::process::Command::new("curl")
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new("curl");
+        cmd.args(["-q", "-gsS"]);
+        if follow {
+            cmd.arg("-L");
+        }
+        if !headers.is_empty() {
+            cmd.args(["-H", "@-"]).stdin(Stdio::piped());
+        }
+        let mut child = cmd
             .args([
-                "-q",
-                "-sSL",
                 "--proto",
                 "=https,http",
                 "--max-time",
@@ -45,16 +53,25 @@ mod android {
                 "-A",
                 "asteroid-rust",
                 "-w",
-                "\n%{http_code}\n%{content_type}",
+                "\n%{http_code}\n%{content_type}\n%{redirect_url}",
                 "--",
                 url,
             ])
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| e.to_string())?;
+        if let Some(mut input) = child.stdin.take() {
+            for (name, value) in headers {
+                writeln!(input, "{name}: {value}").map_err(|e| e.to_string())?;
+            }
+        }
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).into());
         }
-        let mut parts = out.stdout.rsplitn(3, |b| *b == b'\n');
+        let mut parts = out.stdout.rsplitn(4, |b| *b == b'\n');
+        let location = String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned();
         let mime = String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned();
         let status = String::from_utf8_lossy(parts.next().unwrap_or_default())
             .parse()
@@ -62,14 +79,19 @@ mod android {
         Ok(Response {
             status,
             message: String::new(),
-            headers: vec![("Content-Type".into(), mime)],
+            headers: vec![("Content-Type".into(), mime), ("Location".into(), location)],
             body: parts.next().unwrap_or_default().into(),
         })
     }
 }
 
 fn show(page: &web::Page) {
-    println!("JS {}/{} {}",page.scripts.0,page.scripts.1,page.script_log.join(", "));
+    println!(
+        "JS {}/{} {}",
+        page.scripts.0,
+        page.scripts.1,
+        page.script_log.join(", ")
+    );
     println!(
         "{} | {} links | {} runs | {} forms\n{}",
         page.title,
@@ -85,6 +107,18 @@ fn show(page: &web::Page) {
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let url = args.next().ok_or("engine URL [query]")?;
+    if url == "--reload" {
+        let url = args.next().ok_or("Missing URL")?;
+        if !url.starts_with("https://") {
+            return Err("Expected HTTPS".into());
+        }
+        let mut session = web::Session::default();
+        for _ in 0..2 {
+            let page = web::load_session(&url, 1., true, &mut session)?;
+            show(&page);
+        }
+        return Ok(());
+    }
     if url == "--paint" {
         use std::io::Read;
         let mut bytes = vec![];
@@ -181,10 +215,16 @@ fn paint(page: web::Page) {
         page.background.unwrap_or(0xffffff) & 0xffffff,
         hex(&page.text)
     );
-    println!("scripts\t{}\t{}",page.scripts.0,page.scripts.1);
-    for entry in &page.script_log {println!("script-log\t{entry}");}
-    if let Some(url)=page.effects.navigation{println!("navigate\t{}",hex(&url));}
-    for cookie in page.effects.cookies{println!("cookie\t{}",hex(&cookie));}
+    println!("scripts\t{}\t{}", page.scripts.0, page.scripts.1);
+    for entry in &page.script_log {
+        println!("script-log\t{entry}");
+    }
+    if let Some(url) = page.effects.navigation {
+        println!("navigate\t{}", hex(&url));
+    }
+    for cookie in page.effects.cookies {
+        println!("cookie\t{}", hex(&cookie));
+    }
     for r in page.runs {
         println!(
             "run\t{}\t{}\t{:06x}\t{}\t{}\t{}\t{}\t{}",

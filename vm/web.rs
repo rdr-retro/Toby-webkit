@@ -1,6 +1,9 @@
 //! Portable text renderer for WebView and the standalone test browser.
 #[path = "js.rs"]
 mod js;
+#[path="js_session.rs"]
+mod session;
+pub(crate) use session::Session;
 
 use crate::gui::TextRun;
 
@@ -1093,15 +1096,65 @@ pub(crate) fn load_page(url: &str, density: f32, enabled: bool) -> Result<Page, 
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(format!("esquema no soportado: {url}"));
     }
-    let response = crate::android::http_request("GET", url, &[], b"", true, 5000, 15000)
-        .map_err(|e| format!("no se pudo cargar {url}: {e}"))?;
-    if response.status < 200 || response.status >= 300 {
-        return Err(format!("HTTP {} {} en {url}", response.status, response.message));
+    load_session(url,density,enabled,&mut Session::default())
+}
+
+pub(crate) fn load_session(
+    url: &str,
+    density: f32,
+    enabled: bool,
+    session: &mut Session,
+) -> Result<Page, String> {
+    let mut current = url.to_owned();
+    for hop in 0..=3 {
+        let url = current.as_str();
+        let cookie = session.header(url);
+        let mut headers = vec![];
+        if !cookie.is_empty() {
+            headers.push(("Cookie".to_string(), cookie));
+        }
+        // Never forward an explicit origin cookie through an HTTP redirect.
+        let response = crate::android::http_request("GET", url, &headers, b"", false, 5000, 15000)
+            .map_err(|e| format!("no se pudo cargar {url}: {e}"))?;
+        if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+            if let Some((_, location)) = response
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+            {
+                let dest = resolve_url(url, location);
+                if !(dest.starts_with("https://") || dest.starts_with("http://"))
+                    || dest.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err("Invalid HTTP redirect".into());
+                }
+                current = dest;
+                continue;
+            }
+        }
+        if response.status < 200 || response.status >= 300 {
+            return Err(format!(
+                "HTTP {} {} en {url}",
+                response.status, response.message
+            ));
+        }
+        let mime = response
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map_or("", |(_, v)| v.as_str());
+        let html = decode_html(&response.body, mime);
+        let page = render_with_scripts(&html, url, density, enabled);
+        session.store(url, &page.effects.cookies);
+        if let Some(dest) = &page.effects.navigation {
+            if hop < 3 {
+                current = dest.clone();
+                continue;
+            }
+        }
+        return Ok(page);
     }
-    let mime = response.headers.iter().find(|(k,_)| k.eq_ignore_ascii_case("content-type"))
-        .map_or("", |(_,v)| v.as_str());
-    let html = decode_html(&response.body, mime);
-    Ok(render_with_scripts(&html, url, density, enabled))
+    Err("Too many redirects".into())
 }
 
 pub(crate) fn decode_html(bytes: &[u8], mime: &str) -> String {

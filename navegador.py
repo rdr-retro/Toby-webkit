@@ -1,5 +1,8 @@
 """Native desktop host. Rust provides all HTML, CSS and JavaScript processing."""
 import argparse
+import time
+from http.cookiejar import Cookie, MozillaCookieJar
+from email.utils import parsedate_to_datetime
 import os
 import subprocess
 import tempfile
@@ -50,6 +53,7 @@ class Page:
         self.url, self.status = url, status
         self.runs, self.links, self.forms = [], [], []
         self.widgets, self.images = {}, {}
+        self.navigation, self.cookies, self.script_log = None, [], []
         data = subprocess.run([str(ENGINE), "--paint", url, mime], input=raw,
                               capture_output=True, check=True, timeout=15, creationflags=FLAGS)
         for line in data.stdout.decode("ascii").splitlines():
@@ -58,6 +62,12 @@ class Page:
                 self.title, self.bg, self.text = decode(p[0]), "#" + p[1], decode(p[2])
             elif kind == "scripts":
                 self.scripts = "/".join(p)
+            elif kind == "script-log":
+                self.script_log.append(p[0])
+            elif kind == "navigate":
+                self.navigation = decode(p[0])
+            elif kind == "cookie":
+                self.cookies.append(decode(p[0]))
             elif kind == "run":
                 self.runs.append((int(p[0]), int(p[1]), *p[2:]))
             elif kind == "form":
@@ -84,8 +94,61 @@ class Page:
         return urlsplit(action)._replace(query=encoded, fragment="").geturl(), None
 
 
+def commit_cookies(page, path):
+    """Only update host-bound HTTPS cookies in this temporary profile."""
+    origin = urlsplit(page.url)
+    host = origin.hostname
+    if not page.cookies or origin.scheme != "https" or not host:
+        return
+    jar = MozillaCookieJar(str(path))
+    if path.exists():
+        jar.load(ignore_discard=True)
+    for assignment in page.cookies:
+        parts = [s.strip() for s in assignment.split(";")]
+        name, _, value = parts[0].partition("=")
+        attrs = {k.lower(): v for k, _, v in (s.partition("=") for s in parts[1:])}
+        if not name or not name.isascii() or not all(c.isalnum() or c in "_-." for c in name):
+            continue
+        if not all(32 < ord(c) < 127 and c not in '"\\,' for c in value) or "httponly" in attrs:
+            continue
+        domain = attrs.get("domain", host).lstrip(".").lower()
+        if domain != host and not host.endswith("." + domain):
+            continue
+        if any(c.name == name and c.has_nonstandard_attr("HTTPOnly") for c in jar):
+            continue
+        if name.startswith("__Host-") and ("domain" in attrs or attrs.get("path") != "/"):
+            continue
+        cookie_path = attrs.get("path", "")
+        if not cookie_path.startswith("/"):
+            cookie_path = origin.path.rpartition("/")[0] or "/"
+        expiry = None
+        try:
+            if "max-age" in attrs:
+                expiry = int(time.time()) + int(attrs["max-age"])
+            elif "expires" in attrs:
+                expiry = int(parsedate_to_datetime(attrs["expires"]).timestamp())
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if expiry is not None and expiry <= time.time():
+            try:
+                jar.clear(host, cookie_path, name)
+            except KeyError:
+                pass
+            continue
+        jar.set_cookie(Cookie(0, name, value, None, False, host, False, False, cookie_path,
+                              True, True, expiry, True, None, None, {}))
+    jar.save(ignore_discard=True)
+    page.cookies.clear()
+
+
 def load(url, jar, body=None):
-    page = Page(*transfer(url, jar, body))
+    for hop in range(4):
+        page = Page(*transfer(url, jar, body))
+        commit_cookies(page, jar)
+        dest = page.navigation
+        if not dest or not valid(dest) or urlsplit(dest)[:2] != urlsplit(page.url)[:2]:
+            break
+        url, body = dest, None
     for kind, _, _, src in page.widgets.values():
         if kind != "image" or src in page.images or len(page.images) >= 6:
             continue
@@ -332,7 +395,14 @@ def self_test(browser):
     assert len(sent) == 1
     browser.buttons[0].invoke()
     assert sent[-1] == ("https://example.org/save", b"k=2")
-    print("OK: JS, widgets, GET, POST, links")
+    cookie_page = Page(b"<script>document.cookie='lang=es; Path=/';location.assign('/more')</script>",
+                       "200", "https://example.org/", "text/html")
+    assert cookie_page.navigation == "https://example.org/more"
+    commit_cookies(cookie_page, browser.jar)
+    saved = MozillaCookieJar(str(browser.jar))
+    saved.load(ignore_discard=True)
+    assert [(c.name,c.value,c.domain,c.secure) for c in saved] == [("lang","es","example.org",True)]
+    print("OK: JS, widgets, GET, POST, links, location, session")
 
 
 def main():
