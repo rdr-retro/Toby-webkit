@@ -77,10 +77,8 @@ fn show(page: &web::Page) {
         page.forms.len(),
         page.text.chars().take(1200).collect::<String>()
     );
-    assert!(page
-        .runs
-        .iter()
-        .all(|r| r.start < r.end && r.end <= page.text.chars().count()));
+    let len = page.text.chars().count();
+    assert!(page.runs.iter().all(|r| r.start < r.end && r.end <= len));
 }
 
 fn main() -> Result<(), String> {
@@ -96,11 +94,52 @@ fn main() -> Result<(), String> {
         }
         let result = web::load_page(&target, 1., true)?;
         show(&result);
-        if result.links.iter().any(|(_, _, href)| href.contains("/httpservice/retry/enablejs"))
+        if result
+            .links
+            .iter()
+            .any(|(_, _, href)| href.contains("/httpservice/retry/enablejs"))
             || result.text.trim().is_empty()
         {
             return Err("Missing results or JavaScript interstitial".into());
         }
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires public internet and curl"]
+fn google_homepage() {
+    let page = web::load_page("https://www.google.com/", 1., true).unwrap();
+    show(&page);
+    assert_eq!(page.title.trim(), "Google");
+    assert!(!page.text.contains('\u{fffd}'));
+    assert!(page.forms.iter().any(|f| f.query == "q"));
+    assert!(!page.links.is_empty());
+}
+
+#[test]
+#[ignore = "requires public internet and Google Search results"]
+fn google_search() {
+    let page = web::load_page("https://www.google.com/", 1., true).unwrap();
+    let form = page
+        .forms
+        .iter()
+        .find(|f| f.query == "q")
+        .expect("search field");
+    let url = form.submit("rust language");
+    assert!(url.starts_with("https://www.google.com/search?"));
+    let results = web::load_page(&url, 1., true).unwrap();
+    show(&results);
+    assert!(
+        results.links.iter().any(|(_, _, href)| {
+            let dest = href
+                .strip_prefix("https://www.google.com/url?q=")
+                .unwrap_or(href);
+            matches!(
+                dest.split('/').nth(2),
+                Some("rust-lang.org" | "www.rust-lang.org" | "doc.rust-lang.org")
+            )
+        }),
+        "No visible result linking to the Rust project"
+    );
 }

@@ -617,6 +617,7 @@ fn is_block(tag: &str) -> bool {
 }
 
 struct Builder {
+    offset: usize,
     text: String,
     runs: Vec<TextRun>,
     links: Vec<(usize, usize, String)>,
@@ -625,16 +626,17 @@ struct Builder {
 
 impl Builder {
     fn new() -> Self {
-        Self { text: String::new(), runs: Vec::new(), links: Vec::new(), background: None }
+        Self { offset: 0, text: String::new(), runs: Vec::new(), links: Vec::new(), background: None }
     }
 
     fn push(&mut self, text: &str, style: &Style) {
         if text.is_empty() {
             return;
         }
-        let start = self.text.chars().count();
+        let start = self.offset;
         self.text.push_str(text);
-        let end = self.text.chars().count();
+        self.offset += text.chars().count();
+        let end = self.offset;
         self.runs.push(TextRun {
             start,
             end,
@@ -662,6 +664,7 @@ impl Builder {
     fn newline(&mut self) {
         if !self.text.ends_with('\n') {
             self.text.push('\n');
+            self.offset += 1;
         }
     }
 
@@ -671,8 +674,10 @@ impl Builder {
         }
         if self.text.ends_with('\n') {
             self.text.push('\n');
+            self.offset += 1;
         } else {
             self.text.push_str("\n\n");
+            self.offset += 2;
         }
     }
 
@@ -767,11 +772,11 @@ fn render_node<'a>(
                         .attr("href")
                         .map(|h| resolve_url(base, h))
                         .unwrap_or_default();
-                    let start = builder.text.chars().count();
+                    let start = builder.offset;
                     for child in &el.children {
                         render_node(child, path, builder, &style, rules, base, density);
                     }
-                    let end = builder.text.chars().count();
+                    let end = builder.offset;
                     if end > start {
                         builder.links.push((start, end, href));
                     }
@@ -1189,5 +1194,12 @@ mod tests {
     fn unsupported_scripts_do_not_partially_execute() {
         let page = render_with_scripts("<title>safe</title><script>document.title='bad';while(true){}</script><script type='application/json'>document.title='bad'</script><script src='x'>document.title='bad'</script>", "", 1., true);
         assert_eq!(page.title, "safe");
+    }
+
+    #[test]
+    fn unicode_link_offsets_after_blocks() {
+        let page = render_html("<p>\u{1f600}</p><a href='/x'>\u{e9}!</a><br>fin", "", 0, 1.);
+        assert_eq!(page.links, vec![(3, 5, "/x".into())]);
+        assert_eq!(page.runs.last().unwrap().end, page.text.chars().count());
     }
 }
