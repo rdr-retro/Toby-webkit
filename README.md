@@ -1,5 +1,7 @@
 # ASTEROID WebView
 
+**No copiamos, interpretamos.**
+
 ASTEROID interpreta HTML, CSS y un subconjunto de JavaScript en Rust. La interfaz de escritorio usa Tk para dibujar los elementos indicados por el motor. curl gestiona HTTP y HTTPS.
 
 ## Abrir el navegador

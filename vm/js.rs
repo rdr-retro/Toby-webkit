@@ -1,5 +1,7 @@
 //! Deliberately small inline script interpreter. Parse the entire script before
 //! applying mutations, so unsupported control flow cannot run unconditionally.
+#[path = "js_syntax.rs"]
+mod syntax;
 use super::{Element, Node};
 use std::collections::HashMap;
 
@@ -500,6 +502,10 @@ pub(super) fn run(root: &mut Node, title: &mut String, log: &mut Vec<String>) ->
     let mut remaining = 128;
     let mut objects = vec![HashMap::new()];
     for (number, src) in scripts {
+        if let Err(at) = syntax::parse(&src) {
+            log.push(format!("#{number} syntax at byte {at}"));
+            continue;
+        }
         let mut parser = Parser {
             rest: &src,
             budget: 65536,
