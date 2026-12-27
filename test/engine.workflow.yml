@@ -1,0 +1,16 @@
+name: Motor web
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked --offline
+      - run: cargo build --locked --offline
+      - run: cargo run --locked --offline -- "data:text/html,<title>Asteroid</title><p>Hola</p>"

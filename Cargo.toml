@@ -1,0 +1,11 @@
+[package]
+name = "asteroid-web"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "asteroid-web"
+path = "test/engine.rs"
