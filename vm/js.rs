@@ -157,3 +157,29 @@ fn arrays_loops_and_exceptions() {
     let page = super::render_with_scripts(source, "", 1., true);
     assert_eq!(page.title, "value:0-2-6-8", "{:?}", page.script_log);
 }
+
+#[test]
+fn constructors_and_dynamic_scope() {
+    let source = r#"<script>
+    function Point(x){this.x=x}
+    Point.prototype.distance=function(){return this.x*2};
+    let p=new Point(4);
+    var n=1;
+    function scope(){let n=3;return eval('n')+(0,eval)('n')}
+    document.title=(p instanceof Point)+':'+p.distance()+':'+scope();
+    </script><script>eval('while(true){}')</script>"#;
+    let page = super::render_with_scripts(source, "", 1., true);
+    assert_eq!(page.title, "true:8:4", "{:?}", page.script_log);
+    assert_eq!(page.scripts, (1, 2));
+    assert!(page.script_log.iter().any(|x| x.contains("step budget")));
+}
+
+#[test]
+fn sparse_arrays_and_random_range() {
+    let source =
+        "<script>let n=Math.random(); if(n>=0 && n<1) document.title=Array(4).join('x');</script>";
+    assert_eq!(
+        super::render_with_scripts(source, "", 1., true).title,
+        "xxx"
+    );
+}

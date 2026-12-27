@@ -60,6 +60,7 @@ struct Object {
     props: BTreeMap<String, V>,
     constant: HashSet<String>,
     parent: Option<usize>,
+    prototype: Option<usize>,
     function: Option<(Tree, usize)>,
     array: bool,
     dom: Option<String>,
@@ -101,6 +102,8 @@ struct State {
 }
 struct Vm<'a> {
     state: State,
+    random: std::collections::hash_map::RandomState,
+    sequence: u64,
     root: &'a mut Node,
     steps: usize,
     bytes: usize,
@@ -122,6 +125,7 @@ impl<'a> Vm<'a> {
             heap[0].props.insert(key.to_string(), Obj(i + 1));
         }
         for key in [
+            "eval",
             "setTimeout",
             "clearTimeout",
             "Number",
@@ -143,11 +147,15 @@ impl<'a> Vm<'a> {
         heap[2]
             .props
             .insert("sendBeacon".into(), Native("sendBeacon"));
-        for key in ["abs", "floor", "ceil", "round", "min", "max", "pow", "sqrt"] {
+        for key in [
+            "random", "abs", "floor", "ceil", "round", "min", "max", "pow", "sqrt",
+        ] {
             heap[3].props.insert(key.into(), Native(key));
         }
         Self {
             root,
+            random: Default::default(),
+            sequence: 0,
             state: State {
                 heap,
                 pending: vec![],
@@ -200,10 +208,25 @@ impl<'a> Vm<'a> {
         if matches!(base, U | Null) {
             return Err(Error("property of null or undefined"));
         }
+        if matches!(base, Native("Object")) {
+            for key in ["create", "defineProperty", "getPrototypeOf", "keys"] {
+                if k == key {
+                    return Ok(Native(key));
+                }
+            }
+        }
         if let Obj(i) = base {
             let obj = &self.state.heap[*i];
             if let Some(v) = obj.props.get(k) {
                 return Ok(v.clone());
+            }
+            let mut cursor = obj.prototype;
+            while let Some(index) = cursor {
+                let parent = &self.state.heap[index];
+                if let Some(value) = parent.props.get(k) {
+                    return Ok(value.clone());
+                }
+                cursor = parent.prototype;
             }
             if obj.dom.is_some() && k == "setAttribute" {
                 return Ok(Native("setAttribute"));
@@ -353,10 +376,19 @@ impl<'a> Vm<'a> {
                 }
                 Ok(Obj(i))
             }
-            N::Fn(..) => Ok(Obj(self.alloc(Object {
-                function: Some((t.clone(), env)),
-                ..Default::default()
-            })?)),
+            N::Fn(_, params, _, arrow) => {
+                let id = self.alloc(Object {
+                    function: Some((t.clone(), env)),
+                    ..Default::default()
+                })?;
+                if !arrow {
+                    let proto = self.alloc(Object::default())?;
+                    self.put(proto, "constructor".into(), Obj(id))?;
+                    self.put(id, "prototype".into(), Obj(proto))?;
+                }
+                self.put(id, "length".into(), Num(params.len() as f64))?;
+                Ok(Obj(id))
+            }
             N::Get(base, key) => {
                 let obj = self.eval(base, env)?;
                 let k = self.eval(key, env)?.string();
@@ -371,6 +403,9 @@ impl<'a> Vm<'a> {
                     (self.eval(callee, env)?, Obj(GLOBAL))
                 };
                 let a = self.values(args, env)?;
+                if f == Native("eval") && matches!(callee.as_ref(),N::Name(k) if k=="eval") {
+                    return self.dynamic(arg(&a, 0), env);
+                }
                 self.invoke(f, receiver, a)
             }
             N::Unary(op, x) => self.unary(op, x, env),
@@ -501,7 +536,24 @@ impl<'a> Vm<'a> {
             return Ok(text("undefined"));
         }
         if op == "new" {
-            return Err(Error("constructor unsupported"));
+            let (f, params) = match x.as_ref() {
+                N::Call(callee, args) => (self.eval(callee, env)?, self.values(args, env)?),
+                _ => (self.eval(x, env)?, vec![]),
+            };
+            let prototype = match self.get(&f, "prototype")? {
+                Obj(i) => Some(i),
+                _ => None,
+            };
+            let object = Obj(self.alloc(Object {
+                prototype,
+                ..Default::default()
+            })?);
+            let result = self.invoke(f, object.clone(), params)?;
+            return Ok(if matches!(result, Obj(_) | Native(_)) {
+                result
+            } else {
+                object
+            });
         }
         if op == "delete" {
             let (i, k) = self.reference(x, env)?;
@@ -598,6 +650,22 @@ impl<'a> Vm<'a> {
                     _ => c.is_ge(),
                 }))
             }
+            "instanceof" => {
+                let Obj(target) = self.get(&b, "prototype")? else {
+                    return Err(Error("invalid prototype"));
+                };
+                let mut cursor = match a {
+                    Obj(i) => self.state.heap[i].prototype,
+                    _ => None,
+                };
+                while let Some(id) = cursor {
+                    if id == target {
+                        return Ok(Bool(true));
+                    }
+                    cursor = self.state.heap[id].prototype;
+                }
+                Bool(false)
+            }
             "in" => Bool(!matches!(self.get(&b, &a.string())?, U)),
             _ => return Err(Error("unsupported binary operator")),
         })
@@ -678,10 +746,61 @@ impl<'a> Vm<'a> {
         self.state.elements.insert(key, el);
         Ok(Obj(el))
     }
+    // Dynamic source remains inside this interpreter, sharing its resource limits.
+    fn dynamic(&mut self, value: V, scope: usize) -> Res {
+        let Str(source) = value else { return Ok(value) };
+        if source.len() > 131072 || self.depth > 32 {
+            return Err(Error("dynamic source limit"));
+        }
+        self.charge(source.len() * 3 + 64)?;
+        let program = super::syntax::parse(&source).map_err(|_| Error("dynamic source syntax"))?;
+        self.eval(&program, scope)
+    }
     fn native(&mut self, name: &'static str, receiver: V, args: Vec<V>) -> Res {
         let first = arg(&args, 0);
         let second = arg(&args, 1);
         match name {
+            "eval" => self.dynamic(first, GLOBAL),
+            "create" => {
+                let prototype = match first {
+                    Obj(i) => Some(i),
+                    Null => None,
+                    _ => return Err(Error("invalid prototype")),
+                };
+                Ok(Obj(self.alloc(Object {
+                    prototype,
+                    ..Default::default()
+                })?))
+            }
+            "getPrototypeOf" => {
+                let Obj(i) = first else {
+                    return Err(Error("expected object"));
+                };
+                Ok(self.state.heap[i].prototype.map_or(Null, Obj))
+            }
+            "defineProperty" => {
+                let Obj(i) = first else {
+                    return Err(Error("expected object"));
+                };
+                let descriptor = arg(&args, 2);
+                if self.get(&descriptor, "get")? != U || self.get(&descriptor, "set")? != U {
+                    return Err(Error("accessor descriptor"));
+                }
+                let value = self.get(&descriptor, "value")?;
+                let key = second.string();
+                self.put(i, key.clone(), value)?;
+                if !self.get(&descriptor, "writable")?.truth() {
+                    self.state.heap[i].constant.insert(key);
+                }
+                Ok(first)
+            }
+            "keys" => {
+                let Obj(i) = first else {
+                    return Err(Error("expected object"));
+                };
+                let keys = self.state.heap[i].props.keys().map(text).collect();
+                self.array(keys)
+            }
             "call" => self.invoke(receiver, first, args.into_iter().skip(1).collect()),
             "getElementById" => self.element(first.string()),
             "querySelector" => {
@@ -748,7 +867,26 @@ impl<'a> Vm<'a> {
             "String" => Ok(text(first.string())),
             "Boolean" => Ok(Bool(first.truth())),
             "Object" => Ok(Obj(self.alloc(Object::default())?)),
-            "Array" => self.array(args),
+            "random" => {
+                use std::hash::BuildHasher;
+                self.sequence += 1;
+                let bits = self.random.hash_one(self.sequence) >> 11;
+                Ok(Num((bits as f64) / 9007199254740992.))
+            }
+            "Array" => {
+                if let [Num(n)] = args.as_slice() {
+                    if n.fract() != 0. || !(0.0..=16384.).contains(n) {
+                        return Err(Error("array length"));
+                    }
+                    let array = self.array(vec![])?;
+                    if let Obj(i) = array {
+                        self.put(i, "length".into(), Num(*n))?;
+                    }
+                    Ok(array)
+                } else {
+                    self.array(args)
+                }
+            }
             "isNaN" => Ok(Bool(first.number().is_nan())),
             "parseInt" => {
                 let radix = if matches!(second, U) {
