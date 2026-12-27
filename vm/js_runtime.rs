@@ -66,7 +66,8 @@ struct Object {
     accessors: BTreeMap<String, (V, V)>,
     parent: Option<usize>,
     captured: bool,
-    read_arguments: bool,
+    lazy_args: Option<Vec<V>>,
+    catch_scope:bool,
     prototype: Option<usize>,
     function: Option<(Tree, usize)>,
     bound: Option<(V, V, Vec<V>)>,
@@ -124,6 +125,7 @@ struct Vm<'a> {
     root: &'a mut Node,
     steps: usize,
     bytes: usize,
+    initial_bytes: usize,
     depth: usize,
     dynamic_depth: usize,
     owner: usize,
@@ -300,6 +302,7 @@ impl<'a> Vm<'a> {
             },
             steps: 0,
             bytes: 0,
+            initial_bytes: 0,
             depth: 0,
             dynamic_depth: 0,
             owner: 0,
@@ -359,7 +362,7 @@ impl<'a> Vm<'a> {
     fn scope(&self, mut env: usize, k: &str) -> Option<usize> {
         loop {
             let obj = &self.state.heap[env];
-            if obj.props.contains_key(k) {
+            if obj.props.contains_key(k) || (k == "arguments" && obj.lazy_args.is_some()) {
                 return Some(env);
             }
             env = obj.parent?;
@@ -568,6 +571,9 @@ impl<'a> Vm<'a> {
             self.charge(32 + k.len())?;
         }
         let obj = &mut self.state.heap[id];
+        if k == "arguments" {
+            obj.lazy_args = None;
+        }
         if obj.constant.contains(&k) {
             return Err(Error("assignment to constant"));
         }
@@ -694,7 +700,10 @@ impl<'a> Vm<'a> {
                 "undefined" => Ok(U),
                 "arguments" => {
                     let i = self.scope(env, k).ok_or(Error("unbound identifier"))?;
-                    self.state.heap[i].read_arguments = true;
+                    if let Some(args) = self.state.heap[i].lazy_args.take() {
+                        let array = self.array(args)?;
+                        self.put(i, "arguments".into(), array)?;
+                    }
                     Ok(self.state.heap[i].props[k].clone())
                 }
                 _ => self
@@ -771,15 +780,19 @@ impl<'a> Vm<'a> {
             }
             N::Block(b) => self.statements(b, env),
             N::Decl(kind, entries) => {
+                let mut scope=env;
+                if kind=="var"{
+                    while self.state.heap[scope].catch_scope{scope=self.state.heap[scope].parent.unwrap_or(GLOBAL);}
+                }
                 for (key, x) in entries {
                     if kind == "var"
                         && matches!(x.as_ref(), N::Empty)
-                        && self.state.heap[env].props.contains_key(key)
+                        && self.state.heap[scope].props.contains_key(key)
                     {
                         continue;
                     }
                     let v = self.eval(x, env)?;
-                    self.put(env, key.clone(), v)?;
+                    self.put(scope, key.clone(), v)?;
                     if kind == "const" {
                         self.state.heap[env].constant.insert(key.clone());
                     }
@@ -796,8 +809,9 @@ impl<'a> Vm<'a> {
             },
             N::Loop(init, c, next, body) => {
                 self.eval(init, env)?;
+                let boundary=self.state.heap.len();
                 while self.eval(c, env)?.truth() {
-                    if self.loop_body(body, env)? {
+                    if self.loop_body(body, env,boundary)? {
                         break;
                     }
                     self.eval(next, env)?;
@@ -805,8 +819,9 @@ impl<'a> Vm<'a> {
                 Ok(U)
             }
             N::Do(body, c) => {
+                let boundary=self.state.heap.len();
                 loop {
-                    if self.loop_body(body, env)? || !self.eval(c, env)?.truth() {
+                    if self.loop_body(body, env,boundary)? || !self.eval(c, env)?.truth() {
                         break;
                     }
                 }
@@ -835,9 +850,10 @@ impl<'a> Vm<'a> {
                     }
                     _ => vec![],
                 };
+                let boundary=self.state.heap.len();
                 for name in keys {
                     self.put(env, k.clone(), text(name))?;
-                    if self.loop_body(body, env)? {
+                    if self.loop_body(body, env,boundary)? {
                         break;
                     }
                 }
@@ -887,6 +903,7 @@ impl<'a> Vm<'a> {
                 let result = match outcome {
                     Err(Flow::Throw(v)) if !k.is_empty() => {
                         let child = self.alloc(Object {
+                            catch_scope:true,
                             parent: Some(env),
                             ..Default::default()
                         })?;
@@ -900,8 +917,10 @@ impl<'a> Vm<'a> {
             }
         }
     }
-    fn loop_body(&mut self, body: &Tree, env: usize) -> Res<bool> {
-        match self.eval(body, env) {
+    fn loop_body(&mut self, body: &Tree, env: usize,boundary:usize) -> Res<bool> {
+        let outcome=self.eval(body,env);
+        self.reclaim(boundary,&outcome);
+        match outcome {
             Ok(_) | Err(Flow::Continue) => Ok(false),
             Err(Flow::Break(k)) if k.is_empty() => Ok(true),
             Err(e) => Err(e),
@@ -1087,7 +1106,7 @@ impl<'a> Vm<'a> {
         self.depth -= 1;
         result
     }
-    // At a function boundary, caller temporaries can only point into the
+    // At a function or loop boundary, caller temporaries can only point into the
     // older region. Trace outgoing references before recycling new slots.
     fn reclaim(&mut self, boundary: usize, outcome: &Res) {
         if self.allocations < 2048 || self.state.heap.len().saturating_sub(boundary) < 512 {
@@ -1133,6 +1152,11 @@ impl<'a> Vm<'a> {
                 record(&mut work, get);
                 record(&mut work, set);
             }
+            if let Some(args) = &o.lazy_args {
+                for value in args {
+                    record(&mut work, value)
+                }
+            }
             for item in o.props.values() {
                 record(&mut work, item);
             }
@@ -1164,7 +1188,6 @@ impl<'a> Vm<'a> {
             parent: Some(parent),
             ..Default::default()
         })?;
-        let mut arguments = None;
         if !arrow {
             self.put(
                 env,
@@ -1175,11 +1198,7 @@ impl<'a> Vm<'a> {
                     receiver
                 },
             )?;
-            let arr = self.array(args.clone())?;
-            if let Obj(i) = arr {
-                arguments = Some(i);
-            }
-            self.put(env, "arguments".into(), arr)?;
+            self.state.heap[env].lazy_args = Some(args.clone());
         }
         if !name.is_empty() {
             self.put(env, name.clone(), Obj(id))?;
@@ -1188,14 +1207,15 @@ impl<'a> Vm<'a> {
             self.put(env, key.clone(), arg(&args, i))?;
         }
         let outcome = self.eval(body, env);
-        // Only lexical closures and explicit reads can retain an activation.
+        // Return short-lived local slots to the pool. Closure environments
+        // remain live and are traced at later function boundaries.
         if !self.state.heap[env].captured {
-            if !self.state.heap[env].read_arguments {
-                if let Some(i) = arguments {
-                    self.state.heap[i] = Object::default();
-                    self.state.free.push(i);
-                }
-            }
+            let released = self.state.heap[env]
+                .props
+                .keys()
+                .map(|k| 32 + k.len())
+                .sum::<usize>();
+            self.bytes = self.bytes.saturating_add(released).min(self.initial_bytes);
             self.state.heap[env] = Object::default();
             self.state.free.push(env);
         }
@@ -2160,6 +2180,7 @@ pub(super) fn execute(
         vm.owner = number;
         vm.steps = 60000;
         vm.bytes = 1_048_576;
+        vm.initial_bytes = vm.bytes;
         let saved = vm.state.clone();
         match vm.eval(&tree, GLOBAL).and_then(|_| vm.flush(title)) {
             Ok(()) => {
@@ -2190,6 +2211,7 @@ pub(super) fn execute(
         let reserved = vm.state.pending.len().min(128);
         vm.steps = event_budget.saturating_sub(reserved * 1024);
         vm.bytes = event_memory.saturating_sub(reserved * 4096);
+        vm.initial_bytes = vm.bytes;
         let before_bytes = vm.bytes;
         vm.state.now = job.at;
         let saved = vm.state.clone();
