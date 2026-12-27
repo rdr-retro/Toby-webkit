@@ -7,6 +7,8 @@ use crate::gui::TextRun;
 #[derive(Debug, Clone)]
 pub(crate) struct Page {
     pub forms: Vec<GetForm>,
+    pub widgets: Vec<Widget>,
+    pub centered: Vec<usize>,
     pub title: String,
     pub text: String,
     pub runs: Vec<TextRun>,
@@ -616,7 +618,21 @@ fn is_block(tag: &str) -> bool {
     )
 }
 
+#[derive(Debug,Clone)]
+pub(crate) struct Widget {
+    pub start: usize,
+    pub kind: String,
+    pub name: String,
+    pub value: String,
+    pub form: Option<usize>,
+}
+
 struct Builder {
+    forms: Vec<GetForm>,
+    current: Option<usize>,
+    widgets: Vec<Widget>,
+    centered: Vec<usize>,
+    center: bool,
     offset: usize,
     text: String,
     runs: Vec<TextRun>,
@@ -626,7 +642,7 @@ struct Builder {
 
 impl Builder {
     fn new() -> Self {
-        Self { offset: 0, text: String::new(), runs: Vec::new(), links: Vec::new(), background: None }
+        Self { forms: vec![], current: None, widgets: vec![], centered: vec![], center: false, offset: 0, text: String::new(), runs: Vec::new(), links: Vec::new(), background: None }
     }
 
     fn push(&mut self, text: &str, style: &Style) {
@@ -634,6 +650,7 @@ impl Builder {
             return;
         }
         let start = self.offset;
+        if self.center { self.centered.push(start); }
         self.text.push_str(text);
         self.offset += text.chars().count();
         let end = self.offset;
@@ -681,7 +698,7 @@ impl Builder {
         }
     }
 
-    fn finish(self) -> (String, Vec<TextRun>, Vec<(usize, usize, String)>) {
+    fn finish(mut self, title: String) -> Page {
         let raw = self.text;
         let chars: Vec<char> = raw.chars().collect();
         let start = chars.iter().take_while(|c| c.is_ascii_whitespace()).count();
@@ -712,7 +729,10 @@ impl Builder {
                 if e > s { Some((s, e, url)) } else { None }
             })
             .collect();
-        (trimmed, runs, links)
+        for w in &mut self.widgets { w.start = shift(w.start); }
+        let centered = self.centered.into_iter().map(shift).collect();
+        Page { title, text: trimmed, runs, links, forms: self.forms, widgets: self.widgets,
+            centered, background: self.background }
     }
 }
 
@@ -748,24 +768,41 @@ fn render_node<'a>(
                     builder.background = Some(bg);
                 }
             }
+            let previous = (builder.current,builder.center);
+            if el.tag == "form" {
+                builder.current = Some(builder.forms.len());
+                builder.forms.push(GetForm::new(el, base));
+            }
+            builder.center |= el.tag == "center" || el.attr("align") == Some("center");
             match el.tag.as_str() {
                 "br" => builder.newline(),
                 "hr" => builder.blank(),
-                "input" => {
-                    let kind = el.attr("type").unwrap_or("text").to_ascii_lowercase();
+                "input" | "button" | "textarea" => {
+                    let default = if el.tag == "button" { "submit" } else { "text" };
+                    let kind = el.attr("type").unwrap_or(default).to_ascii_lowercase();
+                    let name = el.attr("name").unwrap_or("");
+                    let value = el.attr("value").unwrap_or("");
+                    let content = el.text();
                     if kind != "hidden" {
                         let label = match kind.as_str() {
+                            "submit" if el.tag == "button" => content.as_str(),
                             "submit" | "button" | "reset" => el.attr("value").unwrap_or("Submit"),
                             _ => el.attr("placeholder").or_else(|| el.attr("aria-label"))
-                                .or_else(|| el.attr("title")).or_else(|| el.attr("name")).unwrap_or(""),
+                                .or_else(|| el.attr("title")).unwrap_or(name),
                         };
+                        if el.attr("disabled").is_none() && matches!(kind.as_str(),"text"|"search"|"submit") {
+                            builder.widgets.push(Widget { start: builder.offset, kind, name: name.into(),
+                                value: if el.tag=="textarea" {content.clone()} else {value.into()}, form: builder.current });
+                        }
                         builder.push_text(&format!("[ {label} ] "), &style);
                     }
                 }
                 "img" => {
-                    if let Some(alt) = el.attr("alt") {
-                        builder.push_text(alt, parent);
+                    if let Some(src) = el.attr("src") {
+                        builder.widgets.push(Widget {start: builder.offset, kind:"image".into(),
+                            name:String::new(),value:resolve_url(base,src),form:None});
                     }
+                    builder.push(el.attr("alt").filter(|s| !s.is_empty()).unwrap_or("\u{fffc}"), &style);
                 }
                 "a" => {
                     let href = el
@@ -788,7 +825,7 @@ fn render_node<'a>(
                     }
                 }
                 _ => {
-                    let block = is_block(&el.tag);
+                    let block = is_block(&el.tag) || matches!(el.tag.as_str(),"center"|"form"|"tr");
                     if block {
                         builder.blank();
                     }
@@ -800,6 +837,7 @@ fn render_node<'a>(
                     }
                 }
             }
+            (builder.current,builder.center) = previous;
             path.pop();
         }
     }
@@ -935,8 +973,9 @@ fn parse_stylesheet(css: &str) -> Vec<Rule> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct GetForm {
-    action: String,
-    fields: Vec<(String, String)>,
+    pub action: String,
+    pub post: bool,
+    pub fields: Vec<(String, String)>,
     pub query: String,
 }
 
@@ -953,6 +992,14 @@ fn encode_field(value: &str) -> String {
 }
 
 impl GetForm {
+    fn new(el: &Element, base: &str) -> Self {
+        let action = el.attr("action").filter(|v| !v.is_empty()).unwrap_or(base);
+        let post = el.attr("method").is_some_and(|s| s.eq_ignore_ascii_case("post"));
+        let mut form = Self { action: resolve_url(base, action), post, fields: vec![], query: String::new() };
+        form.controls(el);
+        form
+    }
+
     pub fn submit(&self, input: &str) -> String {
         let params = self.fields.iter().map(|(key, value)| {
             let value = if key == &self.query { input } else { value };
@@ -978,17 +1025,6 @@ impl GetForm {
     }
 }
 
-fn collect_forms(root: &Node, base: &str, forms: &mut Vec<GetForm>) {
-    let Node::Element(el) = root else { return };
-    if el.tag == "form" && el.attr("method").unwrap_or("get").eq_ignore_ascii_case("get") {
-        let action = el.attr("action").filter(|v| !v.is_empty()).unwrap_or(base);
-        let mut form = GetForm { action: resolve_url(base, action), fields: vec![], query: String::new() };
-        form.controls(el);
-        if !form.query.is_empty() { forms.push(form); }
-    }
-    for child in &el.children { collect_forms(child, base, forms); }
-}
-
 pub(crate) fn render_html(html: &str, base: &str, _width: i32, density: f32) -> Page {
     render_with_scripts(html, base, density, false)
 }
@@ -1002,16 +1038,12 @@ pub(crate) fn render_with_scripts(html: &str, base: &str, density: f32, enabled:
     let rules = parse_stylesheet(&css.join("\n"));
     let mut builder = Builder::new();
     render_node(&root, &mut Vec::new(), &mut builder, &Style::default(), &rules, base, density);
-    let background = builder.background;
-    let (text, runs, links) = builder.finish();
-    let mut forms = Vec::new();
-    collect_forms(&root, base, &mut forms);
-    Page { forms, title, text, runs, links, background }
+    builder.finish(title)
 }
 
 pub(crate) fn empty_page(title: &str) -> Page {
     Page {
-        forms: vec![],
+        forms: vec![], widgets: vec![], centered: vec![],
         title: title.to_string(),
         text: String::new(),
         runs: Vec::new(),
@@ -1045,7 +1077,7 @@ pub(crate) fn load_page(url: &str, density: f32, enabled: bool) -> Result<Page, 
     Ok(render_with_scripts(&html, url, density, enabled))
 }
 
-fn decode_html(bytes: &[u8], mime: &str) -> String {
+pub(crate) fn decode_html(bytes: &[u8], mime: &str) -> String {
     if let Some(body) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
         return String::from_utf8_lossy(body).into_owned();
     }
@@ -1201,5 +1233,17 @@ mod tests {
         let page = render_html("<p>\u{1f600}</p><a href='/x'>\u{e9}!</a><br>fin", "", 0, 1.);
         assert_eq!(page.links, vec![(3, 5, "/x".into())]);
         assert_eq!(page.runs.last().unwrap().end, page.text.chars().count());
+    }
+
+    #[test]
+    fn graphical_controls_follow_trimmed_runs() {
+        let html = "<center><img src='/icon.png' alt='logo'><form action='/save' method=post><input type=hidden name=k value=1><button>Choose</button></form></center>";
+        let page = render_html(html,"https://example.org/",0,1.);
+        assert_eq!(page.widgets[0].value,"https://example.org/icon.png");
+        assert_eq!(page.widgets[1].form,Some(0));
+        assert!(page.forms[0].post);
+        assert_eq!(page.forms[0].fields[0].0,"k");
+        assert_eq!(page.centered,vec![0,6]);
+        assert_eq!(page.widgets[1].start,page.runs[1].start);
     }
 }

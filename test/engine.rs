@@ -84,10 +84,30 @@ fn show(page: &web::Page) {
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let url = args.next().ok_or("engine URL [query]")?;
+    if url == "--paint" {
+        use std::io::Read;
+        let mut bytes = vec![];
+        std::io::stdin()
+            .take(8_000_001)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() > 8_000_000 {
+            return Err("Page too large".into());
+        }
+        let base = args.next().ok_or("Base URL")?;
+        let mime = args.next().unwrap_or_default();
+        let html = web::decode_html(&bytes, &mime);
+        paint(web::render_with_scripts(&html, &base, 1., true));
+        return Ok(());
+    }
     let page = web::load_page(&url, 1., true)?;
     show(&page);
     if let Some(input) = args.next() {
-        let form = page.forms.first().ok_or("No GET form")?;
+        let form = page
+            .forms
+            .iter()
+            .find(|f| !f.post && !f.query.is_empty())
+            .ok_or("No GET form")?;
         let target = form.submit(&input);
         if !target.starts_with("https://") || target.split('/').nth(2) != url.split('/').nth(2) {
             return Err("Expected same HTTPS host".into());
@@ -142,4 +162,54 @@ fn google_search() {
         }),
         "No visible result linking to the Rust project"
     );
+}
+
+// Tab-separated drawing commands. Arbitrary strings are hex-encoded UTF-8.
+fn paint(page: web::Page) {
+    fn hex(s: &str) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(s.len() * 2);
+        for b in s.bytes() {
+            write!(out, "{b:02x}").unwrap();
+        }
+        out
+    }
+    println!(
+        "page\t{}\t{:06x}\t{}",
+        hex(&page.title),
+        page.background.unwrap_or(0xffffff) & 0xffffff,
+        hex(&page.text)
+    );
+    for r in page.runs {
+        println!(
+            "run\t{}\t{}\t{:06x}\t{}\t{}\t{}\t{}\t{}",
+            r.start,
+            r.end,
+            r.color.unwrap_or(0) & 0xffffff,
+            r.size.unwrap_or(16.),
+            r.bold as u8,
+            r.underline as u8,
+            r.strike as u8,
+            page.centered.binary_search(&r.start).is_ok() as u8
+        );
+    }
+    for (s, e, url) in page.links {
+        println!("link\t{s}\t{e}\t{}", hex(&url));
+    }
+    for (i, f) in page.forms.iter().enumerate() {
+        println!("form\t{}\t{}", f.post as u8, hex(&f.action));
+        for (k, v) in &f.fields {
+            println!("field\t{i}\t{}\t{}", hex(k), hex(v));
+        }
+    }
+    for w in page.widgets {
+        println!(
+            "widget\t{}\t{}\t{}\t{}\t{}",
+            w.start,
+            w.kind,
+            w.form.map_or(-1, |i| i as i64),
+            hex(&w.name),
+            hex(&w.value)
+        );
+    }
 }
