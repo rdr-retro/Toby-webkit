@@ -10,6 +10,7 @@ use crate::gui::TextRun;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Page {
+    pub forms: Vec<GetForm>,
     pub title: String,
     pub text: String,
     pub runs: Vec<TextRun>,
@@ -293,6 +294,9 @@ fn decode_entities(input: &str) -> String {
         let entity = &rest[..end];
         rest = &rest[end + 1..];
         match entity {
+            "copy" => out.push('\u{a9}'),
+            "reg" => out.push('\u{ae}'),
+            "hellip" => out.push('\u{2026}'),
             "amp" => out.push('&'),
             "lt" => out.push('<'),
             "gt" => out.push('>'),
@@ -746,6 +750,17 @@ fn render_node<'a>(
             match el.tag.as_str() {
                 "br" => builder.newline(),
                 "hr" => builder.blank(),
+                "input" => {
+                    let kind = el.attr("type").unwrap_or("text").to_ascii_lowercase();
+                    if kind != "hidden" {
+                        let label = match kind.as_str() {
+                            "submit" | "button" | "reset" => el.attr("value").unwrap_or("Submit"),
+                            _ => el.attr("placeholder").or_else(|| el.attr("aria-label"))
+                                .or_else(|| el.attr("title")).or_else(|| el.attr("name")).unwrap_or(""),
+                        };
+                        builder.push_text(&format!("[ {label} ] "), &style);
+                    }
+                }
                 "img" => {
                     if let Some(alt) = el.attr("alt") {
                         builder.push_text(alt, parent);
@@ -850,6 +865,9 @@ fn resolve_url(base: &str, href: &str) -> String {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
+    if href.starts_with("//") {
+        return format!("{}{}", &base[..scheme_end+1], href);
+    }
     if href.starts_with('/') {
         return format!("{}{}{}", &base[..scheme_end + 3], origin, href);
     }
@@ -914,6 +932,62 @@ fn parse_stylesheet(css: &str) -> Vec<Rule> {
     rules
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct GetForm {
+    action: String,
+    fields: Vec<(String, String)>,
+    pub query: String,
+}
+
+fn encode_field(value: &str) -> String {
+    let mut out = String::new();
+    for b in value.bytes() {
+        match b {
+            b' ' => out.push('+'),
+            b'*' | b'-' | b'.' | b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+impl GetForm {
+    pub fn submit(&self, input: &str) -> String {
+        let params = self.fields.iter().map(|(key, value)| {
+            let value = if key == &self.query { input } else { value };
+            format!("{}={}", encode_field(key), encode_field(value))
+        }).collect::<Vec<_>>().join("&");
+        format!("{}?{params}", self.action.split(['?', '#']).next().unwrap_or(""))
+    }
+
+    fn controls(&mut self, el: &Element) {
+        if let Some(name) = el.attr("name").filter(|n| !n.is_empty() && el.attr("disabled").is_none()) {
+            let kind = el.attr("type").unwrap_or("text").to_ascii_lowercase();
+            if el.tag == "input" && kind == "hidden" {
+                self.fields.push((name.into(), el.attr("value").unwrap_or("").into()));
+            } else if self.query.is_empty() && (el.tag == "textarea" ||
+                el.tag == "input" && matches!(kind.as_str(), "text" | "search")) {
+                self.query = name.into();
+                self.fields.push((name.into(), String::new()));
+            }
+        }
+        for child in &el.children {
+            if let Node::Element(e) = child { self.controls(e); }
+        }
+    }
+}
+
+fn collect_forms(root: &Node, base: &str, forms: &mut Vec<GetForm>) {
+    let Node::Element(el) = root else { return };
+    if el.tag == "form" && el.attr("method").unwrap_or("get").eq_ignore_ascii_case("get") {
+        let action = el.attr("action").filter(|v| !v.is_empty()).unwrap_or(base);
+        let mut form = GetForm { action: resolve_url(base, action), fields: vec![], query: String::new() };
+        form.controls(el);
+        if !form.query.is_empty() { forms.push(form); }
+    }
+    for child in &el.children { collect_forms(child, base, forms); }
+}
+
 pub(crate) fn render_html(html: &str, base: &str, _width: i32, density: f32) -> Page {
     let root = Node::Element(parse_document(html));
     let mut css = Vec::new();
@@ -924,11 +998,14 @@ pub(crate) fn render_html(html: &str, base: &str, _width: i32, density: f32) -> 
     render_node(&root, &mut Vec::new(), &mut builder, &Style::default(), &rules, base, density);
     let background = builder.background;
     let (text, runs, links) = builder.finish();
-    Page { title, text, runs, links, background }
+    let mut forms = Vec::new();
+    collect_forms(&root, base, &mut forms);
+    Page { forms, title, text, runs, links, background }
 }
 
 pub(crate) fn empty_page(title: &str) -> Page {
     Page {
+        forms: vec![],
         title: title.to_string(),
         text: String::new(),
         runs: Vec::new(),
@@ -956,8 +1033,31 @@ pub(crate) fn load_page(url: &str, density: f32) -> Result<Page, String> {
     if response.status < 200 || response.status >= 300 {
         return Err(format!("HTTP {} {} en {url}", response.status, response.message));
     }
-    let html = String::from_utf8_lossy(&response.body).into_owned();
+    let mime = response.headers.iter().find(|(k,_)| k.eq_ignore_ascii_case("content-type"))
+        .map_or("", |(_,v)| v.as_str());
+    let html = decode_html(&response.body, mime);
     Ok(render_html(&html, url, 0, density))
+}
+
+fn decode_html(bytes: &[u8], mime: &str) -> String {
+    if let Some(body) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        return String::from_utf8_lossy(body).into_owned();
+    }
+    let latin = mime.split(';').skip(1).filter_map(|s| s.split_once('=')).any(|(k,v)|
+        k.trim().eq_ignore_ascii_case("charset") &&
+        matches!(v.trim().trim_matches('"').to_ascii_lowercase().as_str(),
+            "iso-8859-1" | "latin1" | "windows-1252"));
+    if !latin { return String::from_utf8_lossy(bytes).into_owned(); }
+    const C1: [u16; 32] = [
+        0x20ac,129,0x201a,0x192,0x201e,0x2026,0x2020,0x2021,
+        0x2c6,0x2030,0x160,0x2039,0x152,141,0x17d,143,
+        144,0x2018,0x2019,0x201c,0x201d,0x2022,0x2013,0x2014,
+        0x2dc,0x2122,0x161,0x203a,0x153,157,0x17e,0x178,
+    ];
+    bytes.iter().map(|&b| match b {
+        128..=159 => char::from_u32(C1[(b - 128) as usize] as u32).unwrap(),
+        _ => b as char,
+    }).collect()
 }
 
 fn percent_decode(input: &str) -> String {
@@ -1058,5 +1158,13 @@ mod tests {
         assert_eq!(page.runs[1].color, Some(0xffaabbcc));
         assert_eq!(parse_color("#abcde\u{e1}"), None);
         assert_eq!(parse_color("#abcdef12"), Some(0x12abcdef));
+    }
+
+    #[test]
+    fn search_form_and_http_charset() {
+        assert_eq!(decode_html(b"sesi\xf3n \x80", "text/html; charset=ISO-8859-1"), "sesi\u{f3}n \u{20ac}");
+        let page = render_html("<form action='/find'><input type=hidden name=x value='a&amp;b'><input name=q title=Search><input type=submit value=Go></form>", "https://example.org/", 0, 1.);
+        assert_eq!(page.text, "[ Search ] [ Go ]");
+        assert_eq!(page.forms[0].submit("a + b"), "https://example.org/find?x=a%26b&q=a+%2B+b");
     }
 }
