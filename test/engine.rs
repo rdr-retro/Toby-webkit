@@ -257,4 +257,25 @@ fn paint(page: web::Page) {
             hex(&w.value)
         );
     }
+    for (s, e, st) in &page.blocks {
+        let hex_bg = st.background.map_or("ffffff".to_string(), |c| format!("{:06x}", c & 0xffffff));
+        let hex_border = format!("{:06x}", st.border_color & 0xffffff);
+        let align = match st.align {
+            web::Align::Center => "center",
+            web::Align::Right => "right",
+            web::Align::Justify => "justify",
+            _ => "left",
+        };
+        println!(
+            "block\t{}\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{}\t{}\t{:.1}\t{:.1}\t{:?}\t{:?}",
+            s, e, hex_bg, align,
+            st.margin[0], st.margin[1], st.margin[2], st.margin[3],
+            st.padding[0], st.padding[1], st.padding[2], st.padding[3],
+            st.border_width, hex_border, st.border_style as u8,
+            st.width.map_or(-1.0, |w| w),
+            st.height.map_or(-1.0, |h| h),
+            st.display,
+            st.float,
+        );
+    }
 }

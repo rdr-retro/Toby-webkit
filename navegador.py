@@ -9,7 +9,7 @@ import tempfile
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from tkinter import ttk
+from tkinter import ttk, font as tkfont
 from urllib.parse import urlsplit, urljoin, urlencode, parse_qs
 
 ROOT = Path(__file__).resolve().parent
@@ -17,6 +17,8 @@ ENGINE = ROOT / "target/debug" / ("asteroid-web.exe" if os.name == "nt" else "as
 FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HOME = "https://www.google.com/"
 ACCENT = "#2553be"
+PAD_X = 14
+LINE_GAP = 6
 
 
 def decode(s):
@@ -48,11 +50,32 @@ def transfer(url, jar, body=None, image=False):
     return raw, status.decode(), target, mime.decode(errors="replace")
 
 
+class Block:
+    __slots__ = ("start", "end", "bg", "align", "margin", "padding",
+                 "border_w", "border_color", "border_style", "width", "height", "display", "flt")
+    def __init__(self, start, end, bg, align, margin, padding,
+                 border_w, border_color, border_style, width, height, display, flt):
+        self.start = start
+        self.end = end
+        self.bg = bg
+        self.align = align
+        self.margin = list(margin)
+        self.padding = list(padding)
+        self.border_w = border_w
+        self.border_color = border_color
+        self.border_style = border_style
+        self.width = width
+        self.height = height
+        self.display = display
+        self.flt = flt
+
+
 class Page:
     def __init__(self, raw, status, url, mime):
         self.url, self.status = url, status
         self.runs, self.links, self.forms = [], [], []
         self.widgets, self.images = {}, {}
+        self.blocks = []
         self.navigation, self.cookies, self.script_log = None, [], []
         data = subprocess.run([str(ENGINE), "--paint", url, mime], input=raw,
                               capture_output=True, check=True, timeout=15, creationflags=FLAGS)
@@ -70,6 +93,16 @@ class Page:
                 self.cookies.append(decode(p[0]))
             elif kind == "run":
                 self.runs.append((int(p[0]), int(p[1]), *p[2:]))
+            elif kind == "block":
+                self.blocks.append(Block(
+                    int(p[0]), int(p[1]), p[2], p[3],
+                    [float(p[4]), float(p[5]), float(p[6]), float(p[7])],
+                    [float(p[8]), float(p[9]), float(p[10]), float(p[11])],
+                    float(p[12]), p[13], bool(int(p[14])),
+                    float(p[15]) if p[15] != "-1" else None,
+                    float(p[16]) if p[16] != "-1" else None,
+                    p[17], p[18]
+                ))
             elif kind == "form":
                 self.forms.append((p[0] == "1", decode(p[1]), []))
             elif kind == "field":
@@ -183,12 +216,28 @@ def search_state(page):
     return "SIN RESULTADO VERIFICADO"
 
 
+def hex_to_rgb(hexstr):
+    hexstr = hexstr.lstrip("#")
+    if len(hexstr) == 3:
+        hexstr = "".join(c + c for c in hexstr)
+    return tuple(int(hexstr[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def rgb_to_hex(rgb):
+    return "#{:02x}{:02x}{:02x}".format(*rgb)
+
+
 class Browser:
     def __init__(self, root, jar):
         self.root, self.jar = root, jar
         self.probe = False
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.history, self.pos, self.job = [], -1, None
+        self.inputs = {}
+        self.photos = []
+        self.buttons = []
+        self.link_items = {}
+        self.font_cache = {}
         root.geometry("1120x760")
         root.minsize(620, 400)
         root.title("ASTEROID")
@@ -213,14 +262,32 @@ class Browser:
         self.status = tk.StringVar()
         tk.Label(root, textvariable=self.status, anchor="w", padx=12, pady=5,
                  fg="#45566e", bg="#edf2f8").pack(side="bottom", fill="x")
-        scroll = ttk.Scrollbar(root)
-        scroll.pack(side="right", fill="y")
-        self.view = tk.Text(root, relief="flat", wrap="word", cursor="arrow", padx=36, pady=26,
-                            yscrollcommand=scroll.set, spacing1=3, spacing3=3)
-        self.view.pack(fill="both", expand=True)
-        scroll.configure(command=self.view.yview)
-        self.view.configure(state="disabled")
-        root.protocol("WM_DELETE_WINDOW", root.destroy)
+        wrap = tk.Frame(root)
+        wrap.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(wrap, bg="white", highlightthickness=0)
+        self.scroll = ttk.Scrollbar(wrap, orient="vertical", command=self.canvas.yview)
+        self.scroll.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.canvas.configure(yscrollcommand=self.scroll.set)
+        self.canvas.bind("<Configure>", self._on_resize)
+        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+        self.canvas.bind_all("<Button-4>", lambda e: self.canvas.yview_scroll(-1, "units"))
+        self.canvas.bind_all("<Button-5>", lambda e: self.canvas.yview_scroll(1, "units"))
+
+    def _on_resize(self, event):
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def _on_mousewheel(self, event):
+        self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+    def _font(self, size, bold):
+        key = (round(size), bold)
+        if key not in self.font_cache:
+            self.font_cache[key] = tkfont.Font(family="Helvetica", size=max(8, int(round(size))), weight="bold" if bold else "normal")
+        return self.font_cache[key]
+
+    def _text_width(self, text, size, bold):
+        return self._font(size, bold).measure(text)
 
     def step(self, delta):
         if self.job is None and 0 <= self.pos + delta < len(self.history):
@@ -262,11 +329,11 @@ class Browser:
             self.history = self.history[-15:]
             self.pos = len(self.history) - 1
             if self.probe:
-                if self.probe == "home" and page.url == HOME and (0,"q") in self.inputs:
+                if self.probe == "home" and page.url == HOME and (0, "q") in self.inputs:
                     self.probe = "search"
-                    field = self.inputs[0,"q"]
+                    field = self.inputs[0, "q"]
                     field.delete(0, "end")
-                    field.insert(0,"rust language")
+                    field.insert(0, "rust language")
                     self.root.after_idle(lambda: self.submit(0))
                 else:
                     state = search_state(page)
@@ -283,93 +350,168 @@ class Browser:
         if index < 0 or self.job is not None:
             return
         try:
-            values = {k: v.get() for (i,k),v in self.inputs.items() if i == index}
+            values = {k: v.get() for (i, k), v in self.inputs.items() if i == index}
             self.go(*self.page.request(index, values, button))
         except ValueError as exc:
             self.status.set(str(exc))
+
+    def _clear(self):
+        self.canvas.delete("all")
+        self.inputs = {}
+        self.photos = []
+        self.buttons = []
+        self.link_items = {}
 
     def draw(self, page):
         self.page = page
         self.address.set(page.url)
         self.root.title((" ".join(page.title.split())[:85] or page.url[:85]) + "  ·  ASTEROID")
-        t = self.view
-        t.configure(state="normal", bg=page.bg)
-        t.delete("1.0", "end")
-        for child in t.winfo_children():
-            child.destroy()
-        for tag in t.tag_names():
-            if tag != "sel":
-                t.tag_delete(tag)
-        self.inputs, self.photos = {}, []
-        self.buttons = []
-        end = 0
-        links = sorted(page.links)
-        idx = 0
-        for n, (s, e, color, size, bold, underline, strike, centered) in enumerate(page.runs):
-            if s > end:
-                t.insert("end", page.text[end:s])
-            end = e
-            text = page.text[s:e]
-            tag = "r" + str(n)
-            start = t.index("end-1c")
-            widget = page.widgets.get(s)
-            if widget and self.control(widget, text):
-                pass
-            else:
-                t.insert("end", text)
-            t.tag_add(tag, start, "end-1c")
-            px = max(11, min(64, round(float(size))))
-            t.tag_configure(tag, foreground="#" + color, font=("Helvetica", -px, "bold" if bold == "1" else "normal"),
-                            underline=int(underline), overstrike=int(strike),
-                            justify="center" if centered == "1" else "left")
-            while idx < len(links) and links[idx][1] <= s:
-                idx += 1
-            if idx < len(links) and links[idx][0] <= s < links[idx][1]:
-                dest = urljoin(page.url, links[idx][2])
-                if dest.startswith(("https://", "http://")):
-                    t.tag_bind(tag, "<Button-1>", lambda ev, u=dest: self.go(u))
-                    t.tag_bind(tag, "<Enter>", lambda ev, u=dest: self.hover(u))
-                    t.tag_bind(tag, "<Leave>", lambda ev: self.hover(""))
-        t.configure(state="disabled")
-        t.yview_moveto(0)
+        self._clear()
+        self._layout(page)
+        self.canvas.yview_moveto(0)
         self.hover("")
         if self.inputs:
             next(iter(self.inputs.values())).focus_set()
 
+    def _draw_block_rect(self, b, top, bottom, width):
+        pad_l, pad_r, pad_t, pad_b = b.padding[3], b.padding[1], b.padding[0], b.padding[2]
+        mrgn_l, mrgn_r, mrgn_t, mrgn_b = b.margin[3], b.margin[1], b.margin[0], b.margin[2]
+        x1 = PAD_X + mrgn_l
+        y1 = top - mrgn_t
+        x2 = x1 + width + pad_l + pad_r + mrgn_l + mrgn_r
+        y2 = bottom + mrgn_b
+        bg = "#" + format(b.bg & 0xffffff, "06x") if b.bg is not None else "white"
+        bd = "#" + format(b.border_color & 0xffffff, "06x") if b.border_color is not None else "#cccccc"
+        bw = b.border_w if b.border_style else 0
+        self.canvas.create_rectangle(x1, y1, x2, y2, fill=bg, outline=bd if bw > 0 else "", width=bw, tags=("block",))
+        self.canvas.tag_lower("block")
+
+    def _layout(self, page):
+        text = page.text
+        runs = sorted(page.runs, key=lambda r: r[0])
+        links = sorted(page.links)
+        blocks = [b for b in page.blocks if b.display != "None"]
+        blocks.sort(key=lambda b: b.start)
+
+        lines = text.split("\n")
+        y = 10
+        char_pos = 0
+
+        open_blocks = []
+
+        for li, line in enumerate(lines):
+            line_start = char_pos
+            line_end = char_pos + len(line)
+
+            still_open = []
+            for b, start_y in open_blocks:
+                if b.end <= line_start:
+                    width = self._block_content_width(b)
+                    self._draw_block_rect(b, start_y, y, width)
+                else:
+                    still_open.append((b, start_y))
+            open_blocks = still_open
+
+            for b in blocks:
+                if b.start > line_start and b.start <= line_end:
+                    if not any(b is ob for ob, _ in open_blocks):
+                        open_blocks.append((b, y))
+
+            x = PAD_X
+            for b, _ in open_blocks:
+                x += b.margin[3] + b.padding[3]
+
+            line_height = 20
+            for r in runs:
+                if r[0] < line_end and r[1] > line_start:
+                    size = max(9, float(r[3]) if r[3] else 16.0)
+                    line_height = max(line_height, size + 6)
+
+            x = PAD_X
+            for b, _ in open_blocks:
+                x += b.margin[3] + b.padding[3]
+
+            run_idx = 0
+            while run_idx < len(runs) and runs[run_idx][0] < line_end:
+                r = runs[run_idx]
+                if r[1] <= line_start:
+                    run_idx += 1
+                    continue
+                s = max(r[0], line_start)
+                e = min(r[1], line_end)
+                seg = text[s:e]
+                if seg:
+                    size = max(9, float(r[3]) if r[3] else 16.0)
+                    bold = r[4] == "1"
+                    color = "#" + r[2] if r[2] else "#000000"
+                    f = self._font(size, bold)
+                    w = f.measure(seg)
+                    item = self.canvas.create_text(x, y, anchor="nw", text=seg, fill=color, font=f, tags=("text",))
+                    if r[5] == "1":
+                        self.canvas.create_line(x, y + f.metrics("linespace") - 2, x + w, y + f.metrics("linespace") - 2, fill=color, tags=("text",))
+                    li_idx = 0
+                    while li_idx < len(links) and links[li_idx][1] <= s:
+                        li_idx += 1
+                    if li_idx < len(links) and links[li_idx][0] <= s < links[li_idx][1]:
+                        dest = urljoin(page.url, links[li_idx][2])
+                        self.link_items[item] = dest
+                        self.canvas.tag_bind(item, "<Button-1>", lambda ev, u=dest: self.go(u))
+                        self.canvas.tag_bind(item, "<Enter>", lambda ev, u=dest: self.hover(u))
+                        self.canvas.tag_bind(item, "<Leave>", lambda ev: self.hover(""))
+                    x += w
+                if r[1] <= line_end:
+                    run_idx += 1
+
+            char_pos = line_end + 1
+            y += line_height + LINE_GAP
+
+        for b, start_y in open_blocks:
+            width = self._block_content_width(b)
+            self._draw_block_rect(b, start_y, y, width)
+
+        self._place_widgets(page, y)
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def _block_content_width(self, b):
+        if b.width is not None:
+            return b.width
+        return 700
+
+    def _place_widgets(self, page, start_y):
+        y = start_y + 10
+        text = page.text
+        for w_idx, info in sorted(page.widgets.items()):
+            kind, i, name, value = info
+            if kind == "image":
+                if value in page.images:
+                    try:
+                        photo = tk.PhotoImage(data=page.images[value])
+                        self.photos.append(photo)
+                        self.canvas.create_image(PAD_X, y, anchor="nw", image=photo, tags=("widget",))
+                        y += 60 + LINE_GAP
+                    except tk.TclError:
+                        pass
+            elif i < 0:
+                continue
+            elif kind == "submit":
+                btn = tk.Button(self.canvas, text=name, font=("Helvetica", 11), padx=15, pady=7,
+                                relief="flat", bg="#ecf1f8", fg="#162a49", cursor="hand2",
+                                command=lambda idx=i, nm=name, vl=value: self.submit(idx, (nm, vl)))
+                self.canvas.create_window(PAD_X, y, anchor="nw", window=btn, tags=("widget",))
+                self.buttons.append(btn)
+                y += 44 + LINE_GAP
+            else:
+                ent = tk.Entry(self.canvas, width=44, relief="flat", highlightthickness=2,
+                               highlightbackground="#d0d9e7", highlightcolor=ACCENT, font=("Helvetica", 15))
+                ent.insert(0, value)
+                ent.bind("<Return>", lambda ev, idx=i: self.submit(idx))
+                self.canvas.create_window(PAD_X, y, anchor="nw", window=ent, tags=("widget",))
+                self.inputs[i, name] = ent
+                y += 40 + LINE_GAP
+
     def hover(self, url):
-        self.view.config(cursor="hand2" if url else "arrow")
         if self.job is None:
             self.status.set(url[:140] or f"HTTP {self.page.status}   ·   {len(self.page.links)} enlaces   ·   JS interno {self.page.scripts}   ·   Motor ASTEROID")
-
-    def control(self, widget, text):
-        kind, i, name, value = widget
-        t = self.view
-        if kind == "image":
-            if value not in self.page.images:
-                return False
-            try:
-                photo = tk.PhotoImage(data=self.page.images[value])
-                self.photos.append(photo)
-                t.image_create("end", image=photo, pady=16)
-                return True
-            except tk.TclError:
-                return False
-        if i < 0:
-            return False
-        if kind == "submit":
-            label = text.strip()[1:-1].strip()
-            control = tk.Button(t, text=label, font=("Helvetica", 11), padx=15, pady=7,
-                                relief="flat", bg="#ecf1f8", fg="#162a49", cursor="hand2",
-                                command=lambda: self.submit(i, (name,value)))
-            self.buttons.append(control)
-        else:
-            control = tk.Entry(t, width=44, relief="flat", highlightthickness=2,
-                               highlightbackground="#d0d9e7", highlightcolor=ACCENT, font=("Helvetica", 15))
-            control.insert(0,value)
-            control.bind("<Return>", lambda ev: self.submit(i))
-            self.inputs[i,name] = control
-        t.window_create("end", window=control, padx=5, pady=7)
-        return True
 
 
 def self_test(browser):
@@ -380,7 +522,7 @@ def self_test(browser):
     browser.draw(page)
     browser.root.update_idletasks()
     assert page.scripts == "1/1"
-    assert "Answer 42" in browser.view.get("1.0", "end")
+    assert "Answer 42" in browser.page.text
     browser.inputs[0, "q"].insert(0, "a & b")
     sent = []
     browser.go = lambda *args: sent.append(args)
@@ -401,7 +543,7 @@ def self_test(browser):
     commit_cookies(cookie_page, browser.jar)
     saved = MozillaCookieJar(str(browser.jar))
     saved.load(ignore_discard=True)
-    assert [(c.name,c.value,c.domain,c.secure) for c in saved] == [("lang","es","example.org",True)]
+    assert [(c.name, c.value, c.domain, c.secure) for c in saved] == [("lang", "es", "example.org", True)]
     print("OK: JS, widgets, GET, POST, links, location, session")
 
 

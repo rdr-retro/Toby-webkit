@@ -15,6 +15,7 @@ pub(crate) struct Page {
     pub forms: Vec<GetForm>,
     pub widgets: Vec<Widget>,
     pub centered: Vec<usize>,
+    pub blocks: Vec<(usize, usize, Style)>,
     pub title: String,
     pub text: String,
     pub runs: Vec<TextRun>,
@@ -352,20 +353,51 @@ fn collapse_text(input: &str) -> String {
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Align { Left, Center, Right, Justify }
+
+impl Default for Align {
+    fn default() -> Self { Align::Left }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Display { Block, Inline, None }
+
+impl Default for Display {
+    fn default() -> Self { Display::Inline }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Float { None, Left, Right }
+
+impl Default for Float {
+    fn default() -> Self { Float::None }
+}
+
 #[derive(Clone, Debug)]
-struct Style {
-    color: u32,
-    size: f32,
-    bold: bool,
-    underline: bool,
-    strike: bool,
-    display_none: bool,
-    background: Option<u32>,
+pub(crate) struct Style {
+    pub(crate) color: u32,
+    pub(crate) size: f32,
+    pub(crate) bold: bool,
+    pub(crate) underline: bool,
+    pub(crate) strike: bool,
+    pub(crate) align: Align,
+    pub(crate) display: Display,
+    pub(crate) float: Float,
+    pub(crate) display_none: bool,
+    pub(crate) background: Option<u32>,
+    pub(crate) margin: [f32; 4],
+    pub(crate) padding: [f32; 4],
+    pub(crate) border_width: f32,
+    pub(crate) border_color: u32,
+    pub(crate) border_style: bool,
+    pub(crate) width: Option<f32>,
+    pub(crate) height: Option<f32>,
 }
 
 impl Default for Style {
     fn default() -> Self {
-        Self { color: 0xff000000, size: 16.0, bold: false, underline: false, strike: false, display_none: false, background: None }
+        Self { color: 0xff000000, size: 16.0, bold: false, underline: false, strike: false, align: Align::Left, display: Display::Inline, float: Float::None, display_none: false, background: None, margin: [0.; 4], padding: [0.; 4], border_width: 0., border_color: 0xff000000, border_style: false, width: None, height: None }
     }
 }
 
@@ -569,7 +601,71 @@ fn apply_decls(style: &mut Style, decls: &[(String, String, bool)], density: f32
                     style.strike |= v.contains("line-through");
                 }
             }
-            "display" => style.display_none = value.eq_ignore_ascii_case("none"),
+            "text-align" => {
+                style.align = match value.to_ascii_lowercase().as_str() {
+                    "center" => Align::Center,
+                    "right" => Align::Right,
+                    "justify" => Align::Justify,
+                    _ => Align::Left,
+                };
+            }
+            "display" => {
+                style.display = match value.to_ascii_lowercase().as_str() {
+                    "none" => Display::None,
+                    "block" => Display::Block,
+                    _ => Display::Inline,
+                };
+                style.display_none = style.display == Display::None;
+            }
+            "float" => {
+                style.float = match value.to_ascii_lowercase().as_str() {
+                    "left" => Float::Left,
+                    "right" => Float::Right,
+                    _ => Float::None,
+                };
+            }
+            "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
+                if let Some(sz) = parse_size(value, inherited, density).filter(|n| n.is_finite() && *n >= 0.) {
+                    let idx = match key.as_str() {
+                        "margin-top" => 0, "margin-right" => 1, "margin-bottom" => 2, "margin-left" => 3,
+                        _ => { style.margin = [sz; 4]; continue; }
+                    };
+                    style.margin[idx] = sz;
+                }
+            }
+            "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
+                if let Some(sz) = parse_size(value, inherited, density).filter(|n| n.is_finite() && *n >= 0.) {
+                    let idx = match key.as_str() {
+                        "padding-top" => 0, "padding-right" => 1, "padding-bottom" => 2, "padding-left" => 3,
+                        _ => { style.padding = [sz; 4]; continue; }
+                    };
+                    style.padding[idx] = sz;
+                }
+            }
+            "border" | "border-width" => {
+                if let Some(sz) = parse_size(value, inherited, density).filter(|n| n.is_finite() && *n >= 0.) {
+                    style.border_width = sz;
+                    style.border_style = true;
+                }
+            }
+            "border-color" => {
+                if let Some(c) = parse_color(value) {
+                    style.border_color = c;
+                }
+            }
+            "border-style" => {
+                style.border_style = !value.eq_ignore_ascii_case("none") && !value.eq_ignore_ascii_case("hidden");
+            }
+            "width" => {
+                if let Some(sz) = parse_size(value, inherited, density).filter(|n| n.is_finite() && *n >= 0.) {
+                    style.width = Some(sz);
+                }
+            }
+            "height" => {
+                if let Some(sz) = parse_size(value, inherited, density).filter(|n| n.is_finite() && *n >= 0.) {
+                    style.height = Some(sz);
+                }
+            }
             _ => {}
         }
     }
@@ -579,9 +675,13 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &[Rule], density: f32
     let el = path.last().unwrap();
     let tag = el.tag.as_str();
     let mut style = parent.clone();
+    if parent.display == Display::Block {
+        style.align = parent.align;
+    }
     let is_heading = (1..=6).any(|n| tag == format!("h{n}"));
     if is_heading {
         style.bold = true;
+        style.display = Display::Block;
         style.size = match tag {
             "h1" => 32.0,
             "h2" => 24.0,
@@ -602,6 +702,9 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &[Rule], density: f32
         style.color = 0xff0000ff;
         style.underline = true;
     }
+    if is_block(tag) || tag == "center" {
+        style.display = Display::Block;
+    }
 
     let matching: Vec<_> = rules.iter().filter(|r| matches_selector(path, &r.selector)).collect();
     let inline = parse_decls(el.attr("style").unwrap_or(""));
@@ -617,9 +720,9 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &[Rule], density: f32
 fn is_block(tag: &str) -> bool {
     matches!(
         tag,
-        "address" | "article" | "aside" | "blockquote" | "details" | "dialog" | "div" | "dl" | "dt"
+        "address" | "article" | "aside" | "blockquote" | "div" | "dl" | "dt"
             | "dd" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2"
-            | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup" | "hr" | "li" | "main" | "nav"
+            | "h3" | "h4" | "h5" | "h6" | "header" | "hr" | "li" | "main" | "nav"
             | "ol" | "p" | "pre" | "section" | "table" | "tbody" | "td" | "tfoot" | "th"
             | "thead" | "tr" | "ul"
     )
@@ -645,11 +748,13 @@ struct Builder {
     runs: Vec<TextRun>,
     links: Vec<(usize, usize, String)>,
     background: Option<u32>,
+    blocks: Vec<(usize, usize, Style)>,
+    open_blocks: Vec<(usize, Style)>,
 }
 
 impl Builder {
     fn new() -> Self {
-        Self { forms: vec![], current: None, widgets: vec![], centered: vec![], center: false, offset: 0, text: String::new(), runs: Vec::new(), links: Vec::new(), background: None }
+        Self { forms: vec![], current: None, widgets: vec![], centered: vec![], center: false, offset: 0, text: String::new(), runs: Vec::new(), links: Vec::new(), background: None, blocks: Vec::new(), open_blocks: Vec::new() }
     }
 
     fn push(&mut self, text: &str, style: &Style) {
@@ -738,8 +843,17 @@ impl Builder {
             .collect();
         for w in &mut self.widgets { w.start = shift(w.start); }
         let centered = self.centered.into_iter().map(shift).collect();
+        let blocks = self
+            .blocks
+            .into_iter()
+            .filter_map(|(s, e, style)| {
+                let s = shift(s);
+                let e = shift(e);
+                if e > s { Some((s, e, style)) } else { None }
+            })
+            .collect();
         Page { effects:ScriptEffects::default(), scripts, script_log: vec![], title, text: trimmed, runs, links, forms: self.forms, widgets: self.widgets,
-            centered, background: self.background }
+            centered, blocks, background: self.background }
     }
 }
 
@@ -828,13 +942,18 @@ fn render_node<'a>(
                 "li" => {
                     builder.newline();
                     builder.push("- ", &style);
+                    builder.open_blocks.push((builder.offset, style.clone()));
                     for child in &el.children {
                         render_node(child, path, builder, &style, rules, base, density);
+                    }
+                    if let Some((start, block_style)) = builder.open_blocks.pop() {
+                        builder.blocks.push((start, builder.offset, block_style));
                     }
                 }
                 _ => {
                     let block = is_block(&el.tag) || matches!(el.tag.as_str(),"center"|"form"|"tr");
                     if block {
+                        builder.open_blocks.push((builder.offset, style.clone()));
                         builder.blank();
                     }
                     for child in &el.children {
@@ -842,6 +961,9 @@ fn render_node<'a>(
                     }
                     if block {
                         builder.blank();
+                        if let Some((start, block_style)) = builder.open_blocks.pop() {
+                            builder.blocks.push((start, builder.offset, block_style));
+                        }
                     }
                 }
             }
@@ -1075,6 +1197,7 @@ pub(crate) fn render_with_scripts(html: &str, base: &str, density: f32, enabled:
 pub(crate) fn empty_page(title: &str) -> Page {
     Page {
         effects:ScriptEffects::default(), scripts: (0,0), script_log: vec![], forms: vec![], widgets: vec![], centered: vec![],
+        blocks: vec![],
         title: title.to_string(),
         text: String::new(),
         runs: Vec::new(),
