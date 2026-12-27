@@ -1,0 +1,969 @@
+//! Bounded, per-document JS evaluator. No host eval or native handles.
+use super::syntax::{Node as N, Tree};
+use super::{find, Node};
+use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
+use V::*;
+
+#[derive(Clone, Debug, PartialEq)]
+enum V {
+    U,
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(Rc<str>),
+    Obj(usize),
+    Native(&'static str),
+}
+fn text(s: impl AsRef<str>) -> V {
+    Str(s.as_ref().into())
+}
+impl V {
+    fn string(&self) -> String {
+        match self {
+            U => "undefined".into(),
+            Null => "null".into(),
+            Bool(b) => b.to_string(),
+            Num(n) if n.is_infinite() => if *n > 0. { "Infinity" } else { "-Infinity" }.into(),
+            Num(n) => n.to_string(),
+            Str(s) => s.to_string(),
+            Obj(_) => "[object Object]".into(),
+            Native(n) => format!("function {n}() {{ [native code] }}"),
+        }
+    }
+    fn truth(&self) -> bool {
+        match self {
+            U | Null => false,
+            Bool(b) => *b,
+            Num(n) => *n != 0. && !n.is_nan(),
+            Str(s) => !s.is_empty(),
+            _ => true,
+        }
+    }
+    fn number(&self) -> f64 {
+        match self {
+            Num(n) => *n,
+            Null => 0.,
+            Bool(b) => u8::from(*b) as f64,
+            Str(s) if s.trim().is_empty() => 0.,
+            Str(s) => s.trim().parse().unwrap_or(f64::NAN),
+            _ => f64::NAN,
+        }
+    }
+    fn int(&self) -> i32 {
+        (self.number().trunc() % 4294967296.) as i64 as i32
+    }
+}
+
+#[derive(Clone, Default)]
+struct Object {
+    props: BTreeMap<String, V>,
+    constant: HashSet<String>,
+    parent: Option<usize>,
+    function: Option<(Tree, usize)>,
+    array: bool,
+    dom: Option<String>,
+    style: Option<String>,
+}
+#[derive(Debug)]
+enum Flow {
+    Return(V),
+    Break(String),
+    Continue,
+    Throw(V),
+    Error(&'static str),
+}
+use Flow::Error;
+type Res<T = V> = Result<T, Flow>;
+impl Flow {
+    fn message(&self) -> &'static str {
+        match self {
+            Error(s) => s,
+            Self::Throw(_) => "uncaught exception",
+            _ => "invalid control flow",
+        }
+    }
+}
+#[derive(Clone)]
+struct Job {
+    owner: usize,
+    at: u64,
+    callback: V,
+    args: Vec<V>,
+}
+#[derive(Clone)]
+struct State {
+    heap: Vec<Object>,
+    pending: Vec<Job>,
+    elements: BTreeMap<String, usize>,
+    writes: Vec<(String, String, String)>,
+    now: u64,
+}
+struct Vm<'a> {
+    state: State,
+    root: &'a mut Node,
+    steps: usize,
+    bytes: usize,
+    depth: usize,
+    owner: usize,
+}
+const GLOBAL: usize = 0;
+const DOC: usize = 1;
+fn arg(args: &[V], i: usize) -> V {
+    args.get(i).cloned().unwrap_or(U)
+}
+impl<'a> Vm<'a> {
+    fn new(root: &'a mut Node, title: &str) -> Self {
+        let mut heap = vec![Object::default(); 4];
+        for name in ["this", "window", "globalThis", "self"] {
+            heap[0].props.insert(name.into(), Obj(GLOBAL));
+        }
+        for (i, key) in ["document", "navigator", "Math"].iter().enumerate() {
+            heap[0].props.insert(key.to_string(), Obj(i + 1));
+        }
+        for key in [
+            "setTimeout",
+            "clearTimeout",
+            "Number",
+            "String",
+            "Boolean",
+            "parseInt",
+            "isNaN",
+            "Object",
+            "Array",
+        ] {
+            heap[0].props.insert(key.into(), Native(key));
+        }
+        heap[0].props.insert("NaN".into(), Num(f64::NAN));
+        heap[0].props.insert("Infinity".into(), Num(f64::INFINITY));
+        heap[DOC].props.insert("title".into(), text(title));
+        for key in ["getElementById", "querySelector", "addEventListener"] {
+            heap[DOC].props.insert(key.into(), Native(key));
+        }
+        heap[2]
+            .props
+            .insert("sendBeacon".into(), Native("sendBeacon"));
+        for key in ["abs", "floor", "ceil", "round", "min", "max", "pow", "sqrt"] {
+            heap[3].props.insert(key.into(), Native(key));
+        }
+        Self {
+            root,
+            state: State {
+                heap,
+                pending: vec![],
+                elements: BTreeMap::new(),
+                writes: vec![],
+                now: 0,
+            },
+            steps: 0,
+            bytes: 0,
+            depth: 0,
+            owner: 0,
+        }
+    }
+    fn charge(&mut self, n: usize) -> Res<()> {
+        self.bytes = self.bytes.checked_sub(n).ok_or(Error("memory budget"))?;
+        Ok(())
+    }
+    fn alloc(&mut self, object: Object) -> Res<usize> {
+        if self.state.heap.len() >= 4096 {
+            return Err(Error("object budget"));
+        }
+        self.charge(96)?;
+        let id = self.state.heap.len();
+        self.state.heap.push(object);
+        Ok(id)
+    }
+    fn array(&mut self, values: Vec<V>) -> Res {
+        let id = self.alloc(Object {
+            array: true,
+            ..Default::default()
+        })?;
+        self.state.heap[id]
+            .props
+            .insert("length".into(), Num(values.len() as f64));
+        for (i, v) in values.into_iter().enumerate() {
+            self.put(id, i.to_string(), v)?;
+        }
+        Ok(Obj(id))
+    }
+    fn scope(&self, mut env: usize, k: &str) -> Option<usize> {
+        loop {
+            let obj = &self.state.heap[env];
+            if obj.props.contains_key(k) {
+                return Some(env);
+            }
+            env = obj.parent?;
+        }
+    }
+    fn get(&self, base: &V, k: &str) -> Res {
+        if matches!(base, U | Null) {
+            return Err(Error("property of null or undefined"));
+        }
+        if let Obj(i) = base {
+            let obj = &self.state.heap[*i];
+            if let Some(v) = obj.props.get(k) {
+                return Ok(v.clone());
+            }
+            if obj.dom.is_some() && k == "setAttribute" {
+                return Ok(Native("setAttribute"));
+            }
+            if obj.array && matches!(k, "join" | "push" | "pop") {
+                return Ok(Native(match k {
+                    "join" => "join",
+                    "push" => "push",
+                    _ => "pop",
+                }));
+            }
+        }
+        if let Str(s) = base {
+            if k == "length" {
+                return Ok(Num(s.encode_utf16().count() as f64));
+            }
+            if let Ok(i) = k.parse::<usize>() {
+                return Ok(s.chars().nth(i).map_or(U, |c| text(c.to_string())));
+            }
+            for m in [
+                "toUpperCase",
+                "toLowerCase",
+                "slice",
+                "charAt",
+                "indexOf",
+                "split",
+                "trim",
+            ] {
+                if k == m {
+                    return Ok(Native(m));
+                }
+            }
+        }
+        if k == "call" && self.callable(base) {
+            return Ok(Native("call"));
+        }
+        if k == "toString" {
+            return Ok(Native("toString"));
+        }
+        Ok(U)
+    }
+    fn callable(&self, v: &V) -> bool {
+        matches!(v, Native(_)) || matches!(v,Obj(i) if self.state.heap[*i].function.is_some())
+    }
+    fn put(&mut self, id: usize, k: String, v: V) -> Res {
+        if k.len() > 8192 {
+            return Err(Error("property length"));
+        }
+        self.charge(32 + k.len())?;
+        let obj = &mut self.state.heap[id];
+        if obj.constant.contains(&k) {
+            return Err(Error("assignment to constant"));
+        }
+        if obj.array {
+            if let Ok(i) = k.parse::<usize>() {
+                if i >= 16384 {
+                    return Err(Error("array length"));
+                }
+                if obj.props["length"].number() <= i as f64 {
+                    obj.props.insert("length".into(), Num((i + 1) as f64));
+                }
+            }
+        }
+        if let Some(target) = obj.dom.as_ref().or(obj.style.as_ref()) {
+            if self.state.writes.len() >= 128 {
+                return Err(Error("DOM budget"));
+            }
+            let prop = match k.as_str() {
+                "fontWeight" => "font-weight",
+                "className" => "class",
+                x => x,
+            };
+            self.state
+                .writes
+                .push((target.clone(), prop.into(), v.string()));
+        }
+        obj.props.insert(k, v.clone());
+        Ok(v)
+    }
+    fn reference(&mut self, t: &Tree, env: usize) -> Res<(usize, String)> {
+        match t.as_ref() {
+            N::Name(k) => Ok((self.scope(env, k).unwrap_or(GLOBAL), k.clone())),
+            N::Get(base, key) => {
+                let obj = self.eval(base, env)?;
+                let k = self.eval(key, env)?.string();
+                if let Obj(id) = obj {
+                    Ok((id, k))
+                } else {
+                    Err(Error("invalid property assignment"))
+                }
+            }
+            _ => Err(Error("invalid assignment")),
+        }
+    }
+    fn eval(&mut self, t: &Tree, env: usize) -> Res {
+        self.steps = self.steps.checked_sub(1).ok_or(Error("step budget"))?;
+        if self.depth >= 56 {
+            return Err(Error("call depth"));
+        }
+        self.depth += 1;
+        let result = self.node(t, env);
+        self.depth -= 1;
+        result
+    }
+    fn statements(&mut self, body: &[Tree], env: usize) -> Res {
+        for stmt in body {
+            if matches!(stmt.as_ref(),N::Decl(k,_) if k=="function") {
+                self.eval(stmt, env)?;
+            }
+        }
+        let mut v = U;
+        for stmt in body {
+            if !matches!(stmt.as_ref(),N::Decl(k,_) if k=="function") {
+                v = self.eval(stmt, env)?;
+            }
+        }
+        Ok(v)
+    }
+    fn node(&mut self, t: &Tree, env: usize) -> Res {
+        match t.as_ref() {
+            N::Empty => Ok(U),
+            N::Num(n) => Ok(Num(*n)),
+            N::Text(s) => {
+                self.charge(s.len())?;
+                Ok(text(s))
+            }
+            N::Pattern(_) => Err(Error("regular expression execution unsupported")),
+            N::Name(k) => match k.as_str() {
+                "true" => Ok(Bool(true)),
+                "false" => Ok(Bool(false)),
+                "null" => Ok(Null),
+                "undefined" => Ok(U),
+                _ => self
+                    .scope(env, k)
+                    .map(|id| self.state.heap[id].props[k].clone())
+                    .ok_or(Error("unbound identifier")),
+            },
+            N::Array(items) => {
+                let vals = self.values(items, env)?;
+                self.array(vals)
+            }
+            N::Object(items) => {
+                let i = self.alloc(Object::default())?;
+                for (k, x) in items {
+                    let v = self.eval(x, env)?;
+                    self.put(i, k.clone(), v)?;
+                }
+                Ok(Obj(i))
+            }
+            N::Fn(..) => Ok(Obj(self.alloc(Object {
+                function: Some((t.clone(), env)),
+                ..Default::default()
+            })?)),
+            N::Get(base, key) => {
+                let obj = self.eval(base, env)?;
+                let k = self.eval(key, env)?.string();
+                self.get(&obj, &k)
+            }
+            N::Call(callee, args) => {
+                let (f, receiver) = if let N::Get(base, key) = callee.as_ref() {
+                    let obj = self.eval(base, env)?;
+                    let k = self.eval(key, env)?.string();
+                    (self.get(&obj, &k)?, obj)
+                } else {
+                    (self.eval(callee, env)?, Obj(GLOBAL))
+                };
+                let a = self.values(args, env)?;
+                self.invoke(f, receiver, a)
+            }
+            N::Unary(op, x) => self.unary(op, x, env),
+            N::Binary(op, l, r) => self.binary(op, l, r, env),
+            N::Cond(c, y, n) => {
+                if self.eval(c, env)?.truth() {
+                    self.eval(y, env)
+                } else {
+                    self.eval(n, env)
+                }
+            }
+            N::Block(b) => self.statements(b, env),
+            N::Decl(kind, entries) => {
+                for (key, x) in entries {
+                    if kind == "var"
+                        && matches!(x.as_ref(), N::Empty)
+                        && self.state.heap[env].props.contains_key(key)
+                    {
+                        continue;
+                    }
+                    let v = self.eval(x, env)?;
+                    self.put(env, key.clone(), v)?;
+                    if kind == "const" {
+                        self.state.heap[env].constant.insert(key.clone());
+                    }
+                }
+                Ok(U)
+            }
+            N::Return(x) => Err(Flow::Return(self.eval(x, env)?)),
+            N::Throw(x) => Err(Flow::Throw(self.eval(x, env)?)),
+            N::Break(s) => Err(Flow::Break(s.clone())),
+            N::Continue => Err(Flow::Continue),
+            N::Label(k, body) => match self.eval(body, env) {
+                Err(Flow::Break(label)) if label == *k => Ok(U),
+                result => result,
+            },
+            N::Loop(init, c, next, body) => {
+                self.eval(init, env)?;
+                while self.eval(c, env)?.truth() {
+                    if self.loop_body(body, env)? {
+                        break;
+                    }
+                    self.eval(next, env)?;
+                }
+                Ok(U)
+            }
+            N::Do(body, c) => {
+                loop {
+                    if self.loop_body(body, env)? || !self.eval(c, env)?.truth() {
+                        break;
+                    }
+                }
+                Ok(U)
+            }
+            N::ForIn(k, x, body) => {
+                let Obj(i) = self.eval(x, env)? else {
+                    return Err(Error("for-in target"));
+                };
+                let keys: Vec<_> = self.state.heap[i].props.keys().cloned().collect();
+                for name in keys {
+                    self.put(env, k.clone(), text(name))?;
+                    if self.loop_body(body, env)? {
+                        break;
+                    }
+                }
+                Ok(U)
+            }
+            N::Switch(x, cases) => {
+                let v = self.eval(x, env)?;
+                let mut index = None;
+                for (i, (key, _)) in cases.iter().enumerate() {
+                    if let Some(key) = key {
+                        if self.eval(key, env)? == v {
+                            index = Some(i);
+                            break;
+                        }
+                    } else {
+                        index = Some(i)
+                    }
+                }
+                for (_, st) in cases.iter().skip(index.unwrap_or(cases.len())) {
+                    match self.statements(st, env) {
+                        Err(Flow::Break(k)) if k.is_empty() => break,
+                        other => {
+                            other?;
+                        }
+                    }
+                }
+                Ok(U)
+            }
+            N::Try(body, k, catch, finally) => {
+                let result = match self.eval(body, env) {
+                    Err(Flow::Throw(v)) if !k.is_empty() => {
+                        let child = self.alloc(Object {
+                            parent: Some(env),
+                            ..Default::default()
+                        })?;
+                        self.put(child, k.clone(), v)?;
+                        self.eval(catch, child)
+                    }
+                    r => r,
+                };
+                self.eval(finally, env)?;
+                result
+            }
+        }
+    }
+    fn loop_body(&mut self, body: &Tree, env: usize) -> Res<bool> {
+        match self.eval(body, env) {
+            Ok(_) | Err(Flow::Continue) => Ok(false),
+            Err(Flow::Break(k)) if k.is_empty() => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+    fn values(&mut self, items: &[Tree], env: usize) -> Res<Vec<V>> {
+        items.iter().map(|x| self.eval(x, env)).collect()
+    }
+    fn unary(&mut self, op: &str, x: &Tree, env: usize) -> Res {
+        if matches!(op, "++" | "--" | "post++" | "post--") {
+            let (id, k) = self.reference(x, env)?;
+            let n = self.get(&Obj(id), &k)?.number();
+            let new = self.put(id, k, Num(n + if op.ends_with("++") { 1. } else { -1. }))?;
+            return Ok(if op.starts_with("post") { Num(n) } else { new });
+        }
+        if op == "typeof"
+            && matches!(x.as_ref(),N::Name(k) if self.scope(env,k).is_none()&&!matches!(k.as_str(),"true"|"false"|"null"))
+        {
+            return Ok(text("undefined"));
+        }
+        if op == "new" {
+            return Err(Error("constructor unsupported"));
+        }
+        if op == "delete" {
+            let (i, k) = self.reference(x, env)?;
+            self.state.heap[i].props.remove(&k);
+            return Ok(Bool(true));
+        }
+        let v = self.eval(x, env)?;
+        Ok(match op {
+            "!" => Bool(!v.truth()),
+            "~" => Num((!v.int()) as f64),
+            "-" => Num(-v.number()),
+            "+" => Num(v.number()),
+            "void" => U,
+            "typeof" => text(if self.callable(&v) {
+                "function"
+            } else {
+                match v {
+                    Str(_) => "string",
+                    U => "undefined",
+                    Bool(_) => "boolean",
+                    Num(_) => "number",
+                    _ => "object",
+                }
+            }),
+            _ => return Err(Error("unknown unary operator")),
+        })
+    }
+    fn binary(&mut self, op: &str, l: &Tree, r: &Tree, env: usize) -> Res {
+        if op.ends_with('=') && !matches!(op, "===" | "!==" | "==" | "!=" | "<=" | ">=") {
+            let (id, key) = self.reference(l, env)?;
+            let old = self.get(&Obj(id), &key)?;
+            let v = self.eval(r, env)?;
+            let v = if op == "=" {
+                v
+            } else {
+                self.compute(&op[..op.len() - 1], old, v)?
+            };
+            return self.put(id, key, v);
+        }
+        let a = self.eval(l, env)?;
+        match op {
+            "&&" if !a.truth() => return Ok(a),
+            "||" if a.truth() => return Ok(a),
+            "??" if !matches!(a, Null | U) => return Ok(a),
+            "&&" | "||" | "??" | "," => return self.eval(r, env),
+            _ => {}
+        }
+        let b = self.eval(r, env)?;
+        self.compute(op, a, b)
+    }
+    fn compute(&mut self, op: &str, a: V, b: V) -> Res {
+        let (x, y) = (a.number(), b.number());
+        Ok(match op {
+            "+" if matches!(a, Str(_)) || matches!(b, Str(_)) => {
+                let mut s = a.string();
+                let t = b.string();
+                self.charge(s.len() + t.len())?;
+                s.push_str(&t);
+                text(s)
+            }
+            "+" => Num(x + y),
+            "-" => Num(x - y),
+            "*" => Num(x * y),
+            "/" => Num(x / y),
+            "%" => Num(x % y),
+            "**" => Num(x.powf(y)),
+            "&" => Num((a.int() & b.int()) as f64),
+            "|" => Num((a.int() | b.int()) as f64),
+            "^" => Num((a.int() ^ b.int()) as f64),
+            "<<" => Num(a.int().wrapping_shl(b.int() as u32) as f64),
+            ">>" => Num(a.int().wrapping_shr(b.int() as u32) as f64),
+            ">>>" => Num((a.int() as u32).wrapping_shr(b.int() as u32) as f64),
+            "===" => Bool(a == b),
+            "!==" => Bool(a != b),
+            "==" | "!=" => {
+                let same = match (&a, &b) {
+                    (Null | U, Null | U) => true,
+                    (Null | U, _) | (_, Null | U) => false,
+                    (Num(_), Str(_)) | (Str(_), Num(_)) | (Bool(_), _) | (_, Bool(_)) => x == y,
+                    _ => a == b,
+                };
+                Bool(same == (op == "=="))
+            }
+            "<" | "<=" | ">" | ">=" => {
+                let cmp = if let (Str(l), Str(r)) = (&a, &b) {
+                    l.partial_cmp(r)
+                } else {
+                    x.partial_cmp(&y)
+                };
+                Bool(cmp.is_some_and(|c| match op {
+                    "<" => c.is_lt(),
+                    "<=" => c.is_le(),
+                    ">" => c.is_gt(),
+                    _ => c.is_ge(),
+                }))
+            }
+            "in" => Bool(!matches!(self.get(&b, &a.string())?, U)),
+            _ => return Err(Error("unsupported binary operator")),
+        })
+    }
+    fn invoke(&mut self, callee: V, receiver: V, args: Vec<V>) -> Res {
+        if self.depth >= 56 {
+            return Err(Error("call depth"));
+        }
+        self.depth += 1;
+        let result = match callee {
+            Obj(i) => self.user_call(i, receiver, args),
+            Native(name) => self.native(name, receiver, args),
+            _ => Err(Error("value is not callable")),
+        };
+        self.depth -= 1;
+        result
+    }
+    fn user_call(&mut self, id: usize, receiver: V, args: Vec<V>) -> Res {
+        let (tree, parent) = self.state.heap[id]
+            .function
+            .clone()
+            .ok_or(Error("not a function"))?;
+        let N::Fn(name, params, body, arrow) = tree.as_ref() else {
+            return Err(Error("invalid function"));
+        };
+        let env = self.alloc(Object {
+            parent: Some(parent),
+            ..Default::default()
+        })?;
+        if !arrow {
+            self.put(
+                env,
+                "this".into(),
+                if matches!(receiver, Null | U) {
+                    Obj(GLOBAL)
+                } else {
+                    receiver
+                },
+            )?;
+            let arr = self.array(args.clone())?;
+            self.put(env, "arguments".into(), arr)?;
+        }
+        if !name.is_empty() {
+            self.put(env, name.clone(), Obj(id))?;
+        }
+        for (i, key) in params.iter().enumerate() {
+            self.put(env, key.clone(), arg(&args, i))?;
+        }
+        match self.eval(body, env) {
+            Ok(_) => Ok(U),
+            Err(Flow::Return(v)) => Ok(v),
+            e => e,
+        }
+    }
+    fn element(&mut self, key: String) -> Res {
+        if let Some(i) = self.state.elements.get(&key) {
+            return Ok(Obj(*i));
+        }
+        let Some(el) = find(self.root, &key) else {
+            return Err(Error("missing DOM target"));
+        };
+        let class = el.attr("class").unwrap_or("").to_string();
+        let content = el.text();
+        self.charge(content.len() + key.len() + class.len())?;
+        let style = self.alloc(Object {
+            style: Some(key.clone()),
+            ..Default::default()
+        })?;
+        let el = self.alloc(Object {
+            dom: Some(key.clone()),
+            ..Default::default()
+        })?;
+        self.state.heap[el].props.extend([
+            ("style".into(), Obj(style)),
+            ("className".into(), text(class)),
+            ("textContent".into(), text(content)),
+        ]);
+        self.state.elements.insert(key, el);
+        Ok(Obj(el))
+    }
+    fn native(&mut self, name: &'static str, receiver: V, args: Vec<V>) -> Res {
+        let first = arg(&args, 0);
+        let second = arg(&args, 1);
+        match name {
+            "call" => self.invoke(receiver, first, args.into_iter().skip(1).collect()),
+            "getElementById" => self.element(first.string()),
+            "querySelector" => {
+                let s = first.string();
+                let id = s.strip_prefix('#').ok_or(Error("unsupported selector"))?;
+                self.element(id.into())
+            }
+            "setAttribute" => {
+                let Obj(i) = receiver else {
+                    return Err(Error("invalid DOM receiver"));
+                };
+                let k = first.string().to_ascii_lowercase();
+                if !matches!(
+                    k.as_str(),
+                    "style" | "class" | "title" | "value" | "hidden" | "aria-label"
+                ) {
+                    return Err(Error("unsupported attribute"));
+                }
+                let id = self.state.heap[i]
+                    .dom
+                    .clone()
+                    .ok_or(Error("invalid element"))?;
+                if self.state.writes.len() >= 128 {
+                    return Err(Error("DOM budget"));
+                }
+                self.state.writes.push((id, k, second.string()));
+                Ok(U)
+            }
+            "addEventListener" | "setTimeout" => {
+                if self.state.pending.len() >= 128 {
+                    return Err(Error("callback budget"));
+                }
+                let (at, callback, extra) = if name == "setTimeout" {
+                    let delay = (second.number() as u64).min(2147483647);
+                    (
+                        self.state.now + delay + 1,
+                        first,
+                        args.into_iter().skip(2).collect(),
+                    )
+                } else {
+                    if first.string() != "DOMContentLoaded" {
+                        return Err(Error("unsupported event"));
+                    }
+                    (0, second, vec![])
+                };
+                if !self.callable(&callback) {
+                    return Err(Error("invalid callback"));
+                }
+                self.state.pending.push(Job {
+                    owner: self.owner,
+                    at,
+                    callback,
+                    args: extra,
+                });
+                Ok(if name == "setTimeout" {
+                    Num(self.state.pending.len() as f64)
+                } else {
+                    U
+                })
+            }
+            // No background network queue is provided by this embedder.
+            "sendBeacon" => Ok(Bool(false)),
+            "Number" => Ok(Num(first.number())),
+            "String" => Ok(text(first.string())),
+            "Boolean" => Ok(Bool(first.truth())),
+            "Object" => Ok(Obj(self.alloc(Object::default())?)),
+            "Array" => self.array(args),
+            "isNaN" => Ok(Bool(first.number().is_nan())),
+            "parseInt" => {
+                let radix = if matches!(second, U) {
+                    10
+                } else {
+                    second.int()
+                };
+                if !(2..=36).contains(&radix) {
+                    return Ok(Num(f64::NAN));
+                }
+                Ok(Num(i64::from_str_radix(
+                    first.string().trim(),
+                    radix as u32,
+                )
+                .map_or(f64::NAN, |n| n as f64)))
+            }
+            "abs" | "floor" | "ceil" | "round" | "min" | "max" | "sqrt" | "pow" => {
+                let n = first.number();
+                Ok(Num(match name {
+                    "abs" => n.abs(),
+                    "floor" => n.floor(),
+                    "ceil" => n.ceil(),
+                    "round" => (n + 0.5).floor(),
+                    "min" => args.iter().map(V::number).fold(f64::INFINITY, f64::min),
+                    "max" => args.iter().map(V::number).fold(f64::NEG_INFINITY, f64::max),
+                    "sqrt" => n.sqrt(),
+                    _ => n.powf(second.number()),
+                }))
+            }
+            "push" | "pop" | "join" => {
+                let Obj(i) = receiver else {
+                    return Err(Error("expected array"));
+                };
+                let len = self.state.heap[i]
+                    .props
+                    .get("length")
+                    .ok_or(Error("array length"))?
+                    .number() as usize;
+                if len > 16384 {
+                    return Err(Error("array length"));
+                }
+                if name == "push" {
+                    for (n, item) in args.into_iter().enumerate() {
+                        self.put(i, (len + n).to_string(), item)?;
+                    }
+                    return self.get(&Obj(i), "length");
+                }
+                if name == "pop" {
+                    if len == 0 {
+                        return Ok(U);
+                    }
+                    self.put(i, "length".into(), Num((len - 1) as f64))?;
+                    return Ok(self.state.heap[i]
+                        .props
+                        .remove(&(len - 1).to_string())
+                        .unwrap_or(U));
+                }
+                let sep = if matches!(first, U) {
+                    ",".to_string()
+                } else {
+                    first.string()
+                };
+                let mut s = String::new();
+                for n in 0..len {
+                    if n > 0 {
+                        self.charge(sep.len())?;
+                        s.push_str(&sep);
+                    }
+                    let v = self.get(&Obj(i), &n.to_string())?;
+                    if !matches!(v, U | Null) {
+                        let item = v.string();
+                        self.charge(item.len())?;
+                        s.push_str(&item);
+                    }
+                }
+                Ok(text(s))
+            }
+            "toString" => Ok(text(receiver.string())),
+            "toUpperCase" | "toLowerCase" | "trim" | "charAt" | "indexOf" | "slice" | "split" => {
+                let s = receiver.string();
+                self.charge(s.len())?;
+                Ok(match name {
+                    "toUpperCase" => text(s.to_uppercase()),
+                    "toLowerCase" => text(s.to_lowercase()),
+                    "trim" => text(s.trim()),
+                    "charAt" => text(
+                        s.chars()
+                            .nth(first.number() as usize)
+                            .map_or(String::new(), |c| c.to_string()),
+                    ),
+                    "indexOf" => Num(s
+                        .find(&first.string())
+                        .map_or(-1., |i| s[..i].encode_utf16().count() as f64)),
+                    "split" => {
+                        let sep = first.string();
+                        let vals = if sep.is_empty() {
+                            s.chars().take(16385).map(|c| text(c.to_string())).collect()
+                        } else {
+                            s.split(&sep).take(16385).map(text).collect()
+                        };
+                        self.array(vals)?
+                    }
+                    _ => {
+                        let words: Vec<_> = s.encode_utf16().collect();
+                        let len = words.len() as i64;
+                        let pos = |n: i64| {
+                            if n < 0 {
+                                (len + n).max(0) as usize
+                            } else {
+                                n.min(len) as usize
+                            }
+                        };
+                        let start = pos(first.number() as i64);
+                        let end = if matches!(second, U) {
+                            len as usize
+                        } else {
+                            pos(second.number() as i64)
+                        };
+                        text(String::from_utf16_lossy(&words[start..end.max(start)]))
+                    }
+                })
+            }
+            _ => Err(Error("unsupported host API")),
+        }
+    }
+    fn flush(&mut self, title: &mut String) -> Res<()> {
+        for (id, key, value) in self.state.writes.drain(..) {
+            let el = find(self.root, &id).ok_or(Error("missing DOM target"))?;
+            match key.as_str() {
+                "innerText" | "textContent" => el.children = vec![Node::Text(value)],
+                "color" | "display" | "font-weight" if !value.contains(';') => {
+                    let style = format!("{};{}:{}", el.attr("style").unwrap_or(""), key, value);
+                    el.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("style"));
+                    el.attrs.push(("style".into(), style));
+                }
+                "class" | "style" | "title" | "value" | "hidden" | "aria-label" => {
+                    el.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case(&key));
+                    el.attrs.push((key, value));
+                }
+                _ => {}
+            }
+        }
+        *title = self.state.heap[DOC]
+            .props
+            .get("title")
+            .map_or(String::new(), V::string);
+        Ok(())
+    }
+}
+
+pub(super) fn execute(
+    root: &mut Node,
+    title: &mut String,
+    scripts: Vec<(usize, String)>,
+    log: &mut Vec<String>,
+) -> usize {
+    let mut vm = Vm::new(root, title);
+    let mut completed = HashSet::new();
+    for (number, source) in scripts {
+        let tree = match super::syntax::parse(&source) {
+            Ok(t) => t,
+            Err(at) => {
+                log.push(format!("#{number} syntax at byte {at}"));
+                continue;
+            }
+        };
+        vm.owner = number;
+        vm.steps = 60000;
+        vm.bytes = 1_048_576;
+        let saved = vm.state.clone();
+        match vm.eval(&tree, GLOBAL).and_then(|_| vm.flush(title)) {
+            Ok(()) => {
+                completed.insert(number);
+            }
+            Err(err) => {
+                vm.state = saved;
+                log.push(format!("#{number} {}", err.message()));
+            }
+        }
+    }
+    // A snapshot renderer advances a virtual clock instead of sleeping the VM.
+    for _ in 0..128 {
+        let Some((index, _)) = vm
+            .state
+            .pending
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, job)| job.at)
+        else {
+            break;
+        };
+        let job = vm.state.pending.remove(index);
+        vm.owner = job.owner;
+        vm.steps = 10000;
+        vm.bytes = 131072;
+        vm.state.now = job.at;
+        let saved = vm.state.clone();
+        if let Err(e) = vm
+            .invoke(job.callback, Obj(GLOBAL), job.args)
+            .and_then(|_| vm.flush(title))
+        {
+            vm.state = saved;
+            completed.remove(&vm.owner);
+            log.push(format!("#{} callback: {}", vm.owner, e.message()));
+        }
+    }
+    for job in vm.state.pending {
+        if completed.remove(&job.owner) {
+            log.push(format!("#{} callback budget", job.owner));
+        }
+    }
+    let mut indices: Vec<_> = completed.into_iter().collect();
+    indices.sort_unstable();
+    for n in &indices {
+        log.push(format!("#{n} completed"))
+    }
+    indices.len()
+}
