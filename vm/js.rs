@@ -222,3 +222,13 @@ fn standard_error_and_clocks() {
     let page = super::render_with_scripts(source, "", 1., true);
     assert_eq!(page.title, "TypeErrorbad", "{:?}", page.script_log);
 }
+
+#[test]
+fn binary_data_and_typed_exceptions() {
+    let source = r#"<script>
+    try {null.prop;} catch(e) {if(e instanceof TypeError) document.title=atob('SG9sYQ==')}
+    try {atob('?')} catch(e) { document.title+='!'+btoa('ab') }
+    </script>"#;
+    let page = super::render_with_scripts(source, "", 1., true);
+    assert_eq!(page.title, "Hola!YWI=", "{:?}", page.script_log);
+}

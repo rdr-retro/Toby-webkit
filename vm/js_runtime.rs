@@ -110,6 +110,7 @@ struct Vm<'a> {
     sequence: u64,
     next_symbol: u64,
     started: std::time::Instant,
+    last_string: Option<(Rc<str>, Vec<u16>)>,
     root: &'a mut Node,
     steps: usize,
     bytes: usize,
@@ -141,6 +142,8 @@ impl<'a> Vm<'a> {
             "SyntaxError",
             "Date",
             "Symbol",
+            "atob",
+            "btoa",
             "eval",
             "setTimeout",
             "clearTimeout",
@@ -213,6 +216,7 @@ impl<'a> Vm<'a> {
             sequence: 0,
             next_symbol: 8,
             started: std::time::Instant::now(),
+            last_string: None,
             state: State {
                 heap,
                 prototypes,
@@ -232,7 +236,7 @@ impl<'a> Vm<'a> {
         Ok(())
     }
     fn alloc(&mut self, object: Object) -> Res<usize> {
-        if self.state.heap.len() >= 4096 {
+        if self.state.heap.len() >= 24576 {
             return Err(Error("object budget"));
         }
         self.charge(96)?;
@@ -433,6 +437,9 @@ impl<'a> Vm<'a> {
     }
     fn eval(&mut self, t: &Tree, env: usize) -> Res {
         self.steps = self.steps.checked_sub(1).ok_or(Error("step budget"))?;
+        if self.steps % 4096 == 0 && self.started.elapsed().as_secs() >= 6 {
+            return Err(Error("time budget"));
+        }
         if self.depth >= 384 {
             return Err(Error("call depth"));
         }
@@ -639,7 +646,26 @@ impl<'a> Vm<'a> {
                 Ok(U)
             }
             N::Try(body, k, catch, finally) => {
-                let result = match self.eval(body, env) {
+                let outcome = self.eval(body, env);
+                let outcome = match outcome {
+                    Err(Error(
+                        msg @ ("property of null or undefined"
+                        | "invalid property assignment"
+                        | "value is not callable"
+                        | "assignment to constant"
+                        | "not a function"),
+                    )) => {
+                        let exception = self.native("TypeError", U, vec![text(msg)])?;
+                        Err(Flow::Throw(exception))
+                    }
+                    Err(Error("unbound identifier")) => Err(Flow::Throw(self.native(
+                        "ReferenceError",
+                        U,
+                        vec![text("unbound identifier")],
+                    )?)),
+                    other => other,
+                };
+                let result = match outcome {
                     Err(Flow::Throw(v)) if !k.is_empty() => {
                         let child = self.alloc(Object {
                             parent: Some(env),
@@ -814,6 +840,9 @@ impl<'a> Vm<'a> {
         })
     }
     fn invoke(&mut self, callee: V, receiver: V, args: Vec<V>) -> Res {
+        if self.steps % 4096 == 0 && self.started.elapsed().as_secs() >= 6 {
+            return Err(Error("time budget"));
+        }
         if self.depth >= 384 {
             return Err(Error("call depth"));
         }
@@ -932,6 +961,13 @@ impl<'a> Vm<'a> {
             "Symbol" => {
                 self.next_symbol += 1;
                 Ok(Symbol(self.next_symbol))
+            }
+            "atob" | "btoa" => {
+                let input = first.string();
+                self.charge(input.len() * 2)?;
+                base64(&input, name == "btoa")
+                    .map(text)
+                    .ok_or_else(|| Flow::Throw(text("InvalidCharacterError")))
             }
             "eval" => self.dynamic(first, GLOBAL),
             "create" => {
@@ -1141,11 +1177,23 @@ impl<'a> Vm<'a> {
                 };
                 Ok(text(String::from_utf16_lossy(&units[a.min(b)..a.max(b)])))
             }
-            "charCodeAt" => Ok(Num(receiver
-                .string()
-                .encode_utf16()
-                .nth(first.number() as i32 as usize)
-                .map_or(f64::NAN, |c| c as f64))),
+            "charCodeAt" => {
+                let Str(s) = receiver else {
+                    return Err(Error("invalid string"));
+                };
+                if !self
+                    .last_string
+                    .as_ref()
+                    .is_some_and(|(key, _)| Rc::ptr_eq(key, &s))
+                {
+                    self.charge(s.len() * 2)?;
+                    let units = s.encode_utf16().collect();
+                    self.last_string = Some((s, units));
+                }
+                let index = first.number() as i64 as usize;
+                let unit = self.last_string.as_ref().and_then(|(_, u)| u.get(index));
+                Ok(Num(unit.map_or(f64::NAN, |n| *n as f64)))
+            }
             "forEach" | "map" | "filter" | "some" | "every" | "array.indexOf" | "array.slice" => {
                 let len = self.get(&receiver, "length")?.number() as usize;
                 if len > 16384 {
@@ -1447,7 +1495,8 @@ pub(super) fn execute(
         }
     }
     // A snapshot renderer advances a virtual clock instead of sleeping the VM.
-    let mut event_budget = 500_000usize;
+    let mut event_budget = 16_000_000usize;
+    let mut event_memory = 24_000_000usize;
     for _ in 0..128 {
         let Some((index, _)) = vm
             .state
@@ -1460,8 +1509,8 @@ pub(super) fn execute(
         };
         let job = vm.state.pending.remove(index);
         vm.owner = job.owner;
-        vm.steps = event_budget.min(200_000);
-        vm.bytes = 1048576;
+        vm.steps = event_budget;
+        vm.bytes = event_memory;
         vm.state.now = job.at;
         let saved = vm.state.clone();
         let before = vm.steps;
@@ -1474,6 +1523,7 @@ pub(super) fn execute(
             log.push(format!("#{} callback: {}", vm.owner, e.message()));
         }
         event_budget -= before - vm.steps;
+        event_memory = vm.bytes;
     }
     for job in vm.state.pending {
         if completed.remove(&job.owner) {
@@ -1486,4 +1536,74 @@ pub(super) fn execute(
         log.push(format!("#{n} completed"))
     }
     indices.len()
+}
+
+// Web APIs carry binary strings as Unicode code points in the range 0..=255.
+fn base64(source: &str, encode: bool) -> Option<String> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut result = String::new();
+    let mut buf = 0u32;
+    let mut bits = 0;
+    if encode {
+        for c in source.chars() {
+            buf = (buf << 8) | u8::try_from(c as u32).ok()? as u32;
+            bits += 8;
+            while bits >= 6 {
+                bits -= 6;
+                result.push(ALPHABET[((buf >> bits) & 63) as usize] as char);
+            }
+        }
+        if bits > 0 {
+            result.push(ALPHABET[((buf << (6 - bits)) & 63) as usize] as char);
+        }
+        while result.len() % 4 != 0 {
+            result.push('=')
+        }
+    } else {
+        let mut bytes = source
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect::<Vec<_>>();
+        if bytes.len() % 4 == 0 {
+            for _ in 0..2 {
+                if bytes.last() == Some(&b'=') {
+                    bytes.pop();
+                }
+            }
+        }
+        if bytes.len() % 4 == 1 {
+            return None;
+        }
+        for c in bytes {
+            let value = match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            };
+            buf = (buf << 6) | value as u32;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                result.push(((buf >> bits) & 255) as u8 as char);
+            }
+        }
+    }
+    Some(result)
+}
+
+#[test]
+fn binary_strings() {
+    assert_eq!(base64("ab", true).unwrap(), "YWI=");
+    assert_eq!(base64(" Y\nWI ", false).unwrap(), "ab");
+    assert_eq!(base64("YWI==", false), None);
+    assert_eq!(base64("?", false), None);
+    assert_eq!(base64("\u{100}", true), None);
+    let bytes = (0..=255u8).map(char::from).collect::<String>();
+    assert_eq!(
+        base64(&base64(&bytes, true).unwrap(), false).unwrap(),
+        bytes
+    );
 }
