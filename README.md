@@ -4,6 +4,8 @@
 
 ASTEROID interpreta HTML, CSS y un subconjunto de JavaScript en Rust. La interfaz de escritorio usa Tk para dibujar los elementos indicados por el motor. curl gestiona HTTP y HTTPS.
 
+Para retomar el desarrollo desde otra sesión, utiliza el [prompt de continuación](CONTINUAR.md).
+
 ## Abrir el navegador
 
 Se necesitan Rust estable con Cargo, curl y Python 3.9 o posterior con Tk 8.6. En Linux o Unix la instalación de Python puede requerir el paquete de Tk por separado. Ejecuta estos comandos desde el repositorio.
@@ -36,7 +38,7 @@ cargo test --locked --offline
 
 La primera orden prueba el motor. La segunda utiliza una ventana oculta, datos locales y formularios GET y POST simulados. La tercera abre Google, escribe «rust language» y envía la consulta. Si aparece el consentimiento, el usuario decide en la ventana. Solo se identifica un resultado verificado cuando se detecta un enlace visible al proyecto Rust. En otros sistemas, tras compilar, los modos equivalentes son `python3 -B navegador.py --test` y `python3 -B navegador.py --google`.
 
-En la prueba de Windows la portada mostró el logotipo, la caja y los botones. Tras el consentimiento, la respuesta de búsqueda pidió JavaScript y no contenía resultados visibles. El contador de la barra inferior indica cuántos scripts internos clásicos ha procesado el intérprete sobre el total detectado. No garantiza que funcionen todas las API de la página.
+La prueba de Windows mostró la portada de Google con el logotipo, el icono SVG, los enlaces y el formulario. La consulta en una sesión nueva llegó al consentimiento, cuya decisión se reserva al usuario. En tres respuestas de búsqueda guardadas localmente se completaron los cinco scripts internos sin resultados visibles. El contador indica cuántos scripts internos clásicos terminaron sin errores no capturados. Los programas pueden capturar errores o esperar funciones que el motor todavía no implementa.
 
 La consola permite comprobar páginas sin la interfaz gráfica. Estas peticiones independientes no conservan cookies entre cargas y pueden producir respuestas diferentes.
 
@@ -48,8 +50,9 @@ cargo test --locked google_ -- --ignored --nocapture --test-threads=1
 
 ## Componentes y límites
 
-- `vm/web.rs` construye el árbol HTML y aplica estilos internos y en línea. Genera texto, enlaces, alineación básica, imágenes y controles. Faltan las hojas externas y el modelo completo de cajas CSS.
-- `vm/js.rs` admite expresiones aritméticas, objetos, propiedades de window, funciones sencillas con retorno, algunos manejadores DOMContentLoaded y cambios de texto, clase y estilo por ID. No implementa ECMAScript completo, el bucle de eventos ni la carga de scripts externos. Procesa hasta 32 scripts internos de 128 KiB cada uno con un máximo conjunto de 512 KiB.
-- `test/engine.rs` contiene la consola y el modo de salida gráfica `--paint`. La interfaz en `navegador.py` consume estas instrucciones, admite imágenes PNG del mismo origen y limita los envíos POST al mismo origen HTTPS.
+- `vm/web.rs` construye el árbol HTML, carga hojas de estilo internas y externas y genera una vista de texto y un árbol visual. Los módulos `vm/css_*.rs` resuelven selectores, colores, unidades y propiedades de caja. El soporte para CSS y SVG es parcial. Las consultas de medios se evalúan al cargar la página.
+- `vm/js.rs`, `vm/js_syntax.rs` y `vm/js_runtime.rs` implementan el intérprete, objetos, funciones, temporizadores, algunos eventos y mutaciones del DOM. Faltan partes de ECMAScript, de las API del navegador y la carga de scripts externos. Se procesan hasta 32 scripts internos de 128 KiB cada uno con un máximo conjunto de 512 KiB.
+- `test/engine.rs` expone la consola y los modos `--paint-static` y `--paint`. `desktop_layout.py` mide las fuentes nativas y dispone bloques, texto, tablas, filas flexibles, enlaces, imágenes y formularios. Al cambiar el ancho recalcula posiciones y conserva la entrada del usuario. Aún faltan la disposición completa de flex y tablas, grid y el posicionamiento avanzado.
+- `navegador.py` limita los envíos POST al mismo origen HTTPS. Las imágenes de otros orígenes se solicitan por HTTPS sin las cookies de la sesión. Tk muestra PNG. Si está instalado Pillow, el navegador también admite JPEG, GIF y WebP estáticos y mejora el reescalado.
 - `vm/android.rs`, `vm/web17.rs`, `bridge/` y `framework/webkit/` corresponden a la integración Android. La ventana de escritorio es independiente de la VM Android, que requiere recursos adicionales.
 - `test/engine.workflow.yml` es una plantilla inactiva de GitHub Actions. Las comprobaciones con cargo check para macOS Intel y Apple Silicon, Linux x86-64 y FreeBSD x86-64 validan el código Rust. La ejecución gráfica nativa en esos sistemas sigue pendiente.

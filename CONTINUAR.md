@@ -75,6 +75,16 @@ foreach ($platform in @('x86_64-unknown-linux-gnu','aarch64-apple-darwin','x86_6
 
 ## Punto de partida y orden de trabajo
 
+Última comprobación con el motor de `594945d` en Windows. Pasaron 61 pruebas de Rust, se omitieron dos de red y pasó `.\navegador.ps1 -Prueba`. También pasó `cargo check` en los cuatro destinos anteriores. Solo se ejecutó la interfaz nativa en Windows.
+
+| Prueba | Resultado que debes intentar reproducir |
+| --- | --- |
+| Portada en vivo y `target/own-home.html` | HTTP 200 en vivo, 13 enlaces y 7/10 scripts. Fallan los números 2, 7 y 8 con `value is not callable`. Empieza por el 2. |
+| Envío real desde el campo de búsqueda | Redirección a la pantalla de consentimiento, con 3 botones y 1 selector de idioma. La elección queda pendiente. |
+| `search-test.html`, `fresh.html` y `latest.html` dentro de `target` | Cada una procesa 5/5 scripts con cero enlaces y sin navegación solicitada. Aún no se ven resultados. |
+
+El motor ya incluye `querySelector`, `querySelectorAll`, colecciones DOM, eventos de carga, temporizadores y una versión parcial de `JSON.parse`. Para localizar el fallo de la portada busca el texto `value is not callable` en `vm/js_runtime.rs` y revisa cómo se resuelve el receptor y la propiedad antes de invocar la función. Para comparar la búsqueda antes y después de JS, repite el ejemplo de Python con `scripts=False` como último argumento de `Page`. En la muestra `latest` el enlace de redirección de `noscript` desaparece al activar JavaScript. No lo cuentes como resultado.
+
 1. Repite las pruebas para obtener tu línea base. En Windows ya se vio la portada auténtica con logotipo, cabecera, menú SVG, campo centrado, botones con sus etiquetas y pie. Se probó a 1120 y 640 px. Google entregó a ASTEROID una variante clásica con tablas. Respeta las medidas y el CSS que realmente llegan. Distingue la barra de ASTEROID del contenido web.
 2. En la última prueba de sesión la consulta llegó a `consent.google.com`. Los controles de aceptar y rechazar se veían. No se tomó ninguna decisión. Las muestras locales de la respuesta de búsqueda completaban 5/5 scripts y seguían sin resultados verificados. El número de scripts de la portada es distinto. El contador solo indica que no escapó un error del programa. Los scripts pueden capturar fallos internamente.
 3. Trabaja en un fallo reproducible por vez. Empieza por el primer error de la portada en `p.script_log`. Identifica la operación o API que falta. Si necesitas diagnóstico añade una traza local opcional que muestre índice de script, tipo de operación y nombre de API, sin valores de sesión ni código ajeno. Escribe una prueba mínima original que falle, implementa la operación de forma general y comprueba que la prueba pasa. Vuelve a ejecutar todas las muestras. No subas límites del intérprete indiscriminadamente ni silencies errores.
