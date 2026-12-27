@@ -180,6 +180,7 @@ fn paint(page: web::Page) {
         page.background.unwrap_or(0xffffff) & 0xffffff,
         hex(&page.text)
     );
+    println!("scripts\t{}\t{}",page.scripts.0,page.scripts.1);
     for r in page.runs {
         println!(
             "run\t{}\t{}\t{:06x}\t{}\t{}\t{}\t{}\t{}",

@@ -6,6 +6,7 @@ use crate::gui::TextRun;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Page {
+    pub scripts: (usize,usize),
     pub forms: Vec<GetForm>,
     pub widgets: Vec<Widget>,
     pub centered: Vec<usize>,
@@ -698,7 +699,7 @@ impl Builder {
         }
     }
 
-    fn finish(mut self, title: String) -> Page {
+    fn finish(mut self, title: String, scripts: (usize,usize)) -> Page {
         let raw = self.text;
         let chars: Vec<char> = raw.chars().collect();
         let start = chars.iter().take_while(|c| c.is_ascii_whitespace()).count();
@@ -731,7 +732,7 @@ impl Builder {
             .collect();
         for w in &mut self.widgets { w.start = shift(w.start); }
         let centered = self.centered.into_iter().map(shift).collect();
-        Page { title, text: trimmed, runs, links, forms: self.forms, widgets: self.widgets,
+        Page { scripts, title, text: trimmed, runs, links, forms: self.forms, widgets: self.widgets,
             centered, background: self.background }
     }
 }
@@ -819,6 +820,7 @@ fn render_node<'a>(
                     }
                 }
                 "li" => {
+                    builder.newline();
                     builder.push("- ", &style);
                     for child in &el.children {
                         render_node(child, path, builder, &style, rules, base, density);
@@ -1032,18 +1034,18 @@ pub(crate) fn render_html(html: &str, base: &str, _width: i32, density: f32) -> 
 pub(crate) fn render_with_scripts(html: &str, base: &str, density: f32, enabled: bool) -> Page {
     let mut root = Node::Element(parse_document(html));
     let mut title = find_tag_text(&root, "title").unwrap_or_default();
-    if enabled { js::run(&mut root, &mut title); }
+    let scripts = if enabled { js::run(&mut root, &mut title) } else { (0,0) };
     let mut css = Vec::new();
     collect_css(&root, &mut css);
     let rules = parse_stylesheet(&css.join("\n"));
     let mut builder = Builder::new();
     render_node(&root, &mut Vec::new(), &mut builder, &Style::default(), &rules, base, density);
-    builder.finish(title)
+    builder.finish(title, scripts)
 }
 
 pub(crate) fn empty_page(title: &str) -> Page {
     Page {
-        forms: vec![], widgets: vec![], centered: vec![],
+        scripts: (0,0), forms: vec![], widgets: vec![], centered: vec![],
         title: title.to_string(),
         text: String::new(),
         runs: Vec::new(),

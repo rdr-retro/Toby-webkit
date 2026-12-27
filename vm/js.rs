@@ -380,14 +380,13 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn collect(node: &Node, scripts: &mut Vec<String>) {
+fn collect(node: &Node, scripts: &mut Vec<String>, budget: &mut usize, total: &mut usize) {
     let Node::Element(el) = node else { return };
     if matches!(el.tag.as_str(), "template" | "noscript") {
         return;
     }
     if el.tag == "script"
         && el.attr("src").is_none()
-        && scripts.len() < 32
         && matches!(
             el.attr("type")
                 .unwrap_or("")
@@ -398,13 +397,15 @@ fn collect(node: &Node, scripts: &mut Vec<String>) {
         )
     {
         if let [Node::Text(src)] = &el.children[..] {
-            if src.len() <= 32768 {
+            *total += 1;
+            if scripts.len() < 32 && src.len() <= 131072 && src.len() <= *budget {
+                *budget -= src.len();
                 scripts.push(src.clone());
             }
         }
     }
     for child in &el.children {
-        collect(child, scripts);
+        collect(child, scripts, budget, total);
     }
 }
 
@@ -416,9 +417,10 @@ fn find<'a>(node: &'a mut Node, id: &str) -> Option<&'a mut Element> {
     el.children.iter_mut().find_map(|child| find(child, id))
 }
 
-pub(super) fn run(root: &mut Node, title: &mut String) {
+pub(super) fn run(root: &mut Node, title: &mut String) -> (usize, usize) {
     let mut scripts = Vec::new();
-    collect(root, &mut scripts);
+    let (mut parsed, mut total, mut budget) = (0, 0, 524288);
+    collect(root, &mut scripts, &mut budget, &mut total);
     let mut remaining = 128;
     for src in scripts {
         let mut parser = Parser {
@@ -431,10 +433,11 @@ pub(super) fn run(root: &mut Node, title: &mut String) {
         let Some(writes) = parser.program() else {
             continue;
         };
+        if writes.len() > remaining {
+            break;
+        }
+        parsed += 1;
         for (target, value) in writes {
-            if remaining == 0 {
-                return;
-            }
             remaining -= 1;
             match target {
                 Target::Title => *title = value,
@@ -459,6 +462,7 @@ pub(super) fn run(root: &mut Node, title: &mut String) {
             }
         }
     }
+    (parsed, total)
 }
 
 #[test]
@@ -495,4 +499,15 @@ fn deferred_functions_and_budget() {
     assert!(super::render_with_scripts(recursive, "", 1., true)
         .title
         .is_empty());
+}
+
+#[test]
+fn script_budget_counts_skipped_programs() {
+    let source = format!(
+        "<script>/*{}*/document.title='large';</script>",
+        "a".repeat(90000)
+    );
+    let page = super::render_with_scripts(&source.repeat(7), "", 1., true);
+    assert_eq!(page.title, "large");
+    assert_eq!(page.scripts, (5, 7));
 }

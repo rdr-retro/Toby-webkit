@@ -56,6 +56,8 @@ class Page:
             kind, *p = line.split("\t")
             if kind == "page":
                 self.title, self.bg, self.text = decode(p[0]), "#" + p[1], decode(p[2])
+            elif kind == "scripts":
+                self.scripts = "/".join(p)
             elif kind == "run":
                 self.runs.append((int(p[0]), int(p[1]), *p[2:]))
             elif kind == "form":
@@ -274,7 +276,7 @@ class Browser:
     def hover(self, url):
         self.view.config(cursor="hand2" if url else "arrow")
         if self.job is None:
-            self.status.set(url[:140] or f"HTTP {self.page.status}   ·   {len(self.page.links)} enlaces   ·   Motor ASTEROID")
+            self.status.set(url[:140] or f"HTTP {self.page.status}   ·   {len(self.page.links)} enlaces   ·   JS interno {self.page.scripts}   ·   Motor ASTEROID")
 
     def control(self, widget, text):
         kind, i, name, value = widget
@@ -314,6 +316,7 @@ def self_test(browser):
     page = Page(html, "200", "https://example.org/", "text/html")
     browser.draw(page)
     browser.root.update_idletasks()
+    assert page.scripts == "1/1"
     assert "Answer 42" in browser.view.get("1.0", "end")
     browser.inputs[0, "q"].insert(0, "a & b")
     sent = []
