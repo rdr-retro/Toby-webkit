@@ -1,8 +1,12 @@
 # Toby nav
 
 Aplicación Android con barra de direcciones, búsqueda, historial y recarga.
-El paquete sigue siendo `es.raul.asteroid.navegador`. Requiere Android 14
-(API 34) o posterior y declara la API 37 como destino.
+El paquete sigue siendo `es.raul.asteroid.navegador`. Requiere Android 11
+(API 30) o posterior y declara la API 37 como destino.
+
+El mismo APK sirve para ARM de 32 bits (`armeabi-v7a`) y ARM de 64 bits
+(`arm64-v8a`). El código de la app se compila a DEX sin bibliotecas nativas.
+En Android se necesita un proveedor de WebView habilitado en el dispositivo.
 
 ## Compilar
 

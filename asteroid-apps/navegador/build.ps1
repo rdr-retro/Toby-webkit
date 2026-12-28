@@ -22,7 +22,7 @@ try {
     $sources = (Get-ChildItem "$PSScriptRoot/src","$tmp/gen" -Filter '*.java' -Recurse).FullName
     Invoke-BuildTool javac (@('-encoding','UTF-8','-source','17','-target','17','-classpath',$jar,'-d',"$tmp/cls") + $sources)
     $classes = (Get-ChildItem "$tmp/cls" -Filter '*.class' -Recurse).FullName
-    Invoke-BuildTool java (@('-cp',"$bt/lib/d8.jar",'com.android.tools.r8.D8','--release','--min-api','34','--lib',$jar,'--output',"$tmp/dex") + $classes)
+    Invoke-BuildTool java (@('-cp',"$bt/lib/d8.jar",'com.android.tools.r8.D8','--release','--min-api','30','--lib',$jar,'--output',"$tmp/dex") + $classes)
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::Open("$tmp/app.apk",'Update')
     try {

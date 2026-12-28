@@ -20,7 +20,7 @@ mkdir -p "$W"/{gen,cls,dex} "$(dirname "$OUT")"
 "$BT/aapt2" link -o "$W/app.apk" -I "$JAR" --manifest AndroidManifest.xml --java "$W/gen" "$W/res.zip"
 find src "$W/gen" -name '*.java' -print0 | xargs -0 javac -encoding UTF-8 -nowarn -Xlint:-options -source 17 -target 17 \
     -classpath "$JAR" -d "$W/cls"
-"$BT/d8" --release --min-api 34 --lib "$JAR" --output "$W/dex" $(find "$W/cls" -name '*.class')
+"$BT/d8" --release --min-api 30 --lib "$JAR" --output "$W/dex" $(find "$W/cls" -name '*.class')
 (cd "$W/dex" && zip -q -0 "$W/app.apk" classes.dex)
 "$BT/zipalign" -f -p 4 "$W/app.apk" "$W/lista.apk"
 KEY=${DEBUG_KEYSTORE:-$HOME/.android/debug.keystore}
