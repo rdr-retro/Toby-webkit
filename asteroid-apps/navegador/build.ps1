@@ -1,5 +1,6 @@
 param(
     [string]$Sdk = $(if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } elseif ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "$env:LOCALAPPDATA\Android\Sdk" }),
+    [string]$Ndk = $env:ANDROID_NDK_HOME,
     [string]$KeyStore = "$HOME\.android\debug.keystore"
 )
 $ErrorActionPreference = 'Stop'
@@ -17,6 +18,21 @@ $out = [IO.Path]::GetFullPath("$PSScriptRoot/../../target/toby-nav")
 $tmp = Join-Path $out ([guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path "$tmp/gen","$tmp/cls","$tmp/dex" -Force | Out-Null
 try {
+    if (!$Ndk) {
+        $Ndk = (Get-ChildItem "$Sdk/ndk" -Directory | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1).FullName
+    }
+    $clang = "$Ndk/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe"
+    if (!(Test-Path $clang)) { throw 'Android NDK not found. Specify -Ndk.' }
+    $native = [IO.Path]::GetFullPath("$out/../toby-native")
+    $targets = @{ 'arm64-v8a' = 'aarch64-linux-android'; 'armeabi-v7a' = 'armv7-linux-androideabi' }
+    $oldFlags = $env:CARGO_ENCODED_RUSTFLAGS
+    try {
+        foreach ($arch in $targets.Values) {
+            $abi = $arch.Replace('armv7-', 'armv7a-')
+            $env:CARGO_ENCODED_RUSTFLAGS = @('-C',"linker=$clang",'-C','linker-flavor=gcc','-C',"link-arg=--target=${abi}30",'-C','link-arg=-Wl,-z,max-page-size=16384') -join [char]31
+            Invoke-BuildTool cargo @('build','--manifest-path',"$PSScriptRoot/native/Cargo.toml",'--release','--locked','--target',$arch,'--target-dir',$native)
+        }
+    } finally { $env:CARGO_ENCODED_RUSTFLAGS = $oldFlags }
     Invoke-BuildTool "$bt/aapt2.exe" @('compile','--no-crunch','--dir',"$PSScriptRoot/res",'-o',"$tmp/res.zip")
     Invoke-BuildTool "$bt/aapt2.exe" @('link','-o',"$tmp/app.apk",'-I',$jar,'--manifest',"$PSScriptRoot/AndroidManifest.xml",'--java',"$tmp/gen","$tmp/res.zip")
     $sources = (Get-ChildItem "$PSScriptRoot/src","$tmp/gen" -Filter '*.java' -Recurse).FullName
@@ -27,6 +43,10 @@ try {
     $zip = [IO.Compression.ZipFile]::Open("$tmp/app.apk",'Update')
     try {
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,"$tmp/dex/classes.dex",'classes.dex',[IO.Compression.CompressionLevel]::NoCompression)
+        foreach ($abi in $targets.Keys) {
+            $so = "$native/$($targets[$abi])/release/libtoby.so"
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$so,"lib/$abi/libtoby.so",[IO.Compression.CompressionLevel]::Optimal)
+        }
     } finally { $zip.Dispose() }
     Invoke-BuildTool "$bt/zipalign.exe" @('-f','4',"$tmp/app.apk","$tmp/aligned.apk")
     if (!(Test-Path $KeyStore)) {

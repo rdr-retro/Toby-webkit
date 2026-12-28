@@ -4,4 +4,5 @@
     <string name="address">Buscar o escribir una dirección</string>
     <string name="back">Atrás</string>
     <string name="reload">Recargar</string>
+    <string name="home">Inicio</string>
 </resources>

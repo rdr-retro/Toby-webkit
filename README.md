@@ -9,7 +9,7 @@ Para retomar el desarrollo desde otra sesión, utiliza el [prompt de continuaci�
 ## Toby nav para Android y Asteroid
 
 [Fuentes, recursos y compilación del APK](asteroid-apps/navegador/README.md).
-La aplicación usa el WebView que proporciona el entorno donde se ejecuta.
+Toby nav 1.2 para Android incluye el motor ASTEROID en Rust para ARM y ARM64.
 
 ## Abrir el navegador de escritorio
 
