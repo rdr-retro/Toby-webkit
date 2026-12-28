@@ -6,7 +6,12 @@ ASTEROID interpreta HTML, CSS y un subconjunto de JavaScript en Rust. La interfa
 
 Para retomar el desarrollo desde otra sesión, utiliza el [prompt de continuación](CONTINUAR.md).
 
-## Abrir el navegador
+## Toby nav para Android y Asteroid
+
+[Fuentes, recursos y compilación del APK](asteroid-apps/navegador/README.md).
+La aplicación usa el WebView que proporciona el entorno donde se ejecuta.
+
+## Abrir el navegador de escritorio
 
 Se necesitan Rust estable con Cargo, curl y Python 3.9 o posterior con Tk 8.6. En Linux o Unix la instalación de Python puede requerir el paquete de Tk por separado. Ejecuta estos comandos desde el repositorio.
 
