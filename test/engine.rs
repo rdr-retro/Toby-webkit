@@ -260,6 +260,7 @@ fn paint(page: web::Page) {
                 value,
                 view,
                 polygons,
+                media,
             } => {
                 let g = &s.layout;
                 let list = |values: &[f32]| {
@@ -335,11 +336,11 @@ fn paint(page: web::Page) {
                 ]);
                 let shadow_color = g.shadow.map_or(0, |sh| sh.3);
                 let bg_image = hex(&g.bg_image);
-                println!("box\t{depth}\t{}\t{:?}\t{:?}\t{:?}\t{}\t{flags}\t{:08x}\t{:08x}\t{:08x}\t{:08x}\t{}\t{}\t{dims}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{paths}\t{extra}\t{shadow_color:08x}\t{bg_image}",
+                println!("box\t{depth}\t{}\t{:?}\t{:?}\t{:?}\t{}\t{flags}\t{:08x}\t{:08x}\t{:08x}\t{:08x}\t{}\t{}\t{dims}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{paths}\t{extra}\t{shadow_color:08x}\t{bg_image}\t{}",
                     hex(&tag),s.display,s.float,s.align,s.size,s.color,s.background.unwrap_or(0),
                     s.border_color,g.fill.unwrap_or(s.color),list(&s.margin),list(&s.padding),
                     g.justify,g.items,g.valign,hex(&url),hex(&label),hex(&kind),
-                    form.map_or(-1,|i|i as i64),hex(&name),hex(&value),list(&view));
+                    form.map_or(-1,|i|i as i64),hex(&name),hex(&value),list(&view),hex(&media));
             }
         }
     }

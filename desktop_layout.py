@@ -49,6 +49,7 @@ class Node:
             self.translate = self.translate_pct = (0, 0)
             self.wrap, self.min_pct = False, -99999
             self.bg_image = ""
+            self.media = ""
             return
         self.tag = decode(p[1])
         self.display, self.flt, self.align = p[2:5]
@@ -82,6 +83,9 @@ class Node:
         self.min_pct = rest[25] if len(rest) > 25 else -99999
         self.shadow_color = p[26] if len(p) > 26 else "00000000"
         self.bg_image = decode(p[27]) if len(p) > 27 and p[27] else ""
+        # <video>/<audio> source (poster stays in url, flags in kind,
+        # declared duration in value, blocked reason in name).
+        self.media = decode(p[28]) if len(p) > 28 and p[28] else ""
 
     @property
     def block(self):
@@ -221,6 +225,8 @@ class Layout:
             photo = self.photo(n) if n.tag in ("img", "video") else None
             if photo:
                 iw, ih = photo.width(), photo.height()
+            elif n.tag == "video":
+                iw, ih = 320, 180
             elif n.tag == "svg":
                 iw, ih = n.view[2:]
             else:
@@ -739,11 +745,6 @@ class Painter(Layout):
                 if abs(image.width()-box.cw) > 1 or abs(image.height()-box.ch) > 1:
                     image = self.resize(type("N", (), {"url": url})(), image, round(box.cw), round(box.ch))
                 c.create_image(x+box.cw/2, y+box.ch/2, image=image, tags="image")
-                if n.tag == "video":
-                    r = 34
-                    cx, cy = x+box.cw/2, y+box.ch/2
-                    c.create_oval(cx-r, cy-r, cx+r, cy+r, fill="#000000", outline="#ffffff", width=2)
-                    c.create_text(cx+3, cy, text="\u25b6", fill="#ffffff", font=("sans-serif", 26))
         if control and not (is_button(n) and box.children):
             self.control(n, left, top, w, h, fg, bg, backdrop, outline)
         elif n.tag == "svg":
@@ -791,14 +792,14 @@ class Painter(Layout):
                 for colour, shapes in groups:
                     for sh in shapes:
                         c.create_polygon(sh, fill=colour, outline="", tags="svg")
-        elif n.tag in ("img", "video"):
+        elif n.tag == "video":
+            self.paint_video(n, x, y, box)
+        elif n.tag == "img":
             image = self.photo(n)
             if image and box.cw > 0 and box.ch > 0:
                 if abs(image.width()-box.cw) > 1 or abs(image.height()-box.ch) > 1:
                     image = self.resize(n, image, round(box.cw), round(box.ch))
                 if n.radius >= 1:
-                    # border-radius clips the image itself (round
-                    # avatars, rounded thumbnails), like a browser.
                     try:
                         from PIL import Image, ImageDraw, ImageTk
                         w, h = round(box.cw), round(box.ch)
@@ -822,11 +823,6 @@ class Painter(Layout):
                     except Exception:
                         pass
                 c.create_image(x+box.cw/2, y+box.ch/2, image=image, tags="image")
-                if n.tag == "video":
-                    r = 34
-                    cx, cy = x+box.cw/2, y+box.ch/2
-                    c.create_oval(cx-r, cy-r, cx+r, cy+r, fill="#000000", outline="#ffffff", width=2)
-                    c.create_text(cx+3, cy, text="\u25b6", fill="#ffffff", font=("sans-serif", 26))
             elif n.label:
                 c.create_text(x+box.cw/2, y+box.ch/2, text=n.label, font=self.font(n), fill=fg)
         elif n.tag == "li":
@@ -838,6 +834,86 @@ class Painter(Layout):
             self.paint(child, x, y, bg, dest)
         if n.tag == "a" and n.url and w and h:
             self.browser.links.append((left, top, left+w, top+h, n.url))
+
+    def paint_video(self, n, x, y, box):
+        """Native controls over the real frame (or poster).
+
+        Play/pause, a seekable progress bar and elapsed/total time
+        are drawn by the host, like a browser's built-in controls.
+        When the page gave no playable source, the exact blocked
+        reason the engine recorded is shown over the poster instead
+        of pretending the video can play.
+        """
+        from video_player import fmt_time
+        c = self.canvas
+        w, h = max(1, round(box.cw)), max(1, round(box.ch))
+        c.create_rectangle(x, y, x + w, y + h, fill="#000000", outline="")
+        player = self.browser.player_for(n) if getattr(n, "media", "") else None
+        image_item = None
+        poster = self.photo(n)
+        if poster is not None:
+            if abs(poster.width() - w) > 1 or abs(poster.height() - h) > 1:
+                poster = self.resize(n, poster, w, h)
+            image_item = c.create_image(x + w / 2, y + h / 2, image=poster, tags="image")
+        flags = n.kind.split()
+        duration = None
+        try:
+            duration = float(n.value) if n.value else None
+        except ValueError:
+            duration = None
+        if player is not None and player.duration:
+            duration = player.duration
+        blocked = n.name if not getattr(n, "media", "") else ""
+        if player is not None and player.error:
+            blocked = player.error
+        bar_h = 38 if "controls" in flags or blocked else 0
+        view = {"player": player, "image": image_item, "x": x, "y": y,
+                "w": w, "h": h, "bar_h": bar_h, "duration": duration,
+                "frame_at": -1.0, "photo": None}
+        if blocked:
+            msg_y = y + h - bar_h - 30
+            c.create_rectangle(x, msg_y, x + w, y + h - bar_h,
+                               fill="#000000", outline="")
+            c.create_text(x + 12, msg_y + 15, text=blocked[:110],
+                          fill="#ffffff", anchor="w",
+                          font=("sans-serif", 12), tags="video-blocked")
+            # Big centre play affordance, as on the site; clicking
+            # it cannot play (no source) and the reason stays shown.
+            cx, cy, r = x + w / 2, y + (h - bar_h) / 2, 34
+            c.create_rectangle(cx - 52, cy - r, cx + 52, cy + r,
+                               fill="#ff0000", outline="", tags="video-play")
+            c.create_text(cx + 3, cy, text="\u25b6", fill="#ffffff",
+                          font=("sans-serif", 26), tags="video-play")
+        if bar_h:
+            by = y + h - bar_h
+            c.create_rectangle(x, by, x + w, y + h, fill="#000000", outline="")
+            play_item = c.create_text(
+                x + 24, by + bar_h / 2,
+                text="\u275a\u275a" if player is not None and player.playing else "\u25b6",
+                fill="#ffffff", font=("sans-serif", 15), tags="video-toggle")
+            track_x1, track_x2 = x + 52, x + w - 118
+            track_y = by + bar_h / 2
+            c.create_rectangle(track_x1, track_y - 2, track_x2, track_y + 2,
+                               fill="#606060", outline="")
+            progress_item = c.create_rectangle(
+                track_x1, track_y - 2, track_x1, track_y + 2,
+                fill="#ff0000", outline="")
+            time_item = c.create_text(
+                x + w - 10, by + bar_h / 2,
+                text=f"{fmt_time(player.position if player else 0)} / {fmt_time(duration)}",
+                fill="#ffffff", anchor="e", font=("sans-serif", 12),
+                tags="video-time")
+            view.update(play=play_item, progress=progress_item, time=time_item,
+                        track=(track_x1, track_x2, track_y))
+            self.browser.video_hits.append((x, by, x + 48, y + h, "toggle", view))
+            self.browser.video_hits.append(
+                (track_x1, by, track_x2, y + h, "seek", view))
+        self.browser.video_hits.append((x, y, x + w, y + h - bar_h, "toggle", view))
+        self.browser.video_views.append(view)
+        if player is not None and "autoplay" in flags and "muted" in flags \
+                and not player.playing and player.frame is None and not player.ended:
+            player.play(size=(w, h - bar_h))
+        self.browser.refresh_video(view)
 
     def resize(self, n, image, w, h):
         key = (n.url, w, h)

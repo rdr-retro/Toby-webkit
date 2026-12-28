@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import ttk
 from desktop_layout import Painter, Tree, decode
+from video_player import VideoPlayer, fmt_time
 import toolbar
 from urllib.parse import urlsplit, urljoin, urlencode, parse_qs
 
@@ -263,6 +264,9 @@ class Browser:
         self.link_items = {}
         self.font_cache = {}
         self.page = None
+        self.video_players = {}
+        self.video_views = []
+        self.video_hits = []
         self.image_queue = queue.Queue()
         self.stage_queue = queue.Queue()
         self.links = []
@@ -289,6 +293,7 @@ class Browser:
         self.canvas.bind_all("<Button-4>", lambda e: self.canvas.yview_scroll(-1, "units"))
         self.canvas.bind_all("<Button-5>", lambda e: self.canvas.yview_scroll(1, "units"))
         self.root.after(100, self._drain_images)
+        self.root.after(100, self._tick_videos)
 
     def _scrollbar(self, first, last):
         if float(first) <= 0 and float(last) >= 1:
@@ -296,6 +301,78 @@ class Browser:
         elif not self.scroll.winfo_manager():
             self.scroll.pack(before=self.canvas, side="right", fill="y")
         self.scroll.set(first, last)
+
+    def player_for(self, node):
+        """One decoder per media source, kept across reflows."""
+        src = node.media
+        player = self.video_players.get(src)
+        if player is None:
+            flags = node.kind.split()
+            try:
+                hint = float(node.value) if node.value else None
+            except ValueError:
+                hint = None
+            player = VideoPlayer(src, duration_hint=hint,
+                                 muted="muted" in flags, loop="loop" in flags)
+            self.video_players[src] = player
+        return player
+
+    def refresh_video(self, view):
+        """Paint the player's latest real frame and clock."""
+        player = view["player"]
+        if player is None:
+            return
+        if player.duration:
+            view["duration"] = player.duration
+        frame = player.frame
+        if frame is not None and view["frame_at"] != player.frame_at:
+            view["frame_at"] = player.frame_at
+            try:
+                from PIL import Image, ImageTk
+                fw, fh, data = frame
+                img = Image.frombytes("RGB", (fw, fh), data)
+                if (fw, fh) != (view["w"], view["h"] - view["bar_h"]):
+                    img = img.resize((view["w"], max(1, view["h"] - view["bar_h"])),
+                                     Image.Resampling.BILINEAR)
+                photo = ImageTk.PhotoImage(img, master=self.canvas)
+                view["photo"] = photo
+                if view["image"] is None:
+                    view["image"] = self.canvas.create_image(
+                        view["x"] + view["w"] / 2,
+                        view["y"] + (view["h"] - view["bar_h"]) / 2,
+                        image=photo, tags="image")
+                else:
+                    self.canvas.itemconfigure(view["image"], image=photo)
+                    self.canvas.coords(
+                        view["image"], view["x"] + view["w"] / 2,
+                        view["y"] + (view["h"] - view["bar_h"]) / 2)
+            except Exception:
+                pass
+        if view.get("time") is not None:
+            self.canvas.itemconfigure(
+                view["time"],
+                text=f"{fmt_time(player.position)} / {fmt_time(view['duration'])}")
+            self.canvas.itemconfigure(
+                view["play"], text="\u275a\u275a" if player.playing else "\u25b6")
+            track_x1, track_x2, track_y = view["track"]
+            frac = player.position / view["duration"] if view["duration"] else 0
+            self.canvas.coords(view["progress"], track_x1, track_y - 2,
+                               track_x1 + max(0.0, min(1.0, frac)) * (track_x2 - track_x1),
+                               track_y + 2)
+
+    def _tick_videos(self):
+        for view in list(self.video_views):
+            self.refresh_video(view)
+        self.root.after(100, self._tick_videos)
+
+    def _video_at(self, event):
+        if event is None:
+            return None
+        x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        for x1, y1, x2, y2, action, view in self.video_hits:
+            if x1 <= x < x2 and y1 <= y < y2:
+                return action, view, x
+        return None
 
     def _link_at(self, event):
         if event is not None:
@@ -313,6 +390,19 @@ class Browser:
             self.hover(url)
 
     def _follow(self, event):
+        hit = self._video_at(event)
+        if hit is not None:
+            action, view, x = hit
+            player = view["player"]
+            if player is not None:
+                size = (view["w"], max(1, view["h"] - view["bar_h"]))
+                if action == "seek" and view["duration"]:
+                    track_x1, track_x2, _ = view["track"]
+                    player.seek((x - track_x1) / max(1, track_x2 - track_x1), size=size)
+                else:
+                    player.toggle(size=size)
+                self.refresh_video(view)
+            return
         url = self._link_at(event)
         if url and valid(url):
             self.go(url)
@@ -458,6 +548,8 @@ class Browser:
         self.buttons = []
         self.link_items = {}
         self.links = []
+        self.video_views = []
+        self.video_hits = []
 
     def draw(self, page, keep=False):
         self.page = page
@@ -545,8 +637,16 @@ def self_test(browser):
     got = {}
     fetch_images(leaf, browser.jar, lambda src, raw: got.__setitem__(src, raw))
     assert list(got.values())[0].startswith(b"\x89PNG"), got
+    video_page = Page(
+        b"<video controls poster='/p.jpg' src='/v.mp4'></video>",
+        "200", "https://example.org/watch", "text/html")
+    videos = [n for n in video_page.tree.root.children
+              if getattr(n, "tag", "") == "video"]
+    assert videos and videos[0].media == "https://example.org/v.mp4", videos
+    assert videos[0].url == "https://example.org/p.jpg"
+    assert "controls" in videos[0].kind.split()
     visual_test(browser)
-    print("OK: JS, widgets, GET, POST, links, location, session, layout, SVG")
+    print("OK: JS, widgets, GET, POST, links, location, session, layout, SVG, video")
 
 
 def visual_test(browser):
