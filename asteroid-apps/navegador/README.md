@@ -77,3 +77,13 @@ introducir datos privados.
 
 Código de ASTEROID, copyright 2026 Raúl Díaz Gutiérrez y colaboradores.
 Licencia [GPL-3.0-only](LICENSE).
+
+## En Asteroid
+
+Toby nav es el navegador por defecto de Asteroid: los intent VIEW
+http/https se resuelven a él antes que a cualquier otra app
+(`BROWSER_PACKAGE` en la VM). Dentro de Asteroid el motor lo sirve la
+propia VM en Rust por HLE (`Engine.render` en `crates/vm/src/jni.rs`,
+mismo motor que este repositorio), sin libtoby.so en el APK del
+sistema y sin WebView de Android 17: el navegador anterior quedó
+sustituido por esta app.
