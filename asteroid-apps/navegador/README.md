@@ -45,9 +45,11 @@ firma. No publiques tu almacén de claves.
 - `native/lib.rs` integra el motor de `vm/web.rs` en `libtoby.so` y
   convierte los índices del texto a UTF-16 para la interfaz de Android.
   `inicio.html` se incluye en la biblioteca con `include_str!`.
-- `Engine.java` proporciona transporte de red con HttpURLConnection.
-  `WebActivity.java` dibuja el texto con estilos y enlaces, y mantiene el
-  historial. La búsqueda de la barra utiliza la versión HTML de DuckDuckGo.
+- `Engine.java` proporciona transporte de red con HttpURLConnection
+  (UA Chrome móvil, idioma es-ES, cookies de sesión).
+  `PageView.java` pinta el árbol visual del motor (layout de flujo/flex,
+  imágenes, SVG y controles) y `WebActivity.java` mantiene el historial.
+  La búsqueda de la barra utiliza la versión HTML de DuckDuckGo.
 - `toby.ico` es el icono para Windows. La VM de Asteroid para Windows
   usa su propio APK de interfaz porque no ejecuta bibliotecas ARM nativas.
 
@@ -66,10 +68,12 @@ DOM mediante JavaScript y un enlace. No sustituye a la prueba en móvil.
 
 ## Límites
 
-El motor es experimental. La vista Android muestra texto, estilos y enlaces.
-Faltan imágenes en línea, formularios interactivos, vídeo y compatibilidad
-completa con JavaScript. No hay aislamiento por sitio. Utiliza páginas de
-prueba públicas y evita introducir datos privados.
+El motor es experimental. La vista Android pinta el árbol visual completo
+(cajas CSS, imágenes, SVG, formularios y enlaces) igual que el modo
+escritorio/Asteroid, con UA de Chrome móvil y cookies de sesión. Falta
+reproducir vídeo y compatibilidad completa con JavaScript. No hay
+aislamiento por sitio. Utiliza páginas de prueba públicas y evita
+introducir datos privados.
 
 Código de ASTEROID, copyright 2026 Raúl Díaz Gutiérrez y colaboradores.
 Licencia [GPL-3.0-only](LICENSE).

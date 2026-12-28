@@ -2,6 +2,8 @@ package es.raul.asteroid.navegador;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
@@ -33,7 +35,9 @@ public final class WebActivity extends Activity {
     private EditText address;
     private ProgressBar progress;
     private ScrollView scroll;
-    private TextView page;
+    private PageView page;
+    private final java.util.Map<String, Bitmap> images = new java.util.HashMap<>();
+    private final java.util.Set<String> loading = new java.util.HashSet<>();
     private float density;
 
     private int dp(int value) { return Math.round(density * value); }
@@ -80,12 +84,29 @@ public final class WebActivity extends Activity {
         root.addView(progress, new LinearLayout.LayoutParams(-1, dp(3)));
         scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        page = new TextView(this);
-        page.setTextColor(0xff202530);
-        page.setTextSize(16);
-        page.setLineSpacing(dp(2), 1.1f);
-        page.setPadding(dp(18), dp(18), dp(18), dp(24));
-        page.setMovementMethod(LinkMovementMethod.getInstance());
+        page = new PageView(this);
+        page.setListener(new PageView.Listener() {
+            @Override public void onNavigate(String url) { visit(url); }
+            @Override public void onSubmit(String url) { visit(url); }
+            @Override public Bitmap loadImage(String url) {
+                synchronized (images) {
+                    Bitmap cached = images.get(url);
+                    if (cached != null || loading.contains(url)) return cached;
+                    loading.add(url);
+                }
+                new Thread(() -> {
+                    byte[] bytes = Engine.fetchImage(url);
+                    Bitmap bitmap = bytes == null ? null
+                        : BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                    synchronized (images) {
+                        loading.remove(url);
+                        if (bitmap != null) images.put(url, bitmap);
+                    }
+                    if (bitmap != null) runOnUiThread(() -> page.imageReady(url, bitmap));
+                }, "Toby-Img").start();
+                return null;
+            }
+        });
         scroll.addView(page, new ScrollView.LayoutParams(-1, -2));
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
@@ -140,7 +161,6 @@ public final class WebActivity extends Activity {
         address.clearFocus();
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(address.getWindowToken(), 0);
         scroll.setBackgroundColor(Color.WHITE);
-        page.setText("");
         progress.setVisibility(View.VISIBLE);
         int width = (int) (getResources().getDisplayMetrics().widthPixels / density);
         int height = (int) (getResources().getDisplayMetrics().heightPixels / density);
@@ -148,7 +168,6 @@ public final class WebActivity extends Activity {
             try {
                 JSONObject result = new JSONObject(Engine.load(url, width, height));
                 if (result.has("error")) throw new JSONException(result.getString("error"));
-                SpannableString content = styled(result);
                 String actual = result.getString("url");
                 if (actual.length() > 8192) throw new JSONException("Dirección demasiado larga");
                 int bg = result.getInt("background");
@@ -158,43 +177,20 @@ public final class WebActivity extends Activity {
                     history.set(position, actual);
                     if (!address.hasFocus()) address.setText(actual);
                     scroll.setBackgroundColor(bg);
-                    page.setText(content.length() == 0 ? "Sin contenido de texto disponible." : content);
+                    page.setBackgroundColor(bg);
+                    page.setPage(result, width, height);
                     scroll.scrollTo(0, 0);
                 });
             } catch (Exception | LinkageError e) {
                 runOnUiThread(() -> {
                     if (generation != request) return;
                     progress.setVisibility(View.INVISIBLE);
-                    page.setText("No se pudo abrir la página.\n\n" + e.getMessage());
+                    Toast.makeText(WebActivity.this,
+                        "No se pudo abrir la página: " + e.getMessage(),
+                        Toast.LENGTH_LONG).show();
                 });
             }
         });
-    }
-
-    private SpannableString styled(JSONObject result) throws JSONException {
-        SpannableString text = new SpannableString(result.getString("text"));
-        final int mode = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
-        JSONArray runs = result.getJSONArray("runs");
-        for (int i = 0; i < runs.length(); i++) {
-            JSONArray run = runs.getJSONArray(i);
-            int a = run.getInt(0), b = run.getInt(1);
-            if (a >= b) continue;
-            text.setSpan(new ForegroundColorSpan(run.getInt(2)), a, b, mode);
-            text.setSpan(new RelativeSizeSpan((float) run.getDouble(3) / 16f), a, b, mode);
-            if (run.getBoolean(4)) text.setSpan(new StyleSpan(Typeface.BOLD), a, b, mode);
-            if (run.getBoolean(5)) text.setSpan(new UnderlineSpan(), a, b, mode);
-            if (run.getBoolean(6)) text.setSpan(new StrikethroughSpan(), a, b, mode);
-        }
-        JSONArray links = result.getJSONArray("links");
-        for (int i = 0; i < links.length(); i++) {
-            JSONArray link = links.getJSONArray(i);
-            String url = link.getString(2);
-            if (link.getInt(0) >= link.getInt(1)) continue;
-            text.setSpan(new ClickableSpan() {
-                @Override public void onClick(View widget) { visit(url); }
-            }, link.getInt(0), link.getInt(1), mode);
-        }
-        return text;
     }
 
     @Override protected void onNewIntent(Intent intent) {
