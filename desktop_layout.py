@@ -37,6 +37,7 @@ class Node:
             self.auto_l = self.auto_r = self.bold = self.italic = self.pre = False
             self.strike = self.under = self.column = self.border_box = False
             self.minw = self.bw = self.radius = self.items = self.justify = self.valign = 0
+            self.bws = (0, 0, 0, 0)
             self.minh = 0
             self.nowrap = False
             self.position = 0
@@ -81,6 +82,9 @@ class Node:
         self.translate, self.translate_pct = tuple(rest[20:22]), tuple(rest[22:24])
         self.wrap = len(rest) > 24 and rest[24] == 1
         self.min_pct = rest[25] if len(rest) > 25 else -99999
+        # Borde por lado [top, right, bottom, left] si el motor lo
+        # serializa: border-width:12px 0 no estrecha el contenido.
+        self.bws = tuple(rest[26:30]) if len(rest) > 29 else (self.bw,)*4
         self.shadow_color = p[26] if len(p) > 26 else "00000000"
         self.bg_image = decode(p[27]) if len(p) > 27 and p[27] else ""
         # <video>/<audio> source (poster stays in url, flags in kind,
@@ -185,7 +189,7 @@ class Layout:
         if self.boxes > 75000:
             raise ValueError("Demasiadas cajas en una vista")
         mt, mr, mb, ml = n.margin
-        pt, pr, pb, pl = (x + n.bw for x in n.padding)
+        pt, pr, pb, pl = (x + b for x, b in zip(n.padding, n.bws))
         dx, dy = pl + pr, pt + pb
         extent = max(1, available - ml - mr - dx)
         constraint = n.maxw if n.maxp < 0 else available*n.maxp/100
@@ -380,7 +384,7 @@ class Layout:
                             else:
                                 stack.extend(item.children)
                         text = " ".join(parts).strip()
-                    pad = child.padding[1] + child.padding[3] + 2 * child.bw
+                    pad = child.padding[1] + child.padding[3] + child.bws[1] + child.bws[3]
                     mar = child.margin[1] + child.margin[3]
                     return max(child.minw, self.measure(self.font(child), text) + pad + mar)
                 shrinkable = sum(part.w for child, part in zip(children, fragments)
@@ -681,10 +685,10 @@ class Painter(Layout):
                     stroke = blend(n.stroke, bg) if n.bw else ""
                     widget.bind("<FocusIn>", lambda e: c.itemconfigure(outline, outline=stroke, width=n.bw))
                     widget.bind("<FocusOut>", lambda e: c.itemconfigure(outline, outline=stroke, width=n.bw))
-            x += n.padding[3] + n.bw
-            w = max(1, w - n.padding[1] - n.padding[3] - 2*n.bw)
-            y += n.bw + 1
-            h = max(1, h - 2*n.bw - 2)
+            x += n.padding[3] + n.bws[3]
+            w = max(1, w - n.padding[1] - n.padding[3] - n.bws[1] - n.bws[3])
+            y += n.bws[0] + 1
+            h = max(1, h - n.bws[0] - n.bws[2] - 2)
         c.create_window(x, y, width=round(w), height=round(h), window=widget, anchor="nw")
 
     def paint(self, box, x, y, backdrop, link=""):

@@ -223,6 +223,11 @@ fn visuals_json(page: &web::Page) -> Value {
                     g.translate_pct.1,
                     g.wrap as u8 as f32,
                     opt(g.min_pct),
+                    // Borde por lado [top, right, bottom, left].
+                    if s.border_style { s.border_widths[0] } else { 0. },
+                    if s.border_style { s.border_widths[1] } else { 0. },
+                    if s.border_style { s.border_widths[2] } else { 0. },
+                    if s.border_style { s.border_widths[3] } else { 0. },
                 ];
                 out.push(json!([
                     "b",
