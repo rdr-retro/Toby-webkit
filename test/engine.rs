@@ -239,6 +239,19 @@ fn paint(page: web::Page) {
     for cookie in page.effects.cookies {
         println!("cookie\t{}", hex(&cookie));
     }
+    for (mime, bytes) in &page.effects.media_segments {
+        // base64 without a dependency
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+            out.push(T[(b[0] >> 2) as usize] as char);
+            out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+            out.push(if chunk.len() > 1 { T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char } else { '=' });
+            out.push(if chunk.len() > 2 { T[(b[2] & 63) as usize] as char } else { '=' });
+        }
+        println!("mse\t{}\t{}", hex(mime), out);
+    }
     for item in page.visuals {
         match item {
             web::Visual::Text(depth, text) => println!("text\t{depth}\t{}", hex(&text)),

@@ -1,5 +1,6 @@
 """Native desktop host. Rust provides all HTML, CSS and JavaScript processing."""
 import argparse
+import base64
 import time
 from http.cookiejar import Cookie, MozillaCookieJar
 from email.utils import parsedate_to_datetime
@@ -66,6 +67,7 @@ class Page:
         self.widgets, self.images = {}, {}
         self.tree = Tree()
         self.navigation, self.cookies, self.script_log = None, [], []
+        self.mse_segments = []
         mode = "--paint" if scripts else "--paint-static"
         data = subprocess.run([str(ENGINE), mode, url, mime, *map(str, viewport)], input=raw,
                               capture_output=True, check=True, timeout=120, creationflags=FLAGS)
@@ -81,6 +83,8 @@ class Page:
                 self.navigation = decode(p[0])
             elif kind == "cookie":
                 self.cookies.append(decode(p[0]))
+            elif kind == "mse":
+                self.mse_segments.append((decode(p[0]), base64.b64decode(p[1])))
             elif kind == "run":
                 self.runs.append((int(p[0]), int(p[1]), *p[2:]))
             elif kind in ("box", "text", "choice"):
@@ -93,6 +97,25 @@ class Page:
                 self.widgets[int(p[0])] = (p[1], int(p[2]), decode(p[3]), decode(p[4]))
             elif kind == "link":
                 self.links.append((int(p[0]), int(p[1]), decode(p[2])))
+
+        if self.mse_segments:
+            # MediaSource: concatenated segments in append order are a
+            # fragmented MP4/WebM the host decoder can play directly.
+            data = b"".join(b for _mime, b in self.mse_segments)
+            ext = ".webm" if "webm" in self.mse_segments[0][0] else ".mp4"
+            fd, path = tempfile.mkstemp(prefix="asteroid-mse-", suffix=ext)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            self.mse_file = path
+            stack = [self.tree.root]
+            while stack:
+                node = stack.pop()
+                for child in getattr(node, "children", []):
+                    if isinstance(child, str):
+                        continue
+                    if getattr(child, "tag", "") in ("video", "audio") and not child.media:
+                        child.media = path
+                    stack.append(child)
 
     def request(self, index, entries, button):
         post, action, fields = self.forms[index]
