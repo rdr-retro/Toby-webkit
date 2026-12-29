@@ -47,6 +47,7 @@ mod android;
 
 mod chrome;
 mod fonts;
+mod flow;
 mod layout;
 mod paint;
 mod window;

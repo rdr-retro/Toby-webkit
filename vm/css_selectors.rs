@@ -45,12 +45,12 @@ fn tokens(mut s: &str) -> Option<Vec<String>> {
         if out.len() >= 64 {
             return None;
         }
-        if let Some(next) = s.strip_prefix('>') {
+        if s.starts_with(['>', '+', '~']) {
             if need_compound {
                 return None;
             }
-            out.push(">".into());
-            s = next;
+            out.push(s[..1].to_owned());
+            s = &s[1..];
             need_compound = true;
         } else {
             let end = boundary(s, |c| {
@@ -343,7 +343,7 @@ fn compound(
 
 fn specificity(parts: &[String], depth: u8, budget: &mut usize) -> Option<Weight> {
     let mut sum = (0, 0, 0);
-    for s in parts.iter().filter(|s| s.as_str() != ">") {
+    for s in parts.iter().filter(|s| !matches!(s.as_str(), ">" | "+" | "~")) {
         *budget = budget.checked_sub(1)?;
         let (_, w) = compound(s, &[], depth, budget)?;
         sum.0 += w.0;
@@ -367,6 +367,23 @@ fn test(path: &[&Element], parts: &[String], depth: u8, budget: &mut usize) -> O
     }
     if rest.is_empty() {
         return Some(true);
+    }
+    if let op @ ("+" | "~") = rest.last()?.as_str() {
+        // Los hermanos anteriores, del más cercano al más lejano.
+        let [.., parent, el] = path else { return Some(false) };
+        let mut before: Vec<&Element> = Vec::new();
+        for child in &parent.children {
+            if let Node::Element(e) = child {
+                if std::ptr::eq(e, *el) { break; }
+                before.push(e);
+            }
+        }
+        let mut beside = path.to_vec();
+        for e in before.into_iter().rev().take(if op == "+" { 1 } else { usize::MAX }) {
+            *beside.last_mut()? = e;
+            if test(&beside, &rest[..rest.len() - 1], depth, budget)? { return Some(true); }
+        }
+        return Some(false);
     }
     if rest.last()?.as_str() == ">" {
         return test(
@@ -396,6 +413,55 @@ pub(super) fn selectors(input: &str) -> Option<Vec<Vec<String>>> {
             Some(parts)
         })
         .collect()
+}
+
+/// Reglas a mano por lo que exige su última parte: para cada elemento solo se
+/// prueban las que podrían ser suyas.
+pub(super) struct Sheet { rules: Vec<Rule>, by: std::collections::HashMap<(char, String), Vec<u32>>, any: Vec<u32> }
+
+impl Sheet {
+    /// `rules`, ya en orden de prioridad.
+    pub(super) fn new(rules: Vec<Rule>) -> Sheet {
+        let mut sheet = Sheet { rules: Vec::new(), by: Default::default(), any: Vec::new() };
+        for (i, rule) in rules.iter().enumerate() {
+            match rule.selector.last().and_then(|part| key(part)) {
+                Some(k) => sheet.by.entry(k).or_default().push(i as u32),
+                None => sheet.any.push(i as u32),
+            }
+        }
+        sheet.rules = rules;
+        sheet
+    }
+
+    pub(super) fn matching(&self, path: &[&Element]) -> Vec<&Rule> {
+        let Some(el) = path.last() else { return Vec::new() };
+        let mut found = self.any.clone();
+        let mut add = |kind: char, name: &str| if let Some(list) = self.by.get(&(kind, name.to_owned())) { found.extend(list) };
+        add('t', &el.tag);
+        if let Some(id) = el.attr("id") { add('#', id) }
+        for class in el.attr("class").unwrap_or("").split_whitespace() { add('.', class) }
+        found.sort_unstable();
+        found.dedup();
+        found.into_iter().map(|i| &self.rules[i as usize]).filter(|r| matches(path, &r.selector)).collect()
+    }
+}
+
+/// Lo más concreto que pide una parte: un id, una clase o una etiqueta.
+fn key(part: &str) -> Option<(char, String)> {
+    let mut s = part;
+    let mut best: Option<(char, String)> = None;
+    if !s.starts_with(['*', '.', '#', '[', ':']) { best = Some(('t', ident(&mut s)?.to_ascii_lowercase())) }
+    while let Some(c) = s.chars().next() {
+        s = &s[c.len_utf8()..];
+        match c {
+            '#' => return Some(('#', ident(&mut s)?)),
+            '.' => { let name = ident(&mut s)?; if best.as_ref().is_none_or(|b| b.0 == 't') { best = Some(('.', name)) } }
+            '[' => { group(&mut s, ']')?; }
+            '(' => { group(&mut s, ')')?; }
+            _ => {}
+        }
+    }
+    best
 }
 
 pub(super) fn matches(path: &[&Element], selector: &[String]) -> bool {
@@ -451,7 +517,7 @@ fn feature(query: &str, vp: Viewport) -> bool {
     }
 }
 
-fn media(query: &str, vp: Viewport) -> bool {
+pub(super) fn media(query: &str, vp: Viewport) -> bool {
     css_values::split(query, ',').iter().any(|q| {
         let mut q = q.trim();
         let negate = q.starts_with("not ");
@@ -542,14 +608,15 @@ fn rules(mut rest: &str, vp: Viewport, depth: u8, out: &mut Vec<Rule>, budget: &
         rest = &rest[close + 1..];
         if head.starts_with('@') {
             let header = head.to_ascii_lowercase();
-            if header.starts_with("@layer")
+            if header.starts_with("@layer") && !header.contains(',')
+                || header.strip_prefix("@supports").is_some_and(|q| !q.trim_start().starts_with("not"))
                 || header.strip_prefix("@media").is_some_and(|q| media(q, vp))
             {
                 rules(body, vp, depth + 1, out, budget)
             }
             continue;
         }
-        let declarations = parse_decls(body);
+        let declarations = std::sync::Arc::new(parse_decls(body));
         if declarations.is_empty() {
             continue;
         }
@@ -557,17 +624,16 @@ fn rules(mut rest: &str, vp: Viewport, depth: u8, out: &mut Vec<Rule>, budget: &
             if part.len() > 8192 {
                 continue;
             }
+            // Lo que se pinta antes o después de un elemento no es el elemento.
+            if part.contains("::") || part.contains(":before") || part.contains(":after") { continue; }
             let Some(selector) = tokens(part) else {
                 continue;
             };
             let Some(specificity) = specificity(&selector, 0, &mut 2048) else {
                 continue;
             };
-            // Each selector owns a copy of the declaration block in Rule.
-            let cost = body.len()
-                + part.len()
-                + declarations.len() * std::mem::size_of::<(String, String, bool)>();
-            if cost > *budget || out.len() >= 32768 {
+            let cost = part.len() + 64;
+            if cost > *budget || out.len() >= 200_000 {
                 return;
             }
             *budget -= cost;
@@ -643,6 +709,24 @@ mod tests {
         ] {
             assert!(!matches(&path, &tokens(s).unwrap()), "{s}");
         }
+    }
+
+    #[test]
+    fn siblings_and_index() {
+        let mut parent = node("div", &[]);
+        parent.children = vec![
+            Node::Element(node("h2", &[])),
+            Node::Text(" ".into()),
+            Node::Element(node("p", &[("class", "uno")])),
+            Node::Element(node("p", &[("class", "dos md:x")])),
+        ];
+        let at = |i: usize| match &parent.children[i] { Node::Element(e) => e, _ => unreachable!() };
+        let hit = |i: usize, s: &str| matches(&[&parent, at(i)], &tokens(s).unwrap());
+        assert!(hit(2, "h2 + p") && !hit(3, "h2 + p") && hit(3, "h2 ~ p") && hit(3, "div > .uno + .dos") && !hit(0, "p ~ h2"));
+        let sheet = Sheet::new(stylesheet("p{a:1} .dos{b:2} .uno.dos{c:3} .md\\:x{d:4} *{e:5} h2~p:not(.uno){f:6}", (100., 100.)));
+        let mut got: Vec<String> = sheet.matching(&[&parent, at(3)]).iter().map(|r| r.declarations[0].0.clone()).collect();
+        got.sort();
+        assert_eq!(got, ["a", "b", "d", "e", "f"]);
     }
 
     #[test]

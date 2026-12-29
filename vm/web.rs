@@ -1,6 +1,7 @@
 //! Portable WebView DOM, computed styles, visual tree and accessible text.
 #[path = "css_box.rs"]
 mod css_box;
+pub(crate) mod css_grid;
 #[path = "css_selectors.rs"]
 mod css_selectors;
 #[path = "css_values.rs"]
@@ -16,6 +17,7 @@ mod session;
 pub(crate) use session::Session;
 
 use crate::gui::TextRun;
+use std::collections::HashMap;
 
 /// User-Agent de Chrome moderno: escritorio en web, móvil en Asteroid.
 /// Sin esto los sitios sirven HTML clásico/básico a un UA desconocido.
@@ -480,6 +482,12 @@ impl Default for Float {
 pub(crate) struct Style {
     pub(crate) layout: css_box::Geometry,
     pub(crate) viewport: (f32, f32),
+    /// Propiedades `--nombre` vigentes: se heredan y casi nunca cambian.
+    pub(crate) vars: Vars,
+    /// Letra de `<html>`, para las medidas en rem.
+    pub(crate) root: f32,
+    /// Sin `<!doctype html>`: las tablas no heredan la alineación.
+    pub(crate) quirks: bool,
     pub(crate) color: u32,
     pub(crate) size: f32,
     pub(crate) bold: bool,
@@ -507,6 +515,9 @@ impl Default for Style {
         Self {
             layout: Default::default(),
             viewport: (1100., 680.),
+            vars: Vars::default(),
+            root: 16.,
+            quirks: false,
             color: 0xff000000,
             size: 16.0,
             bold: false,
@@ -529,10 +540,12 @@ impl Default for Style {
     }
 }
 
+type Vars = std::sync::Arc<HashMap<String, String>>;
+
 #[derive(Clone, Debug)]
 struct Rule {
     selector: Vec<String>,
-    declarations: Vec<(String, String, bool)>,
+    declarations: std::sync::Arc<Vec<(String, String, bool)>>,
     specificity: (u32, u32, u32),
 }
 
@@ -593,17 +606,54 @@ fn apply_decls(
     style: &mut Style,
     decls: &[(String, String, bool)],
     density: f32,
-    inherited: f32,
+    parent: &Style,
     priority: bool,
 ) {
     for (key, value, important) in decls {
-        if *important == priority {
-            style.property(key, value, density, inherited);
+        if *important != priority || key.starts_with("--") {
+            continue;
+        }
+        let resolved;
+        let mut value = value.as_str();
+        if value.contains("var(") {
+            resolved = resolve_with(value, &|name| style.vars.get(name).map(String::as_str));
+            value = resolved.trim();
+            // Una variable que no existe deja la propiedad como estaba.
+            if value.is_empty() {
+                continue;
+            }
+        }
+        if !style.keyword(key, value, parent) {
+            style.property(key, value, density, parent.size);
         }
     }
 }
 
-fn compute_style(path: &[&Element], parent: &Style, rules: &[Rule], density: f32) -> Style {
+/// Apunta las propiedades `--nombre` de estas reglas, si traen alguna.
+fn take_vars<'a>(style: &mut Style, decls: impl Iterator<Item = &'a (String, String, bool)>) {
+    let mut own: Vec<(&str, &str, bool)> = decls.filter_map(|(k, v, i)| Some((k.strip_prefix("--")?, v.as_str(), *i))).collect();
+    if own.is_empty() {
+        return;
+    }
+    own.sort_by_key(|v| v.2);
+    let mut all = (*style.vars).clone();
+    let names: Vec<&str> = own.iter().map(|v| v.0).collect();
+    for (name, value, _) in &own {
+        all.insert(name.to_string(), value.to_string());
+    }
+    // Se guardan ya resueltas: quien las hereda recibe el valor de aquí.
+    let whole = all.clone();
+    for name in names {
+        let value = &whole[name];
+        if value.contains("var(") {
+            let done = resolve_with(value, &|n| if n == name { style.vars.get(n) } else { whole.get(n) }.map(String::as_str));
+            all.insert(name.to_string(), done);
+        }
+    }
+    style.vars = all.into();
+}
+
+fn compute_style(path: &[&Element], parent: &Style, rules: &css_selectors::Sheet, density: f32) -> Style {
     let el = path.last().unwrap();
     let tag = el.tag.as_str();
     // Inherited properties only: color, font-size, font-weight, text-align,
@@ -617,9 +667,19 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &[Rule], density: f32
             pre: parent.layout.pre,
             nowrap: parent.layout.nowrap,
             text_transform: parent.layout.text_transform,
+            mono: parent.layout.mono,
+            list_style: parent.layout.list_style,
+            moves: parent.layout.moves,
+            hidden: parent.layout.hidden,
+            break_word: parent.layout.break_word,
+            spacing: parent.layout.spacing,
+            collapse: parent.layout.collapse,
             ..Default::default()
         },
         viewport: parent.viewport,
+        vars: parent.vars.clone(),
+        root: parent.root,
+        quirks: parent.quirks,
         color: parent.color,
         size: parent.size,
         bold: parent.bold,
@@ -656,23 +716,37 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &[Rule], density: f32
         style.display = Display::Block;
     }
 
+    if tag == "table" && style.quirks {
+        (style.align, style.layout.moves) = (Align::Left, false);
+    }
     style.initial_box(el, density);
-    let matching: Vec<_> = rules
-        .iter()
-        .filter(|r| css_selectors::matches(path, &r.selector))
-        .collect();
+    if matches!(tag, "td" | "th") {
+        // `cellpadding` lo escribe la tabla y lo cumplen sus celdas.
+        let table = path.iter().rev().find(|e| e.tag == "table");
+        if let Some(n) = table.and_then(|t| t.attr("cellpadding")).and_then(|v| v.trim().parse::<f32>().ok()) {
+            style.padding = [n.max(0.) * density; 4];
+        }
+        if table.and_then(|t| t.attr("border")).is_some_and(|b| b != "0") {
+            (style.border_style, style.border_width, style.border_widths, style.border_color) = (true, density, [density; 4], 0xff808080);
+        }
+    }
+    let matching = rules.matching(path);
     let inline = parse_decls(el.attr("style").unwrap_or(""));
+    take_vars(&mut style, matching.iter().flat_map(|r| r.declarations.iter()).chain(&inline));
     for priority in [false, true] {
         for rule in &matching {
             apply_decls(
                 &mut style,
                 &rule.declarations,
                 density,
-                parent.size,
+                parent,
                 priority,
             );
         }
-        apply_decls(&mut style, &inline, density, parent.size, priority);
+        apply_decls(&mut style, &inline, density, parent, priority);
+    }
+    if tag == "html" {
+        style.root = style.size / density.max(0.01);
     }
     if tag == "p" && style.margin[0] == parent.size && style.margin[2] == parent.size {
         style.margin[0] = style.size;
@@ -1127,7 +1201,7 @@ fn render_node<'a>(
     path: &mut Vec<&'a Element>,
     builder: &mut Builder,
     parent: &Style,
-    rules: &[Rule],
+    rules: &css_selectors::Sheet,
     base: &str,
     density: f32,
 ) {
@@ -1317,6 +1391,51 @@ struct CssSource {
     base: String,
 }
 
+/// Lo que se usa de una respuesta de red, venga del sistema que venga.
+struct Got { status: i32, headers: Vec<(String, String)>, body: Vec<u8> }
+
+fn get(url: &str) -> Option<Got> {
+    let r = crate::android::http_request("GET", url, &[], b"", true, 5000, 15000).ok()?;
+    Some(Got { status: r.status as i32, headers: r.headers, body: r.body })
+}
+
+thread_local! {
+    /// Hojas ya pedidas de esta página, y la medida para `media`.
+    static STYLE_CACHE: std::cell::RefCell<HashMap<String, Option<Got>>> = Default::default();
+    static STYLE_VIEW: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((1100., 680.)) };
+}
+
+/// Pide a la vez todas las hojas enlazadas: una detrás de otra, treinta hojas
+/// son treinta esperas.
+fn prefetch_css(root: &Node, base: &str) {
+    fn links(node: &Node, base: &str, out: &mut Vec<String>) {
+        let Node::Element(el) = node else { return };
+        if el.tag == "link" && el.attr("rel").is_some_and(|r| { let r = r.to_ascii_lowercase(); r.split_whitespace().any(|r| r == "stylesheet") && !r.contains("alternate") })
+            && el.attr("disabled").is_none() && el.attr("media").is_none_or(|m| css_selectors::media(m, STYLE_VIEW.get()))
+        {
+            if let Some(url) = el.attr("href").map(|h| resolve_url(base, h)) {
+                if (url.starts_with("https://") || url.starts_with("http://")) && !out.contains(&url) && out.len() < MOST_SHEETS { out.push(url) }
+            }
+        }
+        for child in &el.children { links(child, base, out) }
+    }
+    let mut urls = Vec::new();
+    links(root, base, &mut urls);
+    if urls.len() < 2 { return; }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..urls.len().min(8) {
+            s.spawn(|| while let Some(url) = urls.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                let got = get(url);
+                done.lock().unwrap().push((url.clone(), got));
+            });
+        }
+    });
+    STYLE_CACHE.with_borrow_mut(|c| c.extend(done.into_inner().unwrap()));
+}
+const MOST_SHEETS: usize = 80;
+
 fn collect_css(
     root: &Node,
     base: &str,
@@ -1336,7 +1455,11 @@ fn collect_css(
                 });
             } else if el.tag.eq_ignore_ascii_case("link") {
                 let rel = el.attr("rel").unwrap_or("").to_ascii_lowercase();
-                if rel.split_whitespace().any(|r| r == "stylesheet") {
+                if rel.split_whitespace().any(|r| r == "stylesheet")
+                    && !rel.contains("alternate")
+                    && el.attr("disabled").is_none()
+                    && el.attr("media").is_none_or(|m| css_selectors::media(m, STYLE_VIEW.get()))
+                {
                     if let Some(href) = el.attr("href") {
                         let url = resolve_url(base, href);
                         fetch_css(&url, out, seen, depth);
@@ -1399,17 +1522,15 @@ fn css_imports(
 fn fetch_css(url: &str, out: &mut Vec<CssSource>, seen: &mut Vec<String>, depth: usize) {
     if !(url.starts_with("https://") || url.starts_with("http://"))
         || url.chars().any(|c| c.is_control() || c == '\\')
-        || seen.len() >= 16
+        || seen.len() >= MOST_SHEETS
         || seen.iter().any(|u| u == url)
         || depth > 4
     {
         return;
     }
     seen.push(url.to_string());
-    let response = match crate::android::http_request("GET", url, &[], b"", true, 5000, 15000) {
-        Ok(r) => r,
-        Err(_) => return,
-    };
+    let ready = STYLE_CACHE.with_borrow_mut(|c| c.remove(url));
+    let Some(response) = ready.unwrap_or_else(|| get(url)) else { return };
     let ok = response.status == 200
         || response.status == 203
         || response.status == 204
@@ -1427,7 +1548,7 @@ fn fetch_css(url: &str, out: &mut Vec<CssSource>, seen: &mut Vec<String>, depth:
         return;
     }
     let text = String::from_utf8_lossy(&response.body).into_owned();
-    if text.len() > 1_500_000 {
+    if text.len() > 6_000_000 {
         return;
     }
     if depth < 4 {
@@ -1455,6 +1576,7 @@ fn strip_css_imports(css: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn root_variables(sources: &[CssSource], viewport: (f32, f32)) -> Vec<(String, String)> {
     let mut vars = Vec::new();
     for source in sources {
@@ -1466,7 +1588,7 @@ fn root_variables(sources: &[CssSource], viewport: (f32, f32)) -> Vec<(String, S
             if !root {
                 continue;
             }
-            for (key, value, _) in &rule.declarations {
+            for (key, value, _) in rule.declarations.iter() {
                 if let Some(name) = key.strip_prefix("--") {
                     if !name.is_empty() {
                         vars.push((name.to_string(), value.clone()));
@@ -1508,13 +1630,18 @@ fn matching_paren(input: &str, open: usize) -> Option<usize> {
     None
 }
 
+#[cfg(test)]
 fn resolve_variables(input: &str, vars: &[(String, String)]) -> String {
-    resolve_bounded(input, vars, 0, &mut 16384)
+    resolve_with(input, &|name| vars.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str()))
 }
 
-fn resolve_bounded(
+fn resolve_with<'v>(input: &str, vars: &dyn Fn(&str) -> Option<&'v str>) -> String {
+    resolve_bounded(input, vars, 0, &mut 512)
+}
+
+fn resolve_bounded<'v>(
     input: &str,
-    vars: &[(String, String)],
+    vars: &dyn Fn(&str) -> Option<&'v str>,
     level: usize,
     budget: &mut usize,
 ) -> String {
@@ -1552,13 +1679,7 @@ fn resolve_bounded(
         };
         let name = name.trim();
         let lookup = name.strip_prefix("--").unwrap_or(name);
-        let value = vars
-            .iter()
-            .rev()
-            .find(|(k, _)| k == lookup)
-            .map(|(_, v)| v.as_str())
-            .or(fallback)
-            .unwrap_or("");
+        let value = vars(lookup).or(fallback).unwrap_or("");
         out.push_str(&resolve_bounded(value, vars, level + 1, budget));
         if out.len() > 4_000_000 {
             return String::new();
@@ -3666,54 +3787,17 @@ pub(crate) fn render_viewport(
     inject_metadata_fallback(&mut root, viewport);
     let mut sources = Vec::new();
     let mut seen = Vec::new();
+    STYLE_VIEW.set(viewport);
+    prefetch_css(&root, base);
     collect_css(&root, base, &mut sources, &mut seen, 0);
-    let mut vars = root_variables(&sources, viewport);
-    // Custom properties declared on simple selectors (e.g. `section {
-    // --padding-width: 15px }`) and inline on <html> (often set from JS via
-    // style.setProperty) participate in var() resolution too.
+    STYLE_CACHE.with_borrow_mut(|c| c.clear());
+    let mut rules = Vec::new();
     for source in &sources {
-        for rule in css_selectors::stylesheet(&strip_css_imports(&source.text), viewport) {
-            let simple = rule.selector.iter().all(|part| {
-                !part.contains([' ', '>', '+', '~', '#', '[', ':'])
-            });
-            if !simple {
-                continue;
-            }
-            for (key, value, _) in &rule.declarations {
-                if let Some(name) = key.strip_prefix("--") {
-                    if !name.is_empty() {
-                        vars.push((name.to_string(), value.clone()));
-                    }
-                }
-            }
-        }
+        rules.extend(css_selectors::stylesheet(&rewrite_css_urls(&strip_css_imports(&source.text), &source.base), viewport));
     }
-    fn inline_root_vars(node: &Node, vars: &mut Vec<(String, String)>) {
-        if let Node::Element(el) = node {
-            if el.tag.eq_ignore_ascii_case("html") {
-                if let Some(style) = el.attr("style") {
-                    for decl in style.split(';') {
-                        if let Some((key, value)) = decl.split_once(':') {
-                            if let Some(name) = key.trim().strip_prefix("--") {
-                                vars.push((name.to_string(), value.trim().to_string()));
-                            }
-                        }
-                    }
-                }
-                return;
-            }
-            for child in &el.children {
-                inline_root_vars(child, vars);
-            }
-        }
-    }
-    inline_root_vars(&root, &mut vars);
-    let css: String = sources
-        .iter()
-        .map(|source| rewrite_css_urls(&resolve_variables(&source.text, &vars), &source.base))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let rules = css_selectors::stylesheet(&strip_css_imports(&css), viewport);
+    // A igual prioridad manda la última escrita.
+    rules.sort_by_key(|r| r.specificity);
+    let rules = css_selectors::Sheet::new(rules);
     let mut builder = Builder::new();
     builder.scripting = enabled;
     render_node(
@@ -3722,6 +3806,7 @@ pub(crate) fn render_viewport(
         &mut builder,
         &Style {
             viewport,
+            quirks: !html.trim_start().get(..256.min(html.trim_start().len())).unwrap_or(html).to_ascii_lowercase().contains("<!doctype"),
             size: 16. * density,
             ..Style::default()
         },
