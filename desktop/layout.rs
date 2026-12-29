@@ -408,7 +408,7 @@ fn paint_box(
     if control {
         paint_static_control(e, key, fonts, canvas, left, top, w, h, bws, b.children.len(), s.color);
     } else if e.tag == "svg" {
-        if b.cw > 0.0 && b.ch > 0.0 {
+        if canvas.intersects(cx, cy, b.cw, b.ch) {
             let (vx, vy, vw, vh) = (e.view[0], e.view[1], e.view[2], e.view[3]);
             let scale = (b.cw / vw.max(0.001)).min(b.ch / vh.max(0.001));
             let tx = cx + (b.cw - vw * scale) * 0.5 - vx * scale;

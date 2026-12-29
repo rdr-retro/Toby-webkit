@@ -137,7 +137,11 @@ struct Browser {
     loading: bool,
     error: Option<String>,
     layout_dirty: bool,
+    /// Hay que volver a pintar la página.
     paint_dirty: bool,
+    /// Solo ha cambiado la barra o el menú: la página ya pintada vale.
+    chrome_dirty: bool,
+    page_layer: Option<Canvas>,
     win_size: (u32, u32),
     req_tx: mpsc::Sender<Load>,
     img_tx: mpsc::Sender<android::ImageLoaded>,
@@ -249,6 +253,8 @@ impl Browser {
             error: None,
             layout_dirty: true,
             paint_dirty: true,
+            chrome_dirty: true,
+            page_layer: None,
             win_size: size,
             req_tx,
             img_tx,
@@ -418,7 +424,7 @@ impl Browser {
             MenuAction::PassToPage => {
                 if self.addr.focused {
                     self.addr.unfocus();
-                    self.paint_dirty = true;
+                    self.chrome_dirty = true;
                 }
                 if self.fields.popup_click(self.win_size, x, y) {
                     self.fields.pressed = None;
@@ -769,7 +775,7 @@ impl Browser {
         let w = self.win_size.0 as f32;
         if self.menu_action_at(x, y) == MenuAction::ResizeDrawer {
             self.menu.resizing = true;
-            self.paint_dirty = true;
+            self.chrome_dirty = true;
             return;
         }
         let page = self.menu_action_at(x, y) == MenuAction::PassToPage && !self.menu.is_active();
@@ -790,10 +796,10 @@ impl Browser {
                 self.addr
                     .click_to_caret(&self.fonts, x, w, self.menu.progress, false);
             }
-            self.paint_dirty = true;
+            self.chrome_dirty = true;
         } else if self.addr.focused {
             self.addr.unfocus();
-            self.paint_dirty = true;
+            self.chrome_dirty = true;
         }
     }
 
@@ -801,7 +807,7 @@ impl Browser {
         self.mouse = (x, y);
         if self.menu.resizing {
             chrome::resize_drawer(x, self.win_size.0 as f32);
-            self.paint_dirty = true;
+            self.chrome_dirty = true;
             return;
         }
         if self.mouse_down {
@@ -815,7 +821,7 @@ impl Browser {
                 .addr
                 .byte_index_at(&self.fonts, x, self.win_size.0 as f32, self.menu.progress);
             self.addr.reset_blink();
-            self.paint_dirty = true;
+            self.chrome_dirty = true;
         }
     }
 
@@ -824,7 +830,7 @@ impl Browser {
         self.mouse_down = false;
         self.addr.dragging = false;
         if std::mem::take(&mut self.menu.resizing) {
-            self.paint_dirty = true;
+            self.chrome_dirty = true;
             return;
         }
         if let Some(f) = &mut self.fields.focus {
@@ -832,7 +838,7 @@ impl Browser {
         }
         let action = self.menu_action_at(x, y);
         self.handle_menu_action(action, x, y, win);
-        self.paint_dirty = true;
+        self.chrome_dirty = true;
     }
 
     fn handle_address_key(
@@ -895,7 +901,7 @@ impl Browser {
                 self.addr.insert_char(c);
             }
         }
-        self.paint_dirty = true;
+        self.chrome_dirty = true;
     }
 
     fn render_frame(&mut self) -> Canvas {
@@ -905,8 +911,21 @@ impl Browser {
         }
         self.addr.tick_caret();
         if let Some(f) = &mut self.fields.focus {
-            f.edit.tick_caret();
+            self.paint_dirty |= f.edit.tick_caret();
         }
+        let (w, h) = self.win_size;
+        let old = self.page_layer.take().filter(|c| (c.width(), c.height()) == (w.clamp(1, 8192), h.clamp(1, 8192)));
+        let page = match old {
+            Some(c) if !self.paint_dirty && !self.layout_dirty => c,
+            _ => self.render_page(),
+        };
+        self.chrome_dirty = false;
+        let out = self.render_chrome(&page);
+        self.page_layer = Some(page);
+        out
+    }
+
+    fn render_page(&mut self) -> Canvas {
         if self.fields_page == self.page_id || !self.loading {
             if let Some(view) = &mut self.view { view.tree.sync(&self.fields); }
         }
@@ -1018,21 +1037,18 @@ impl Browser {
             }
         };
 
+        self.paint_dirty = false;
+        page
+    }
+
+    fn render_chrome(&mut self, page: &Canvas) -> Canvas {
+        let w = self.win_size.0;
         let ar = chrome::address_rect(w as f32, self.menu.progress);
         self.addr
             .ensure_caret_visible(&self.fonts, (ar.2 - 28.0).max(1.0));
-
-        self.paint_dirty = false;
         let tabs = self.tab_labels();
-        if self.menu.progress <= 0.0 && !self.menu.open {
-            let mut out = page;
-            chrome::draw_menu_button(&mut out, 0.0, w as f32, self.mouse);
-            chrome::draw_address_pill(&mut out, &self.fonts, &self.addr, 0.0, w as f32);
-            chrome::draw_tab_bar(&mut out, &self.fonts, w as f32, &tabs, self.maximized, self.mouse);
-            return out;
-        }
         chrome::compose_frame(
-            &page,
+            page,
             &self.fonts,
             &self.addr,
             self.menu.progress,
@@ -1064,6 +1080,7 @@ struct Cli {
     size: (u32, u32),
     wait_ms: u64,
     self_test: bool,
+    bench: bool,
     /// Texto que se escribe en el primer campo y se envía.
     typed: Option<String>,
     url: String,
@@ -1075,6 +1092,7 @@ fn parse_cli() -> Result<Cli, String> {
         size: (1120, 760),
         wait_ms: 3500,
         self_test: false,
+        bench: false,
         typed: None,
         url: DEFAULT_URL.to_owned(),
     };
@@ -1095,6 +1113,7 @@ fn parse_cli() -> Result<Cli, String> {
                 cli.wait_ms = w.parse::<u64>().map_err(|_| "--wait invalido")?;
             }
             "--escribe" => cli.typed = Some(args.next().ok_or("--escribe requiere un texto")?),
+            "--banco" => cli.bench = true,
             "--self-test" => cli.self_test = true,
             "-h" | "--help" => {
                 println!(
@@ -1239,6 +1258,38 @@ fn run_headless_screenshot(
         images.len(),
         page.title
     );
+    Ok(())
+}
+
+/// Milisegundos por imagen de lo que más se repite al usar la ventana.
+fn run_bench(url: &str, size: (u32, u32)) -> Result<(), String> {
+    let jar = prepare_jar();
+    let vp = (size.0 as f32, size.1 as f32);
+    let (req_tx, _req) = mpsc::channel();
+    let (img_tx, img_rx) = mpsc::channel();
+    let mut b = Browser::new(jar.clone(), FontBook::new(), Arc::new(AtomicU64::new(0)), req_tx, img_tx, size);
+    b.navigate(url, true, None);
+    let (page, end) = android::load(url, &jar, vp, |_, _| {})?;
+    let _ = fs::remove_file(&jar);
+    b.current_url = end.clone();
+    b.apply_page(&page, &end);
+    b.loading = false;
+    while let Ok(m) = img_rx.recv_timeout(Duration::from_millis(1500)) { b.handle_image(m) }
+    b.render_frame();
+    let mut run = |name: &str, step: &mut dyn FnMut(&mut Browser, usize)| {
+        let mut times: Vec<f32> = (0..40).map(|i| {
+            step(&mut b, i);
+            let t = Instant::now();
+            std::hint::black_box(b.render_frame().to_framebuffer());
+            t.elapsed().as_secs_f32() * 1000.0
+        }).collect();
+        times.sort_by(f32::total_cmp);
+        println!("{name:12} {:6.1} ms  (peor {:.1})", times[20], times[39]);
+    };
+    run("raton", &mut |b, i| { b.mouse = (200.0 + i as f32, 20.0); b.chrome_dirty = true; });
+    run("desplazar", &mut |b, i| b.scroll_by(if i < 20 { WHEEL_STEP } else { -WHEEL_STEP }));
+    run("menu", &mut |b, i| { b.menu.open = true; b.menu.progress = i as f32 / 40.0; b.chrome_dirty = true; });
+    run("colocar", &mut |b, _| { b.menu.open = false; b.menu.progress = 0.0; b.layout_dirty = true; });
     Ok(())
 }
 
@@ -1410,7 +1461,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
                         || chrome::is_pointer_action(&act)
                         || y < chrome::TAB_BAR_H
                     {
-                        browser.paint_dirty = true;
+                        browser.chrome_dirty = true;
                     }
                 }
                 Event::MouseDown(x, y) => {
@@ -1553,6 +1604,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
         }
 
         if browser.paint_dirty
+            || browser.chrome_dirty
             || browser.layout_dirty
             || browser.menu.dirty
             || browser.menu.animating()
@@ -1565,7 +1617,8 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
             win.update(&fb, browser.win_size.0, browser.win_size.1);
         }
 
-        win.wait(25);
+        // En reposo despierta con cada evento; en una animación, a 60 por segundo.
+        win.wait(if browser.menu.animating() { 4 } else { 25 });
     }
 
     browser.latest_id.store(0, Ordering::Relaxed);
@@ -1584,6 +1637,13 @@ fn main() {
     if cli.self_test {
         if let Err(e) = run_self_test() {
             eprintln!("Self-test fallo: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cli.bench {
+        if let Err(e) = run_bench(&cli.url, cli.size) {
+            eprintln!("Banco fallo: {e}");
             std::process::exit(1);
         }
         return;

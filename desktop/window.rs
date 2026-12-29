@@ -1051,6 +1051,7 @@ mod imp {
             protocols: *mut c_ulong,
             count: c_int,
         ) -> c_int;
+        fn XConnectionNumber(dpy: *mut c_void) -> c_int;
         fn XPending(dpy: *mut c_void) -> c_int;
         fn XNextEvent(dpy: *mut c_void, event: *mut XEvent) -> c_int;
         fn XFlush(dpy: *mut c_void) -> c_int;
@@ -1126,7 +1127,15 @@ mod imp {
         ) -> c_int;
     }
 
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: i16,
+        got: i16,
+    }
+
     extern "C" {
+        fn poll(fds: *mut PollFd, n: std::ffi::c_ulong, ms: c_int) -> c_int;
         fn malloc(size: usize) -> *mut c_void;
         #[link_name = "free"]
         fn libc_free(p: *mut c_void);
@@ -1743,8 +1752,12 @@ mod imp {
         }
 
         pub fn wait(&mut self, timeout_ms: u64) {
-            unsafe { XFlush(self.dpy) };
-            std::thread::sleep(Duration::from_millis(timeout_ms.min(15).max(1)));
+            // Duerme hasta que llegue algo del ratón o del teclado.
+            unsafe {
+                if XPending(self.dpy) > 0 { return }
+                let mut fd = PollFd { fd: XConnectionNumber(self.dpy), events: 1, got: 0 };
+                poll(&mut fd, 1, timeout_ms.clamp(1, 50) as c_int);
+            }
         }
     }
 

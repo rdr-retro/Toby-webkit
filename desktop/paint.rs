@@ -7,9 +7,9 @@
 use crate::fonts::{FontBook, FontKey};
 use std::collections::HashMap;
 use std::path::Path as FsPath;
+use std::rc::Rc;
 use tiny_skia::{
-    BlendMode, Color, FillRule, FilterQuality, IntSize, Mask, Paint, Path, PathBuilder, Pixmap,
-    PixmapPaint, PremultipliedColorU8, Rect, Transform,
+    Color, FillRule, IntSize, Mask, Paint, Path, PathBuilder, Pixmap, PremultipliedColorU8, Rect, Transform,
 };
 
 pub fn channels(argb: u32) -> (u8, u8, u8, u8) {
@@ -59,6 +59,20 @@ pub fn round_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Pa
     pb.finish()
 }
 
+#[inline(always)]
+pub fn div255(v: u32) -> u32 { (v + 128 + ((v + 128) >> 8)) >> 8 }
+
+/// Mezcla un color sobre un píxel del lienzo.
+#[inline(always)]
+pub fn blend(px: &mut [u8], argb: u32, a: u32) {
+    if a == 0 { return }
+    let keep = 255 - a;
+    px[0] = div255((argb >> 16 & 255) * a + px[0] as u32 * keep) as u8;
+    px[1] = div255((argb >> 8 & 255) * a + px[1] as u32 * keep) as u8;
+    px[2] = div255((argb & 255) * a + px[2] as u32 * keep) as u8;
+    px[3] = div255(255 * a + px[3] as u32 * keep) as u8;
+}
+
 pub fn to_premultiplied_pixmap(img: &image::RgbaImage) -> Option<Pixmap> {
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
@@ -79,8 +93,11 @@ pub struct Canvas {
     pub pixmap: Pixmap,
     /// Effective axis-aligned clip rectangle per stack level (window coords).
     clip_rects: Vec<(f32, f32, f32, f32)>,
-    /// Non-empty whenever at least one clip is active (len == clip_rects.len() - 1).
-    masks: Vec<Mask>,
+    /// Por cada recorte, la máscara de sus esquinas redondas y las de sus
+    /// padres. Un recorte recto no necesita ninguna.
+    masks: Vec<Option<Rc<Mask>>>,
+    /// La misma máscara con el rectángulo ya aplicado, si ha hecho falta.
+    full: Vec<Option<Rc<Mask>>>,
 }
 
 impl Canvas {
@@ -98,6 +115,7 @@ impl Canvas {
             pixmap,
             clip_rects: vec![(0.0, 0.0, w as f32, h as f32)],
             masks: Vec::new(),
+            full: Vec::new(),
         }
     }
 
@@ -129,29 +147,119 @@ impl Canvas {
         let ny1 = (y + h).min(py1).clamp(ny0, py1);
         self.clip_rects.push((nx0, ny0, nx1, ny1));
 
-        let prev = self.masks.last();
-        let mut mask = match prev {
-            Some(m) => m.clone(),
-            None => Mask::from_vec(
-                vec![255; (self.width() * self.height()) as usize],
-                IntSize::from_wh(self.width(), self.height()).unwrap(),
-            )
-            .unwrap(),
-        };
-        if nx1 <= nx0 || ny1 <= ny0 || w <= 0.0 || h <= 0.0 {
-            mask.data_mut().fill(0);
-        } else if let Some(p) = round_rect_path(x, y, w, h, radius) {
-            mask.intersect_path(&p, FillRule::Winding, radius >= 0.5, Transform::identity());
+        let parent = self.round();
+        let empty = nx1 <= nx0 || ny1 <= ny0;
+        let mask = if radius < 0.5 || empty {
+            parent
         } else {
-            mask.data_mut().fill(0);
-        }
+            round_rect_path(x, y, w, h, radius).and_then(|p| {
+                let mut m = Mask::new(self.width(), self.height())?;
+                m.fill_path(&p, FillRule::Winding, true, Transform::identity());
+                if let Some(up) = parent {
+                    for (a, b) in m.data_mut().iter_mut().zip(up.data()) {
+                        *a = div255(*a as u32 * *b as u32) as u8;
+                    }
+                }
+                Some(Rc::new(m))
+            })
+        };
         self.masks.push(mask);
+        self.full.push(None);
     }
 
     pub fn pop_clip(&mut self) {
         if self.clip_rects.len() > 1 {
             self.clip_rects.pop();
             self.masks.pop();
+            self.full.pop();
+        }
+    }
+
+    fn round(&self) -> Option<Rc<Mask>> {
+        self.masks.last().cloned().flatten()
+    }
+
+    /// Recorte actual en píxeles enteros: los que tienen el centro dentro.
+    fn pixels(&self) -> (i32, i32, i32, i32) {
+        let c = self.clip_bounds();
+        let edge = |v: f32| (v - 0.5).ceil() as i32;
+        (edge(c.0), edge(c.1), edge(c.2), edge(c.3))
+    }
+
+    /// Máscara para dibujar un trazado que ocupa `b`. Si cabe entero en el
+    /// recorte basta con la de las esquinas, que casi nunca hay.
+    fn mask_for(&mut self, b: Rect) -> Option<Rc<Mask>> {
+        let c = self.clip_bounds();
+        if b.left() >= c.0 - 0.01 && b.top() >= c.1 - 0.01 && b.right() <= c.2 + 0.01 && b.bottom() <= c.3 + 0.01 || self.full.is_empty() {
+            return self.round();
+        }
+        if let Some(Some(m)) = self.full.last() {
+            return Some(m.clone());
+        }
+        let (x0, y0, x1, y1) = self.pixels();
+        let (w, h) = (self.width() as usize, self.height() as usize);
+        let (x0, y0, x1, y1) = (x0.max(0) as usize, y0.max(0) as usize, (x1.max(0) as usize).min(w), (y1.max(0) as usize).min(h));
+        let mut data = vec![0u8; w * h];
+        let round = self.round();
+        for y in y0..y1 {
+            if x1 <= x0 { break }
+            let row = y * w + x0..y * w + x1;
+            match &round {
+                Some(m) => data[row.clone()].copy_from_slice(&m.data()[row]),
+                None => data[row].fill(255),
+            }
+        }
+        let m = Mask::from_vec(data, IntSize::from_wh(w as u32, h as u32)?).map(Rc::new);
+        *self.full.last_mut()? = m.clone();
+        m
+    }
+
+    fn fill(&mut self, path: &Path, argb: u32, rule: FillRule) {
+        let mask = self.mask_for(path.bounds());
+        self.pixmap.fill_path(path, &paint(argb), rule, Transform::identity(), mask.as_deref());
+    }
+
+    /// Mezcla un color en una fila; `cover` da de 0 a 255 en cada columna.
+    fn row(&mut self, y: i32, x0: i32, x1: i32, argb: u32, round: Option<&Mask>, cover: impl Fn(i32) -> u32) {
+        let w = self.width() as usize;
+        let from = y as usize * w;
+        let alpha = argb >> 24;
+        let line = &mut self.pixmap.data_mut()[(from + x0 as usize) * 4..(from + x1 as usize) * 4];
+        for (i, px) in line.chunks_exact_mut(4).enumerate() {
+            let mut a = div255(alpha * cover(x0 + i as i32));
+            if let Some(m) = round { a = div255(a * m.data()[from + x0 as usize + i] as u32) }
+            blend(px, argb, a);
+        }
+    }
+
+    /// Rectángulo de un color, con los bordes suavizados si caen entre píxeles.
+    fn plain_rect(&mut self, x: f32, y: f32, w: f32, h: f32, argb: u32) {
+        let c = self.pixels();
+        let (r, b) = (x + w, y + h);
+        let (x0, x1) = ((x.floor() as i32).max(c.0), (r.ceil() as i32).min(c.2));
+        let (y0, y1) = ((y.floor() as i32).max(c.1), (b.ceil() as i32).min(c.3));
+        if x0 >= x1 || y0 >= y1 { return }
+        let round = self.round();
+        let part = |p: i32, a: f32, b: f32| (((b.min(p as f32 + 1.0) - a.max(p as f32)).clamp(0.0, 1.0)) * 255.0 + 0.5) as u32;
+        // Columnas llenas del todo: entre la primera y la última.
+        let (full0, full1) = ((x.ceil() as i32).max(x0), (r.floor() as i32).min(x1));
+        let solid = argb >> 24 == 255 && round.is_none();
+        let color = [(argb >> 16) as u8, (argb >> 8) as u8, argb as u8, 255];
+        for row in y0..y1 {
+            let v = part(row, y, b);
+            if v == 0 { continue }
+            if full0 >= full1 {
+                self.row(row, x0, x1, argb, round.as_deref(), |p| div255(v * part(p, x, r)));
+                continue;
+            }
+            if x0 < full0 { self.row(row, x0, full0, argb, round.as_deref(), |p| div255(v * part(p, x, r))) }
+            if solid && v == 255 {
+                let from = row as usize * self.width() as usize;
+                for px in self.pixmap.data_mut()[(from + full0 as usize) * 4..(from + full1 as usize) * 4].chunks_exact_mut(4) { px.copy_from_slice(&color) }
+            } else {
+                self.row(row, full0, full1, argb, round.as_deref(), |_| v);
+            }
+            if full1 < x1 { self.row(row, full1, x1, argb, round.as_deref(), |p| div255(v * part(p, x, r))) }
         }
     }
 
@@ -159,29 +267,10 @@ impl Canvas {
         if alpha_of(argb) == 0 || w <= 0.0 || h <= 0.0 || !self.intersects(x, y, w, h) {
             return;
         }
-        let p = paint(argb);
-        let mask = self.masks.last();
         if radius < 0.5 {
-            let (cx0, cy0, cx1, cy1) = self.clip_bounds();
-            let rx = x.max(cx0);
-            let ry = y.max(cy0);
-            let rw = (x + w).min(cx1) - rx;
-            let rh = (y + h).min(cy1) - ry;
-            if rw <= 0.0 || rh <= 0.0 {
-                return;
-            }
-            if let Some(r) = Rect::from_xywh(rx, ry, rw, rh) {
-                // tiny-skia no admite ahí rectángulos que pisan dos columnas
-                // sin llenar ninguna, como el cursor de escribir.
-                if rx.ceil() + 1.0 > (rx + rw).floor() {
-                    self.pixmap.fill_path(&PathBuilder::from_rect(r), &p, FillRule::Winding, Transform::identity(), mask);
-                } else {
-                    self.pixmap.fill_rect(r, &p, Transform::identity(), mask);
-                }
-            }
+            self.plain_rect(x, y, w, h, argb);
         } else if let Some(path) = round_rect_path(x, y, w, h, radius) {
-            self.pixmap
-                .fill_path(&path, &p, FillRule::Winding, Transform::identity(), mask);
+            self.fill(&path, argb, FillRule::Winding);
         }
     }
 
@@ -228,13 +317,7 @@ impl Canvas {
             pb.close();
         }
         if let Some(path) = pb.finish() {
-            self.pixmap.fill_path(
-                &path,
-                &paint(color),
-                FillRule::Winding,
-                Transform::identity(),
-                self.masks.last(),
-            );
+            self.fill(&path, color, FillRule::Winding);
         }
     }
 
@@ -288,13 +371,7 @@ impl Canvas {
                 }
             }
             if let Some(ring) = full.finish() {
-                self.pixmap.fill_path(
-                    &ring,
-                    &paint(border_color),
-                    FillRule::EvenOdd,
-                    Transform::identity(),
-                    self.masks.last(),
-                );
+                self.fill(&ring, border_color, FillRule::EvenOdd);
             }
         } else {
             self.side_trapezoids(x, y, w, h, [t, r, b, l], border_color);
@@ -319,18 +396,38 @@ impl Canvas {
         let target = a_total as f32 / 255.0;
         // Choose per-layer alpha so compositing N SourceOver layers gives target alpha.
         let per_layer = 1.0 - (1.0 - target).powf(1.0 / steps as f32);
-        let a = (per_layer * 255.0).round().clamp(1.0, 255.0) as u8;
-        let argb = ((a as u32) << 24) | (color & 0x00ff_ffff);
-        for i in (1..=steps).rev() {
-            let expand = i as f32;
-            self.fill_round_rect(
-                x + dx - expand,
-                y + dy - expand,
-                w + 2.0 * expand,
-                h + 2.0 * expand,
-                radius + expand,
-                argb,
-            );
+        // Alfa según lo lejos que se esté del borde, en octavos de píxel.
+        let table: Vec<u32> = (0..=steps * 8 + 8).map(|d| {
+            let layers = (steps as f32 + 0.5 - d as f32 / 8.0).clamp(0.0, steps as f32);
+            ((1.0 - (1.0 - per_layer).powf(layers)) * 255.0 + 0.5) as u32
+        }).collect();
+        let (l, t, r, b) = (x + dx, y + dy, x + dx + w, y + dy + h);
+        let rad = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+        let out = steps as f32 + 1.0;
+        let c = self.pixels();
+        let (x0, x1) = (((l - out).floor() as i32).max(c.0), ((r + out).ceil() as i32).min(c.2));
+        let (y0, y1) = (((t - out).floor() as i32).max(c.1), ((b + out).ceil() as i32).min(c.3));
+        // Entre las esquinas, la distancia solo depende de la fila.
+        let (flat0, flat1) = (((l + rad).ceil() as i32).clamp(x0, x1.max(x0)), ((r - rad).floor() as i32).clamp(x0, x1.max(x0)));
+        let round = self.round();
+        let color = color | 0xff00_0000;
+        for row in y0..y1 {
+            let py = row as f32 + 0.5;
+            let vy = (t + rad - py).max(py - (b - rad)).max(0.0);
+            let at = |p: i32| {
+                let px = p as f32 + 0.5;
+                let vx = (l + rad - px).max(px - (r - rad)).max(0.0);
+                let d = if vx == 0.0 { vy } else if vy == 0.0 { vx } else { vx.hypot(vy) } - rad;
+                table.get((d.max(0.0) * 8.0) as usize).copied().unwrap_or(0)
+            };
+            if flat0 < flat1 {
+                let same = table.get(((vy - rad).max(0.0) * 8.0) as usize).copied().unwrap_or(0);
+                self.row(row, x0, flat0, color, round.as_deref(), at);
+                if same > 0 { self.row(row, flat0, flat1, color, round.as_deref(), |_| same) }
+                self.row(row, flat1, x1, color, round.as_deref(), at);
+            } else if x0 < x1 {
+                self.row(row, x0, x1, color, round.as_deref(), at);
+            }
         }
     }
 
@@ -349,38 +446,53 @@ impl Canvas {
         if w < 1.0 || h < 1.0 || !self.intersects(x, y, w, h) {
             return false;
         }
-        if !cache.contains_key(key) {
-            match images.get(key).and_then(to_premultiplied_pixmap) {
-                Some(pm) => {
-                    cache.insert(key.to_owned(), pm);
-                }
-                None => return false,
-            }
+        // Se guarda ya con la medida en que se ve: escalar cuesta mucho más
+        // que copiar, y al reducir promedia en vez de saltarse puntos.
+        let (tw, th) = (w.round().max(1.0) as u32, h.round().max(1.0) as u32);
+        if tw as u64 * th as u64 > 16_000_000 { return false }
+        let name = format!("{tw}x{th} {key}");
+        if !cache.contains_key(&name) {
+            let Some(img) = images.get(key).filter(|i| i.width() > 0 && i.height() > 0) else { return false };
+            let pm = if (img.width(), img.height()) == (tw, th) { to_premultiplied_pixmap(img) } else {
+                to_premultiplied_pixmap(&image::imageops::resize(img, tw, th, image::imageops::FilterType::Triangle))
+            };
+            let Some(pm) = pm else { return false };
+            if cache.len() >= 600 { cache.clear() }
+            cache.insert(name.clone(), pm);
         }
-        let Some(pm) = cache.get(key) else {
-            return false;
-        };
-        let (iw, ih) = (pm.width() as f32, pm.height() as f32);
-        if iw <= 0.0 || ih <= 0.0 {
-            return false;
-        }
-        if radius >= 0.5 {
-            self.push_clip(x, y, w, h, radius);
-        }
-        let paint = PixmapPaint {
-            opacity: 1.0,
-            blend_mode: BlendMode::SourceOver,
-            quality: FilterQuality::Bilinear,
-        };
-        let transform = Transform::from_row(w / iw, 0.0, 0.0, h / ih, x, y);
-        self.pixmap
-            .draw_pixmap(0, 0, pm.as_ref(), &paint, transform, self.masks.last());
-        if radius >= 0.5 {
-            self.pop_clip();
-        }
+        let Some(pm) = cache.get(&name) else { return false };
+        if radius >= 0.5 { self.push_clip(x, y, w, h, radius) }
+        self.copy(pm, x.round() as i32, y.round() as i32);
+        if radius >= 0.5 { self.pop_clip() }
         true
     }
 
+    /// Pone una imagen sin escalar, respetando el recorte.
+    fn copy(&mut self, src: &Pixmap, dx: i32, dy: i32) {
+        let c = self.pixels();
+        let (x0, x1) = (dx.max(c.0), (dx + src.width() as i32).min(c.2));
+        let (y0, y1) = (dy.max(c.1), (dy + src.height() as i32).min(c.3));
+        if x0 >= x1 || y0 >= y1 { return }
+        let round = self.round();
+        let (w, sw) = (self.width() as usize, src.width() as usize);
+        for y in y0..y1 {
+            let (to, from) = (y as usize * w + x0 as usize, (y - dy) as usize * sw + (x0 - dx) as usize);
+            let n = (x1 - x0) as usize;
+            let line = &src.data()[from * 4..(from + n) * 4];
+            let dst = &mut self.pixmap.data_mut()[to * 4..(to + n) * 4];
+            let mask = round.as_ref().map(|m| &m.data()[to..to + n]);
+            for i in 0..n {
+                let (s, d) = (&line[i * 4..i * 4 + 4], &mut dst[i * 4..i * 4 + 4]);
+                let m = mask.map_or(255, |m| m[i] as u32);
+                let a = div255(s[3] as u32 * m);
+                if a == 255 { d.copy_from_slice(s) } else if a > 0 {
+                    for k in 0..4 { d[k] = (div255(s[k] as u32 * m) + div255(d[k] as u32 * (255 - a))).min(255) as u8 }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn fill_svg_group(
         &mut self,
         polygons: &[Vec<(f32, f32)>],
@@ -404,13 +516,7 @@ impl Canvas {
             pb.close();
         }
         if let Some(path) = pb.finish() {
-            self.pixmap.fill_path(
-                &path,
-                &paint(color_argb),
-                FillRule::EvenOdd,
-                Transform::identity(),
-                self.masks.last(),
-            );
+            self.fill(&path, color_argb, FillRule::EvenOdd);
         }
     }
 
@@ -428,11 +534,17 @@ impl Canvas {
         if alpha_of(argb) == 0 || text.is_empty() {
             return line_top + line_height * 0.5;
         }
+        // Lo que queda arriba o abajo se descarta sin medirlo.
+        if !self.intersects(f32::MIN / 4.0, line_top - line_height, f32::MAX / 2.0, line_height * 3.0) {
+            return line_top + line_height * 0.5;
+        }
         if !self.intersects(x, line_top, fonts.measure(key, text).max(1.0), line_height.max(1.0)) {
             return line_top + line_height * 0.5;
         }
-        let mask = self.masks.last();
-        fonts.draw(&mut self.pixmap, key, argb, text, x, line_top, line_height, mask)
+        let (clip, round) = (self.pixels(), self.round());
+        let (baseline, big) = fonts.draw(&mut self.pixmap, key, argb, text, x, line_top, line_height, clip, round.as_deref());
+        for path in big { self.fill(&path, argb, FillRule::Winding) }
+        baseline
     }
 
     /// Round-capped, round-joined vector stroke in window coordinates.
@@ -448,48 +560,24 @@ impl Canvas {
             line_join: tiny_skia::LineJoin::Round,
             ..tiny_skia::Stroke::default()
         };
-        self.pixmap.stroke_path(
-            path,
-            &p,
-            &stroke,
-            Transform::identity(),
-            self.masks.last(),
-        );
+        let mask = path.bounds().outset(width, width).and_then(|b| self.mask_for(b));
+        self.pixmap.stroke_path(path, &p, &stroke, Transform::identity(), mask.as_deref());
     }
 
     /// Blits another canvas (pixel-aligned) respecting this canvas's clip stack.
     pub fn blit(&mut self, src: &Canvas, dx: i32, dy: i32) {
-        let pp = PixmapPaint {
-            opacity: 1.0,
-            blend_mode: BlendMode::SourceOver,
-            quality: FilterQuality::Nearest,
-        };
-        self.pixmap.draw_pixmap(
-            dx,
-            dy,
-            src.pixmap.as_ref(),
-            &pp,
-            Transform::identity(),
-            self.masks.last(),
-        );
+        self.copy(&src.pixmap, dx, dy);
+    }
+
+    /// Copia entera de otro lienzo igual de grande, sin reservar memoria.
+    pub fn take_from(&mut self, src: &Canvas) {
+        self.pixmap.data_mut().copy_from_slice(src.pixmap.data());
     }
 
     /// Opaque `0xFFRRGGBB` framebuffer ready for any native window backend.
     pub fn to_framebuffer(&self) -> Vec<u32> {
-        let mut out = Vec::with_capacity((self.width() * self.height()) as usize);
-        for px in self.pixmap.pixels() {
-            let a = px.alpha();
-            if a == 255 {
-                out.push(0xff00_0000 | ((px.red() as u32) << 16) | ((px.green() as u32) << 8) | px.blue() as u32);
-            } else {
-                let af = a.max(1) as u32;
-                let r = (px.red() as u32 * 255 / af).min(255);
-                let g = (px.green() as u32 * 255 / af).min(255);
-                let b = (px.blue() as u32 * 255 / af).min(255);
-                out.push(0xff00_0000 | (r << 16) | (g << 8) | b);
-            }
-        }
-        out
+        // El fondo siempre es opaco, así que basta con cambiar el orden.
+        self.pixmap.data().chunks_exact(4).map(|p| u32::from_le_bytes([p[2], p[1], p[0], 255])).collect()
     }
 
     pub fn save_png(&self, path: &FsPath) -> Result<(), String> {

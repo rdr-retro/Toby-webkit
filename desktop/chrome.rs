@@ -1526,7 +1526,7 @@ pub fn compose_frame(
     let offset = content_x_offset(progress, w as f32);
 
     if progress <= 0.0001 && !open {
-        out.blit(page, 0, 0);
+        out.take_from(page);
         draw_menu_button(&mut out, 0.0, w as f32, mouse);
         draw_address_pill(&mut out, fonts, addr, 0.0, w as f32);
         draw_tab_bar(&mut out, fonts, w as f32, tabs, maximized, mouse);

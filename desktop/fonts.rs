@@ -4,8 +4,10 @@
 //! outlines are identical on Windows, macOS, Linux and FreeBSD.
 
 use ab_glyph::{Font, FontArc, GlyphId, OutlineCurve, PxScale, ScaleFont};
+use crate::paint::{blend, div255};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 const ROBOTO_REGULAR: &[u8] = include_bytes!("fonts/Roboto-Regular.ttf");
@@ -55,17 +57,26 @@ impl FontKey {
     }
 }
 
+/// Letra ya dibujada: cuánto tapa cada píxel, y dónde cae respecto al cursor.
+struct Stamp { left: i32, top: i32, w: i32, h: i32, cover: Vec<u8> }
+
+type StampKey = (FontKey, usize, u16, u8);
+
+#[derive(Clone)]
 struct ShapedGlyph {
     font: usize,
     id: GlyphId,
     x: f32,
 }
 
+type Shape = (Rc<[ShapedGlyph]>, f32);
+
 pub struct FontBook {
     fonts: Vec<FontArc>,
     /// Em-to-pixel scale factor per font at a given CSS px size depends only
     /// on units_per_em; we compute `PxScale` on the fly (cheap arithmetic).
-    measures: RefCell<HashMap<(FontKey, String), f32>>,
+    shapes: RefCell<HashMap<FontKey, HashMap<Box<str>, Shape>>>,
+    stamps: RefCell<HashMap<StampKey, Option<Rc<Stamp>>>>,
     outlines: RefCell<HashMap<(usize, GlyphId), Option<Path>>>,
 }
 
@@ -90,7 +101,8 @@ impl FontBook {
         }
         Self {
             fonts,
-            measures: RefCell::new(HashMap::new()),
+            shapes: RefCell::new(HashMap::new()),
+            stamps: RefCell::new(HashMap::new()),
             outlines: RefCell::new(HashMap::new()),
         }
     }
@@ -186,26 +198,55 @@ impl FontBook {
         if text.is_empty() {
             return 0.0;
         }
-        let cacheable = text.chars().count() <= 160;
-        if cacheable {
-            if let Some(v) = self
-                .measures
-                .borrow()
-                .get(&(key, text.to_owned()))
-                .copied()
-            {
-                return v;
-            }
+        self.shaped(key, text).1
+    }
+
+    /// Letras colocadas de un texto, guardadas para no repetir la cuenta.
+    fn shaped(&self, key: FontKey, text: &str) -> Shape {
+        if let Some(s) = self.shapes.borrow().get(&key).and_then(|m| m.get(text)) {
+            return s.clone();
         }
-        let w = self.shape(key, text).1;
-        if cacheable {
-            let mut map = self.measures.borrow_mut();
-            if map.len() >= 24000 {
-                map.clear();
-            }
-            map.insert((key, text.to_owned()), w);
+        let (glyphs, w) = self.shape(key, text);
+        let shape: Shape = (glyphs.into(), w);
+        if text.len() <= 640 {
+            let mut all = self.shapes.borrow_mut();
+            let map = all.entry(key).or_default();
+            if map.len() >= 16000 { map.clear() }
+            map.insert(text.into(), shape.clone());
         }
-        w
+        shape
+    }
+
+    /// Dibuja una letra una sola vez por tamaño y cuarto de píxel.
+    fn stamp(&self, key: FontKey, font: usize, id: GlyphId, quarter: u8) -> Option<Rc<Stamp>> {
+        let name = (key, font, id.0, quarter);
+        if let Some(s) = self.stamps.borrow().get(&name) { return s.clone() }
+        let made = self.outline(font, id).and_then(|path| {
+            let path = path.transform(self.place(key, font, quarter as f32 / 4.0, 0.0))?;
+            let b = path.bounds();
+            let (left, top) = (b.left().floor() as i32 - 1, b.top().floor() as i32 - 1);
+            let (w, h) = (b.right().ceil() as i32 + 1 - left, b.bottom().ceil() as i32 + 1 - top);
+            let mut pm = Pixmap::new(w as u32, h as u32)?;
+            let mut paint = Paint::default();
+            paint.anti_alias = true;
+            let at = Transform::from_translate(-left as f32, -top as f32);
+            pm.fill_path(&path, &paint, FillRule::Winding, at, None);
+            if key.bold && font != F_BOLD && font != F_DROID_BOLD {
+                // Negrita fingida para las fuentes que no la tienen.
+                let stroke = Stroke { width: (key.px() * 0.038).max(0.5), ..Stroke::default() };
+                pm.stroke_path(&path, &paint, &stroke, at, None);
+            }
+            Some(Rc::new(Stamp { left, top, w, h, cover: pm.data().chunks_exact(4).map(|p| p[3]).collect() }))
+        });
+        let mut map = self.stamps.borrow_mut();
+        if map.len() >= 20000 { map.clear() }
+        map.insert(name, made.clone());
+        made
+    }
+
+    fn place(&self, key: FontKey, font: usize, x: f32, y: f32) -> Transform {
+        let s = self.em_scale(font, key.px());
+        Transform::from_row(s, 0.0, if key.italic { 0.21 * s } else { 0.0 }, -s, x, y)
     }
 
     /// Height of one natural line box when `line-height` is normal.
@@ -276,8 +317,10 @@ impl FontBook {
         built
     }
 
-    /// Draws `text` with left edge at `x` and line box top at `line_top`.
-    /// Returns baseline y used (for underline/strike positioning).
+    /// Draws `text` with left edge at `x` and line box top at `line_top`, inside
+    /// the pixel rectangle `clip` and the optional rounded mask.
+    /// Returns the baseline y used (for underline/strike positioning) and the
+    /// glyphs too big to be cached, as paths the caller has to fill.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
@@ -288,43 +331,41 @@ impl FontBook {
         x: f32,
         line_top: f32,
         line_height: f32,
+        clip: (i32, i32, i32, i32),
         mask: Option<&tiny_skia::Mask>,
-    ) -> f32 {
-        let alpha = (argb >> 24) as u8;
-        if alpha == 0 || text.is_empty() {
-            return line_top + self.baseline(key, line_height);
-        }
-        let (r, g, b) = (
-            ((argb >> 16) & 0xff) as u8,
-            ((argb >> 8) & 0xff) as u8,
-            (argb & 0xff) as u8,
-        );
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(r, g, b, alpha);
-        paint.anti_alias = true;
-        let baseline = line_top + self.baseline(key, line_height);
-        let px = key.px();
-        let skew = if key.italic { 0.21 } else { 0.0 };
-        let (glyphs, _) = self.shape(key, text);
-        let stroke = Stroke {
-            width: (px * 0.038).max(0.5),
-            ..Stroke::default()
-        };
-        for gl in glyphs {
-            let Some(path) = self.outline(gl.font, gl.id) else {
+    ) -> (f32, Vec<Path>) {
+        // En un píxel entero las letras salen nítidas y todas a la misma altura.
+        let baseline = (line_top + self.baseline(key, line_height)).round();
+        let mut big = Vec::new();
+        let alpha = argb >> 24;
+        if alpha == 0 || text.is_empty() { return (baseline, big) }
+        let width = pixmap.width() as i32;
+        let clip = (clip.0.max(0), clip.1.max(0), clip.2.min(width), clip.3.min(pixmap.height() as i32));
+        let data = pixmap.data_mut();
+        for gl in self.shaped(key, text).0.iter() {
+            let at = x + gl.x;
+            if key.px() > 80.0 {
+                big.extend(self.outline(gl.font, gl.id).and_then(|p| p.transform(self.place(key, gl.font, at, baseline))));
                 continue;
-            };
-            let s = self.em_scale(gl.font, px);
-            let tx = Transform::from_row(s, 0.0, skew * s, -s, x + gl.x, baseline);
-            pixmap.fill_path(&path, &paint, FillRule::Winding, tx, mask);
-            // Synthetic emboldening when bold was requested on a non-bold font
-            // (e.g. monospace text or symbol fallback).
-            let is_real_bold = gl.font == F_BOLD || gl.font == F_DROID_BOLD;
-            if key.bold && !is_real_bold {
-                pixmap.stroke_path(&path, &paint, &stroke, tx, mask);
+            }
+            let at = (at * 4.0).round() as i32;
+            let Some(s) = self.stamp(key, gl.font, gl.id, at.rem_euclid(4) as u8) else { continue };
+            let (l, t) = (at.div_euclid(4) + s.left, baseline as i32 + s.top);
+            let (x0, x1) = (l.max(clip.0), (l + s.w).min(clip.2));
+            if x0 >= x1 { continue }
+            for y in t.max(clip.1)..(t + s.h).min(clip.3) {
+                let from = ((y - t) * s.w + x0 - l) as usize;
+                let to = (y * width + x0) as usize;
+                let n = (x1 - x0) as usize;
+                for (i, (px, &c)) in data[to * 4..(to + n) * 4].chunks_exact_mut(4).zip(&s.cover[from..from + n]).enumerate() {
+                    if c == 0 { continue }
+                    let mut a = div255(alpha * c as u32);
+                    if let Some(m) = mask { a = div255(a * m.data()[to + i] as u32) }
+                    blend(px, argb, a);
+                }
             }
         }
-        baseline
+        (baseline, big)
     }
 }
 
@@ -342,7 +383,7 @@ mod tests {
         let line_top = 10.0;
         let line_h = size * 1.3;
         let x = size * 0.5;
-        let baseline = book.draw(&mut pm, key, 0xff00_0000, &ch.to_string(), x, line_top, line_h, None);
+        let baseline = book.draw(&mut pm, key, 0xff00_0000, &ch.to_string(), x, line_top, line_h, (0, 0, w as i32, h as i32), None).0;
         (pm, x, baseline)
     }
 
