@@ -2404,6 +2404,15 @@ mod tests {
     }
 
     #[test]
+    fn scripts_added_later_run_and_innerhtml_ones_do_not() {
+        let (mut b, _rx) = alive("<!doctype html><body><p id=p>nada</p><div id=d></div><button id=b>b</button><script>document.getElementById('b').onclick=function(){\
+            document.getElementById('d').innerHTML='<script>document.getElementById(\\'p\\').textContent=\\'mal\\'<\\/script>';\
+            var s=document.createElement('script');s.textContent='document.getElementById(\\'p\\').textContent+=\\' bien\\'';document.body.appendChild(s)}</script>");
+        press(&mut b, "b");
+        until(&mut b, "script añadido", |b| says(b, "nada bien"));
+    }
+
+    #[test]
     fn page_adapts_to_the_drawer_and_its_width() {
         let (mut b, _rx) = alive("<!doctype html><style>#a{display:none}@media(max-width:700px){#a{display:block}}</style><body><p id=a>estrecha</p><p id=w>ancha</p><script>addEventListener('resize',function(){document.getElementById('w').textContent='mide '+innerWidth})</script>");
         assert!(!says(&b, "estrecha"));

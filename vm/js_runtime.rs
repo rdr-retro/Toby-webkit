@@ -8355,7 +8355,10 @@ pub(super) fn execute(
     live: Option<live::Live>,
 ) -> usize {
     let mut vm = Vm::new(root, title, base, viewport);
-    if live.is_some() { vm.go_live() }
+    if live.is_some() {
+        vm.known_scripts();
+        vm.go_live();
+    }
     let mut completed = HashSet::new();
     // Lifecycle jobs are queued up front; listeners registered by scripts
     // (or pumped early by an await) are dispatched from the listener list.

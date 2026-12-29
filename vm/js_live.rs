@@ -24,6 +24,8 @@ pub(crate) enum Act {
 pub(crate) enum Msg {
     Act(u64, Act),
     Net(u32, Result<NetReply, String>),
+    /// Script añadido por otro script, ya descargado.
+    Script(String, Option<String>),
     Close,
 }
 
@@ -54,6 +56,8 @@ pub(super) struct Net {
     waiting: Vec<(u32, NetAsk, u8)>,
     callbacks: BTreeMap<u32, V>,
     flying: usize,
+    /// Scripts que ya se han puesto en marcha.
+    started: HashSet<String>,
 }
 
 const PRELUDE: &str = include_str!("js_prelude.js");
@@ -64,7 +68,7 @@ const EVENT_SECS: u64 = 20;
 
 impl Vm<'_> {
     pub(super) fn go_live(&mut self) {
-        self.net = Some(Net::default());
+        self.net = Some(self.net.take().unwrap_or_default());
         self.state.heap[DOC].props.insert("cookie".into(), text(crate::android::page_cookies(&self.state.base)));
         self.refill();
         if let Ok(tree) = super::super::syntax::parse(PRELUDE) {
@@ -115,6 +119,43 @@ impl Vm<'_> {
             net.flying += 1;
             let post = post.clone();
             std::thread::spawn(move || { let _ = post.send(Msg::Net(id, guarded(ask, creds))); });
+        }
+    }
+
+    /// Pone en marcha los `<script>` que la página ha añadido al árbol.
+    pub(super) fn known_scripts(&mut self) {
+        let mut all = Vec::new();
+        list_scripts(self.root, &mut all);
+        self.net.get_or_insert_default().started.extend(all.into_iter().map(|s| s.0));
+    }
+    fn new_scripts(&mut self, title: &mut String, post: &Sender<Msg>) {
+        // Uno puede añadir otro, y así hasta que no salga ninguno nuevo.
+        for _ in 0..20 {
+            let mut all = Vec::new();
+            list_scripts(self.root, &mut all);
+            let Some(net) = &mut self.net else { return };
+            all.retain(|s| net.started.len() < 400 && net.started.insert(s.0.clone()));
+            if all.is_empty() { return }
+            for (handle, src, code) in all {
+                match src {
+                    Some(src) => {
+                        let (url, post) = (super::super::super::resolve_url(&self.state.base, &src), post.clone());
+                        std::thread::spawn(move || {
+                            let got = crate::android::http_request("GET", &url, &[], b"", true, 5000, 20000).ok().filter(|r| (200..300).contains(&(r.status as i32)) && r.body.len() <= 4_194_304);
+                            let _ = post.send(Msg::Script(handle, got.map(|r| String::from_utf8_lossy(&r.body).into_owned())));
+                        });
+                    }
+                    None => { let done = self.run_script(&code); self.catch(done) }
+                }
+            }
+            let done = self.flush(title);
+            self.catch(done);
+        }
+    }
+    fn run_script(&mut self, code: &str) -> Res<()> {
+        match super::super::syntax::parse(code) {
+            Ok(tree) => self.eval(&tree, GLOBAL).map(|_| ()),
+            Err(at) => { self.state.frame_log.push(format!("script añadido: sintaxis en {at}: {}", code.chars().skip(at.saturating_sub(40)).take(80).collect::<String>())); Ok(()) }
         }
     }
 
@@ -298,6 +339,7 @@ impl Vm<'_> {
         loop {
             let flushed = self.flush(title);
             self.catch(flushed);
+            self.new_scripts(title, &live.post);
             let effects = std::mem::take(&mut self.state.effects);
             if !effects.cookies.is_empty() { crate::android::store_cookies(&self.state.base, &effects.cookies) }
             let acts = effects.navigation.is_some() || effects.submit.is_some();
@@ -343,6 +385,17 @@ impl Vm<'_> {
                     allowed = Some(*got.as_ref().unwrap_or(&true));
                     self.catch(got.map(|_| ()));
                 }
+                Some(Msg::Script(handle, code)) => {
+                    let ok = code.is_some();
+                    let done = code.map_or(Ok(()), |c| self.run_script(&c));
+                    self.catch(done);
+                    if let Ok(el) = self.element(handle) {
+                        if el != Null {
+                            let done = self.fire(&el, "Event", if ok { "load" } else { "error" }, vec![("bubbles", Bool(false))]).map(|_| ());
+                            self.catch(done);
+                        }
+                    }
+                }
                 Some(Msg::Net(id, got)) => { let done = self.net_done(id, got); self.catch(done) }
                 _ => {}
             }
@@ -359,6 +412,24 @@ impl Vm<'_> {
             }
         }
     }
+}
+
+/// Nombre, dirección y texto de cada script. Los que llegan con `innerHTML` no
+/// se ejecutan nunca.
+fn list_scripts(node: &Node, out: &mut Vec<(String, Option<String>, String)>) {
+    let Node::Element(el) = node else { return };
+    if matches!(el.tag.as_str(), "template" | "noscript") { return }
+    if el.tag.eq_ignore_ascii_case("script") {
+        let kind = el.attr("type").unwrap_or("").trim().to_ascii_lowercase();
+        let plain = matches!(kind.as_str(), "" | "text/javascript" | "application/javascript");
+        if let Some(h) = el.handle.as_ref().filter(|h| plain && !h.starts_with("\0html:")) {
+            let src = el.attr("src").filter(|s| !s.trim().is_empty()).map(str::to_owned);
+            let code = el.text();
+            if src.is_some() || !code.trim().is_empty() { out.push((h.clone(), src, code)) }
+        }
+        return;
+    }
+    for child in &el.children { list_scripts(child, out) }
 }
 
 /// Pone nombre a los elementos que aún no lo tienen.
