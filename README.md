@@ -24,6 +24,8 @@ cargo run --locked --offline -- https://rust-lang.org/
 
 `cargo run` abre directamente la interfaz de escritorio (`asteroid-desktop` es el binario por defecto). La URL inicial se pasa como argumento; si no se indica, abre `https://www.google.com/`.
 
+En Linux y macOS, `./run.sh` compila y abre la ventana. Acepta una dirección, `--prueba` para pasar las pruebas y `--foto archivo.png DIRECCIÓN` para guardar una captura sin ventana. En Linux basta con `libX11.so.6`; no hace falta el paquete de desarrollo.
+
 En Windows con PowerShell (o PowerShell 7 en macOS/Linux) también hay un lanzador directo al binario Rust: `.\run.ps1`, `.\run.ps1 -Url https://rust-lang.org/` o `.\run.ps1 -Release`. Compila `asteroid-desktop` y abre la ventana sin Python ni otros scripts.
 
 También se puede ejecutar el binario ya compilado:
@@ -89,4 +91,4 @@ cargo test --locked --offline google_ -- --ignored --nocapture --test-threads=1
 - `desktop/window.rs` abre la ventana nativa y traduce sus eventos a píxeles por FFI sin crates de ventana externos: Win32 (`StretchDIBits`) en Windows, X11 (`ZPixmap`) en Linux/FreeBSD y Cocoa (`objc_msgSend`, vista invertida) en macOS. `desktop/net.rs` encapsula curl para `load`, redirecciones (hasta 4), `<meta http-equiv="refresh">` de pocos segundos, cookies estilo Netscape (con `Max-Age`/`Expires` y `#HttpOnly_`), navegación JS y descarga de imágenes con límite de 10 por página, máximo 2000×2000 píxeles / 64 MiB y cookies solo de mismo origen en HTTPS para imágenes externas.
 - `test/engine.rs` (binario `asteroid-web`) expone la consola y los modos `--paint-static` y `--paint`, que leen HTML desde stdin y emiten líneas separadas por tabuladores con cadenas en hexadecimal. Es la herramienta de diagnóstico del motor; la interfaz gráfica no la usa porque comparte el proceso con `vm/web.rs`.
 - `vm/android.rs`, `vm/web17.rs`, `bridge/` y `framework/webkit/` corresponden a la integración Android. La ventana de escritorio llama directamente a `vm/web.rs` y no pasa por la VM Android.
-- `test/engine.workflow.yml` es una plantilla inactiva de GitHub Actions. Ejecuta `cargo fetch --locked`, `cargo test --locked --offline`, la compilación, `--self-test` de `asteroid-desktop` y una prueba de consola de `asteroid-web` en Windows, macOS y Ubuntu. Las comprobaciones con `cargo check` para macOS Intel y Apple Silicon, Linux x86-64 y FreeBSD x86-64 validan el código Rust. La ejecución gráfica nativa solo se ha probado en Windows.
+- `test/engine.workflow.yml` es una plantilla inactiva de GitHub Actions. Ejecuta `cargo fetch --locked`, `cargo test --locked --offline`, la compilación, `--self-test` de `asteroid-desktop` y una prueba de consola de `asteroid-web` en Windows, macOS y Ubuntu. Las comprobaciones con `cargo check` para macOS Intel y Apple Silicon, Linux x86-64 y FreeBSD x86-64 validan el código Rust. La ejecución gráfica nativa se ha probado en Windows y en Linux.
