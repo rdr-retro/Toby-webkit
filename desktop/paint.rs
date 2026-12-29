@@ -119,6 +119,13 @@ impl Canvas {
         }
     }
 
+    /// Color de la esquina de abajo a la derecha.
+    pub fn corner(&self) -> u32 {
+        let d = self.pixmap.data();
+        let p = &d[d.len() - 4..];
+        u32::from_le_bytes([p[2], p[1], p[0], 255])
+    }
+
     pub fn width(&self) -> u32 {
         self.pixmap.width()
     }

@@ -3836,7 +3836,7 @@ impl Drop for OpenPage {
 pub(crate) fn open_live(html: String, base: String, viewport: (f32, f32)) -> Option<(Page, Option<OpenPage>)> {
     let (post, inbox) = std::sync::mpsc::channel();
     let (tx, updates) = std::sync::mpsc::channel();
-    let live = live::Live { inbox, post: post.clone(), updates: tx.clone(), show: Box::new(|_, _, _, _| empty_page("")) };
+    let live = live::Live { inbox, post: post.clone(), updates: tx.clone(), show: Box::new(|_, _, _, _, _| empty_page("")) };
     std::thread::Builder::new().name("toby-pagina".into()).stack_size(8 << 20).spawn(move || {
         let page = render_with(&html, &base, 1., true, viewport, Some(live));
         // Sin scripts no hay sesión: la página llega entera de una vez.
@@ -3858,20 +3858,7 @@ fn render_with(
     live: Option<live::Live>,
 ) -> Page {
     let mut root = Node::Element(parse_document(html));
-    // Meta viewport en móvil: el layout se hace al ancho declarado y
-    // se escala a la pantalla, como en un navegador real. En
-    // escritorio el meta se ignora.
-    let (density, viewport) = if viewport.0 <= 600. {
-        match meta_viewport_width(&root) {
-            Some(w) if (w - viewport.0).abs() > 1. => {
-                let scale = viewport.0 / w;
-                (density * scale, (w, viewport.1 / scale))
-            }
-            _ => (density, viewport),
-        }
-    } else {
-        (density, viewport)
-    };
+    let (density, viewport) = fit(&root, density, viewport);
     let mut title = find_tag_text(&root, "title").unwrap_or_default();
     let mut log = Vec::new();
     let mut effects = ScriptEffects::default();
@@ -3881,7 +3868,9 @@ fn render_with(
     let quirks = !html.trim_start().get(..256.min(html.trim_start().len())).unwrap_or(html).to_ascii_lowercase().contains("<!doctype");
     let live = live.map(|mut l| {
         let base = base.to_owned();
-        l.show = Box::new(move |root, title, scripts, log| {
+        let (first, asked) = ((density, viewport), 1.);
+        l.show = Box::new(move |root, title, scripts, log, size| {
+            let (density, viewport) = size.map_or(first, |s| fit(root, asked, s));
             STYLE_KEEP.set(true);
             let mut root = root.clone();
             let mut page = draw_tree(&mut root, title.to_owned(), scripts, quirks, true, &base, density, viewport);
@@ -3901,6 +3890,18 @@ fn render_with(
     page
 }
 
+/// Meta viewport en móvil: el layout se hace al ancho declarado y se escala a
+/// la pantalla, como en un navegador real. En escritorio el meta se ignora.
+fn fit(root: &Node, density: f32, viewport: (f32, f32)) -> (f32, (f32, f32)) {
+    if viewport.0 <= 600. {
+        if let Some(w) = meta_viewport_width(root).filter(|w| (w - viewport.0).abs() > 1.) {
+            let scale = viewport.0 / w;
+            return (density * scale, (w, viewport.1 / scale));
+        }
+    }
+    (density, viewport)
+}
+
 /// De los elementos, con sus estilos, a lo que hay que dibujar.
 #[allow(clippy::too_many_arguments)]
 fn draw_tree(root: &mut Node, title: String, scripts: (usize, usize), quirks: bool, enabled: bool, base: &str, density: f32, viewport: (f32, f32)) -> Page {
@@ -3914,6 +3915,7 @@ fn draw_tree(root: &mut Node, title: String, scripts: (usize, usize), quirks: bo
     collect_css(root, base, &mut sources, &mut seen, 0);
     if !STYLE_KEEP.get() { STYLE_CACHE.with_borrow_mut(|c| c.clear()); }
     let mut key = std::collections::hash_map::DefaultHasher::new();
+    (viewport.0.to_bits(), viewport.1.to_bits()).hash(&mut key);
     for source in &sources { (&source.text, &source.base).hash(&mut key) }
     let key = key.finish();
     let ready = STYLE_SHEET.with_borrow_mut(|s| s.take()).filter(|s| s.0 == key).map(|s| s.1);

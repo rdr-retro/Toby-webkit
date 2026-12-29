@@ -130,7 +130,7 @@ pub(super) fn run(
     let mut scripts = Vec::new();
     let (mut total, mut budget) = (0, 8_388_608);
     collect(root, &mut scripts, &mut budget, &mut total);
-    if scripts.is_empty() {
+    if scripts.is_empty() && live.is_none() {
         return (0, total);
     }
     assign_handles(root, &mut 0);

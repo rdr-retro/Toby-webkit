@@ -954,6 +954,8 @@ pub struct Bar {
     pub forward: bool,
     /// `None` when the page cannot be saved, else whether it already is.
     pub star: Option<bool>,
+    /// Seconds spinning, while the page of the active tab loads.
+    pub spin: Option<f32>,
     /// Bookmark names, in the order of the drawer.
     pub marks: Vec<String>,
 }
@@ -1470,6 +1472,25 @@ fn draw_square_outline(canvas: &mut Canvas, r: Rect4, color: u32, width: f32) {
     }
 }
 
+/// Loading circle: a faint ring with a blue arc that goes round.
+fn draw_spinner(canvas: &mut Canvas, cx: f32, cy: f32, seconds: f32) {
+    const R: f32 = 5.6;
+    let turn = seconds / 0.9 * std::f32::consts::TAU;
+    // The arc also grows and shrinks a little as it turns.
+    let sweep = 3.4 + 1.2 * (seconds * 3.1).sin();
+    let mut arc = |from: f32, len: f32, color: u32| {
+        let mut pb = PathBuilder::new();
+        for n in 0..=36 {
+            let a = from + len * n as f32 / 36.0;
+            let (x, y) = (cx + R * a.cos(), cy + R * a.sin());
+            if n == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
+        }
+        if let Some(p) = pb.finish() { canvas.stroke_path(&p, color, 2.0) }
+    };
+    arc(0.0, std::f32::consts::TAU, 0xffd5_e2f8);
+    arc(turn, sweep, BLUE);
+}
+
 /// Top bar (`y = 0..TAB_BAR_H`): capsule tab pills, `+` capsule and software
 /// window buttons (minimize, maximize/restore, close). Drawn last so it sits
 /// above the page, the floating button, the address pill and the drawer veil.
@@ -1480,6 +1501,7 @@ pub fn draw_tab_bar(
     tabs: &[(String, bool)],
     maximized: bool,
     mouse: (f32, f32),
+    spin: Option<f32>,
 ) {
     canvas.fill_rect(0.0, 0.0, win_w, TAB_BAR_H, 0xfff3_f6fb);
     canvas.fill_rect(0.0, TAB_BAR_H - 1.0, win_w, 1.0, 0x1400_0000);
@@ -1567,11 +1589,18 @@ pub fn draw_tab_bar(
             );
         }
 
-        let text_x = r.0 + 13.0;
+        let mut text_x = r.0 + 13.0;
         let text_right = t
             .close
             .map(|cr| cr.0 - 4.0)
             .unwrap_or(r.0 + r.2 - 11.0);
+        if let Some(seconds) = spin.filter(|_| *active) {
+            // In a tab with no room for the name, the circle takes its place.
+            let narrow = text_right - text_x < 30.0;
+            draw_spinner(canvas, if narrow { (text_x + text_right) * 0.5 } else { text_x + 5.0 }, r.1 + r.3 * 0.5, seconds);
+            if narrow { continue }
+            text_x += 18.0;
+        }
         let max_tw = (text_right - text_x).max(4.0);
         let key = if *active { key_active } else { key_idle };
         draw_label(
@@ -1613,6 +1642,7 @@ pub fn draw_tab_bar(
 /// + address pill + floating circular button + top pill tab bar.
 #[allow(clippy::too_many_arguments)]
 pub fn compose_frame(
+    win: (u32, u32),
     page: &Canvas,
     fonts: &FontBook,
     addr: &AddressUi,
@@ -1624,17 +1654,16 @@ pub fn compose_frame(
     maximized: bool,
     mouse: (f32, f32),
 ) -> Canvas {
-    let w = page.width();
-    let h = page.height();
+    let (w, h) = (win.0.clamp(1, 8192), win.1.clamp(1, 8192));
     let mut out = Canvas::new(w, h, 0xffff_ffff);
     let offset = content_x_offset(progress, w as f32);
 
     if progress <= 0.0001 && !open {
-        out.take_from(page);
+        if (page.width(), page.height()) == (w, h) { out.take_from(page) } else { out.blit(page, 0, 0) }
         draw_menu_button(&mut out, 0.0, w as f32, mouse);
         draw_tools(&mut out, bar, 0.0, w as f32, mouse);
         draw_address_pill(&mut out, fonts, addr, 0.0, w as f32);
-        draw_tab_bar(&mut out, fonts, w as f32, tabs, maximized, mouse);
+        draw_tab_bar(&mut out, fonts, w as f32, tabs, maximized, mouse, bar.spin);
         return out;
     }
 
@@ -1648,6 +1677,10 @@ pub fn compose_frame(
     // The rounded corners start below the tab bar, which would cover them.
     let radius = 24.0 * progress;
     out.push_clip(offset, TAB_BAR_H, w as f32, (h as f32 - TAB_BAR_H).max(1.0), radius);
+    // While it opens, the page already has its final width: its own color
+    // covers what is left at the right.
+    let end = offset + page.width() as f32;
+    out.fill_rect(end, 0.0, (w as f32 - end).max(0.0), h as f32, page.corner());
     out.blit(page, offset.round() as i32, 0);
     draw_tools(&mut out, bar, progress, w as f32, (-1.0, -1.0));
     draw_address_pill(&mut out, fonts, addr, progress, w as f32);
@@ -1663,7 +1696,7 @@ pub fn compose_frame(
     }
 
     draw_menu_button(&mut out, progress, w as f32, mouse);
-    draw_tab_bar(&mut out, fonts, w as f32, tabs, maximized, mouse);
+    draw_tab_bar(&mut out, fonts, w as f32, tabs, maximized, mouse, bar.spin);
     out
 }
 
@@ -1773,6 +1806,7 @@ mod tests {
 
         let sample_tabs = vec![("Toby nav".to_owned(), true)];
         let closed = compose_frame(
+            (640, 480),
             &page,
             &fonts,
             &AddressUi::new(),
@@ -1825,6 +1859,7 @@ mod tests {
         assert!(!ui.is_active());
 
         let open_img = compose_frame(
+            (640, 480),
             &page,
             &fonts,
             &AddressUi::new(),
@@ -2102,9 +2137,9 @@ mod tests {
             ("Docs".to_owned(), false),
         ];
         let mut c1 = Canvas::new(w as u32, 60, 0xffffffff);
-        draw_tab_bar(&mut c1, &FontBook::new(), w, &tabs, false, (0.0, 0.0));
+        draw_tab_bar(&mut c1, &FontBook::new(), w, &tabs, false, (0.0, 0.0), None);
         let mut c2 = Canvas::new(w as u32, 60, 0xffffffff);
-        draw_tab_bar(&mut c2, &FontBook::new(), w, &tabs, true, (0.0, 0.0));
+        draw_tab_bar(&mut c2, &FontBook::new(), w, &tabs, true, (0.0, 0.0), None);
         assert_ne!(c1.to_framebuffer(), c2.to_framebuffer());
 
         let mut c3 = Canvas::new(w as u32, 60, 0xffffffff);
@@ -2115,6 +2150,7 @@ mod tests {
             &tabs,
             false,
             (l.close_btn.0 + 8.0, 8.0),
+            None,
         );
         let fb3 = c3.to_framebuffer();
         let bg_hover = fb3[(6 * w as u32 + (l.close_btn.0 as u32 + 6)) as usize];

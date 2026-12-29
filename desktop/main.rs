@@ -151,9 +151,13 @@ struct Browser {
     waiting: Option<(u64, Instant, After)>,
     sent: u64,
     told: Option<usize>,
+    /// Medida que conoce la página, y desde cuándo la ventana tiene la suya.
+    told_size: (u32, u32),
+    size_since: (Instant, (u32, u32)),
     content_height: f32,
     scroll_y: f32,
     loading: bool,
+    loading_since: Instant,
     error: Option<String>,
     layout_dirty: bool,
     /// Hay que volver a pintar la página.
@@ -273,9 +277,12 @@ impl Browser {
             waiting: None,
             sent: 0,
             told: None,
+            told_size: size,
+            size_since: (Instant::now(), size),
             content_height: 0.0,
             scroll_y: 0.0,
             loading: false,
+            loading_since: Instant::now(),
             error: None,
             layout_dirty: true,
             paint_dirty: true,
@@ -455,6 +462,7 @@ impl Browser {
         chrome::Bar {
             back: self.hist_index > 0,
             forward: self.hist_index + 1 < self.history.len(),
+            spin: self.loading.then(|| self.loading_since.elapsed().as_secs_f32()),
             star: self.current_url.contains("://").then(|| self.marks.has(&self.current_url)),
             marks: self.marks.list.iter().map(|m| m.1.clone()).collect(),
         }
@@ -629,8 +637,29 @@ impl Browser {
         (page.is_empty() || page == here).then(|| String::from_utf8_lossy(&android::percent_decode(id)).into_owned())
     }
 
+    /// Sitio de la página: al lado del menú lateral si está abierto.
+    fn page_size(&self) -> (u32, u32) {
+        let (w, h) = self.win_size;
+        let menu = if self.menu.open { chrome::menu_offset(w as f32).round() as u32 } else { 0 };
+        (w.saturating_sub(menu).max(1), h)
+    }
+
+    /// Cuando la medida se queda quieta, la página aplica sus reglas de ancho.
+    fn tell_size(&mut self) {
+        let now = self.page_size();
+        if self.size_since.1 != now {
+            self.size_since = (Instant::now(), now);
+            self.layout_dirty = true;
+        }
+        if now != self.told_size && self.size_since.0.elapsed() >= Duration::from_millis(80) && self.open.is_some() {
+            self.told_size = now;
+            self.tell(web::live::Act::Resize(page_room(now)), After::Nothing, None);
+        }
+    }
+
     /// Lo que ha cambiado en la página desde la última vez.
     fn handle_open(&mut self, win: Option<&Window>) {
+        self.tell_size();
         while let Some(u) = self.open.as_ref().and_then(|o| o.updates.try_recv().ok()) {
             let ready = u.seq >= self.sent;
             if let Some(page) = &u.page { self.refresh(page, ready) }
@@ -822,6 +851,7 @@ impl Browser {
         self.page_id = self.page_id.wrapping_add(1).max(1);
         self.latest_id.store(self.page_id, Ordering::Relaxed);
         self.loading = true;
+        self.loading_since = Instant::now();
         self.error = None;
         self.images.clear();
         self.image_dims.clear();
@@ -833,7 +863,8 @@ impl Browser {
         if let Some(w) = win {
             w.set_title(&format!("Cargando {resolved} — ASTEROID"));
         }
-        let vp = page_room(self.win_size);
+        self.told_size = self.page_size();
+        let vp = page_room(self.told_size);
         self.fields.blur();
         self.open = None;
         self.waiting = None;
@@ -1162,7 +1193,7 @@ impl Browser {
         if let Some(f) = &mut self.fields.focus {
             self.paint_dirty |= f.edit.tick_caret();
         }
-        let (w, h) = self.win_size;
+        let (w, h) = self.page_size();
         let old = self.page_layer.take().filter(|c| (c.width(), c.height()) == (w.clamp(1, 8192), h.clamp(1, 8192)));
         let page = match old {
             Some(c) if !self.paint_dirty && !self.layout_dirty => c,
@@ -1179,7 +1210,7 @@ impl Browser {
             if let Some(view) = &mut self.view { view.tree.sync(&self.fields); }
         }
 
-        let (w, h) = self.win_size;
+        let (w, h) = self.page_size();
         let page_canvas = if self.view.is_some() {
             if self.layout_dirty {
                 if let Some(view) = &self.view {
@@ -1303,6 +1334,7 @@ impl Browser {
             .ensure_caret_visible(&self.fonts, (ar.2 - 28.0).max(1.0));
         let tabs = self.tab_labels();
         chrome::compose_frame(
+            self.win_size,
             page,
             &self.fonts,
             &self.addr,
@@ -1513,16 +1545,15 @@ fn run_headless_screenshot(
     );
     let mut addr = chrome::AddressUi::new();
     addr.set_url_display(&final_url);
-    // Para mirar el menú sin ventana: `menu` o `pestañas`.
-    let menu = std::env::var("TOBY_MENU").ok().map(|v| v != "menu");
     let composed = chrome::compose_frame(
+        size,
         &rendered.canvas,
         &fonts,
         &addr,
-        &chrome::Bar { star: Some(false), ..Default::default() },
-        if menu.is_some() { 1.0 } else { 0.0 },
-        menu.is_some(),
-        menu == Some(true),
+        &chrome::Bar { star: Some(false), spin: std::env::var("TOBY_GIRO").ok().and_then(|v| v.parse().ok()), ..Default::default() },
+        0.0,
+        false,
+        false,
         &[(page.title.clone(), true)],
         false,
         (-100.0, -100.0),
@@ -1562,6 +1593,12 @@ fn run_presses(url: &str, out: &Path, size: (u32, u32), wait_ms: u64, presses: &
         b.render_frame();
     };
     pump(&mut b, wait_ms);
+    if let Some(w) = std::env::var("TOBY_MENU").ok().and_then(|v| v.parse::<f32>().ok()) {
+        // Con el menú lateral abierto a ese ancho.
+        (b.menu.open, b.menu.progress) = (true, 1.0);
+        chrome::resize_drawer(w, size.0 as f32);
+        pump(&mut b, wait_ms);
+    }
     for text in presses {
         let view = b.view.as_ref().ok_or("sin página")?;
         let has = |n: usize| {
@@ -1963,6 +2000,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
             || browser.layout_dirty
             || browser.menu.dirty
             || browser.menu.animating()
+            || browser.loading
             || browser.addr.needs_caret_tick()
             || browser.fields.focus.as_ref().is_some_and(|f| f.edit.needs_caret_tick())
         {
@@ -1973,7 +2011,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
         }
 
         // En reposo despierta con cada evento; en una animación, a 60 por segundo.
-        win.wait(if browser.menu.animating() { 4 } else { 25 });
+        win.wait(if browser.menu.animating() { 4 } else if browser.loading { 14 } else { 25 });
     }
 
     browser.latest_id.store(0, Ordering::Relaxed);
@@ -2003,7 +2041,7 @@ fn main() {
         }
         return;
     }
-    if let (Some(out), false) = (&cli.screenshot, cli.presses.is_empty()) {
+    if let (Some(out), false) = (&cli.screenshot, cli.presses.is_empty() && std::env::var_os("TOBY_MENU").is_none()) {
         if let Err(e) = run_presses(&cli.url, out, cli.size, cli.wait_ms, &cli.presses, cli.typed.as_deref()) {
             eprintln!("Fallo: {e}");
             std::process::exit(1);
@@ -2363,6 +2401,24 @@ mod tests {
         assert_eq!(go(&mut b, MenuAction::OpenMark(0)).as_deref(), Some("https://b.org/"));
         go(&mut b, MenuAction::Star);
         assert_eq!(b.bar().star, Some(false));
+    }
+
+    #[test]
+    fn page_adapts_to_the_drawer_and_its_width() {
+        let (mut b, _rx) = alive("<!doctype html><style>#a{display:none}@media(max-width:700px){#a{display:block}}</style><body><p id=a>estrecha</p><p id=w>ancha</p><script>addEventListener('resize',function(){document.getElementById('w').textContent='mide '+innerWidth})</script>");
+        assert!(!says(&b, "estrecha"));
+        b.menu.open = true;
+        b.menu.progress = 1.0;
+        chrome::resize_drawer(400.0, 1000.0);
+        until(&mut b, "aviso de medida", |b| says(b, "mide 600") && says(b, "estrecha"));
+        assert_eq!(b.page_layer.as_ref().unwrap().width(), 600);
+        assert!(b.frags[b.root].w <= 600.0);
+        chrome::resize_drawer(250.0, 1000.0);
+        until(&mut b, "menú más estrecho", |b| says(b, "mide 750") && !says(b, "estrecha"));
+        b.menu.open = false;
+        b.menu.progress = 0.0;
+        until(&mut b, "ancho entero", |b| says(b, "mide 1000"));
+        assert_eq!(b.page_layer.as_ref().unwrap().width(), 1000);
     }
 
     #[test]

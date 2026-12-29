@@ -17,6 +17,8 @@ pub(crate) enum Act {
     Key { target: Option<String>, key: String },
     Focus(String),
     Blur,
+    /// La página tiene otro ancho y alto.
+    Resize((f32, f32)),
 }
 
 pub(crate) enum Msg {
@@ -36,7 +38,7 @@ pub(crate) struct Update {
     pub allowed: Option<bool>,
 }
 
-pub(in crate::web) type Show = Box<dyn FnMut(&Node, &str, (usize, usize), Vec<String>) -> crate::web::Page + Send>;
+pub(in crate::web) type Show = Box<dyn FnMut(&Node, &str, (usize, usize), Vec<String>, Option<(f32, f32)>) -> crate::web::Page + Send>;
 
 pub(crate) struct Live {
     pub inbox: Receiver<Msg>,
@@ -243,6 +245,12 @@ impl Vm<'_> {
                 self.key(&el, "keyup", &key)?;
                 Ok(ok)
             }
+            Act::Resize(size) => {
+                for (k, v) in [("innerWidth", size.0), ("outerWidth", size.0), ("innerHeight", size.1), ("outerHeight", size.1)] {
+                    self.state.heap[GLOBAL].props.insert(k.into(), Num(v as f64));
+                }
+                self.fire(&Obj(GLOBAL), "Event", "resize", vec![("bubbles", Bool(false))])
+            }
             Act::Focus(target) => {
                 let el = find(self, target)?;
                 if el != Null { self.set_focus(el, true)?; }
@@ -283,6 +291,7 @@ impl Vm<'_> {
         let clock = move || from + start.elapsed().as_millis() as u64;
         let (mut shown, mut seq) = (None, 0);
         let mut allowed = None;
+        let mut size = None;
         let mut log = Some(log);
         // Lo que ha costado enseñarla la última vez: si es mucho, menos a menudo.
         let (mut last, mut cost) = (Instant::now(), Duration::ZERO);
@@ -299,7 +308,7 @@ impl Vm<'_> {
                 let page = changed.then(|| {
                     let t = Instant::now();
                     name_new(self.root, &mut self.state.next_node);
-                    let page = (live.show)(self.root, title, scripts, log.take().unwrap_or_default());
+                    let page = (live.show)(self.root, title, scripts, log.take().unwrap_or_default(), size);
                     cost = t.elapsed();
                     last = Instant::now();
                     shown = Some((self.state.dom_version, title.clone()));
@@ -325,6 +334,10 @@ impl Vm<'_> {
             match msg {
                 Some(Msg::Act(n, act)) => {
                     seq = n;
+                    if let Act::Resize(s) = &act {
+                        size = Some(*s);
+                        shown = None;
+                    }
                     let got = self.act(act);
                     // Si la página falla, se hace lo de siempre.
                     allowed = Some(*got.as_ref().unwrap_or(&true));
