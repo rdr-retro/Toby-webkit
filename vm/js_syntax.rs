@@ -380,14 +380,34 @@ fn tokenize(source: &str) -> Parse<Vec<Token>> {
 struct Parser {
     source: Rc<str>,
     tokens: Vec<Token>,
+    /// Paréntesis que empiezan los parámetros de una función flecha.
+    arrows: std::collections::HashSet<usize>,
     i: usize,
     depth: usize,
     temp: usize,
 }
+/// Se mira de una pasada qué paréntesis acaban en `=>`. Probando las dos
+/// lecturas en cada uno, los anidados se leerían una y otra vez.
+fn arrows(tokens: &[Token]) -> std::collections::HashSet<usize> {
+    let (mut open, mut found) = (vec![], std::collections::HashSet::new());
+    for (i, t) in tokens.iter().enumerate().filter(|(_, t)| t.kind == Kind::Punct) {
+        match t.text.as_str() {
+            "(" => open.push(i),
+            ")" => {
+                let start = open.pop();
+                if tokens.get(i + 1).is_some_and(|n| n.kind == Kind::Punct && n.text == "=>") { found.extend(start) }
+            }
+            _ => {}
+        }
+    }
+    found
+}
 pub(super) fn parse(s: &str) -> Parse<Tree> {
+    let tokens = tokenize(s)?;
     let mut p = Parser {
         source: Rc::from(s),
-        tokens: tokenize(s)?,
+        arrows: arrows(&tokens),
+        tokens,
         i: 0,
         depth: 0,
         temp: 0,
@@ -872,10 +892,19 @@ impl Parser {
                     let temp = format!("__param{}", self.temp);
                     let mut entries = vec![];
                     self.destructure(&mut entries, Rc::new(Name(temp.clone())))?;
-                    defaults.push(Rc::new(Decl("let".into(), entries)));
                     if self.eat("=") {
-                        let _ = self.expr(2)?;
+                        let value = self.expr(2)?;
+                        defaults.push(Rc::new(Cond(
+                            Rc::new(Binary(
+                                "===".into(),
+                                Rc::new(Name(temp.clone())),
+                                Rc::new(Name("undefined".into())),
+                            )),
+                            Rc::new(Binary("=".into(), Rc::new(Name(temp.clone())), value)),
+                            Rc::new(Empty),
+                        )));
                     }
+                    defaults.push(Rc::new(Decl("let".into(), entries)));
                     args.push(temp);
                     if self.eat(")") {
                         break;
@@ -980,9 +1009,11 @@ impl Parser {
                         return Err(offset);
                     }
                     let src: String = chars[i + 2..j - 1].iter().collect();
+                    let tokens = tokenize(&src)?;
                     let mut sub = Parser {
                         source: Rc::from(src.as_str()),
-                        tokens: tokenize(&src)?,
+                        arrows: arrows(&tokens),
+                        tokens,
                         i: 0,
                         depth: self.depth,
                         temp: 0,
@@ -1036,9 +1067,11 @@ impl Parser {
                         return Err(offset);
                     }
                     let src: String = chars[i + 2..j - 1].iter().collect();
+                    let tokens = tokenize(&src)?;
                     let mut sub = Parser {
                         source: Rc::from(src.as_str()),
-                        tokens: tokenize(&src)?,
+                        arrows: arrows(&tokens),
+                        tokens,
                         i: 0,
                         depth: self.depth,
                         temp: 0,
@@ -1468,13 +1501,11 @@ fn rewrite_super(tree: &Tree, base: &Tree, is_static: bool) -> Tree {
     fn atom(&mut self) -> Parse<Tree> {
         let start = self.t().offset;
         if self.eat("(") {
-            let save = self.i;
-            if let Ok(params) = self.params() {
-                if self.eat("=>") {
-                    return self.arrow(params, start);
-                }
+            if self.arrows.contains(&(self.i - 1)) {
+                let params = self.params()?;
+                self.need("=>")?;
+                return self.arrow(params, start);
             }
-            self.i = save;
             let x = self.expr(1)?;
             self.need(")")?;
             return Ok(x);

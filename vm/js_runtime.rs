@@ -152,6 +152,10 @@ struct State {
     now: u64,
     effects: super::super::ScriptEffects,
     native_props: BTreeMap<&'static str, BTreeMap<String, V>>,
+    /// Lo que una página cuelga de una función del navegador, como `String.x`.
+    native_ids: BTreeMap<&'static str, usize>,
+    /// Un valor de cada tipo básico, para leer sus métodos en `X.prototype`.
+    samples: BTreeMap<&'static str, V>,
     listeners: Vec<Listener>,
     preview: Option<(Node, usize)>,
     base: String,
@@ -196,6 +200,11 @@ struct Vm<'a> {
 const DOM_WRITE_BUDGET: usize = 65_536;
 const PENDING_BUDGET: usize = 4_096;
 const TIME_BUDGET_SECS: u64 = 180;
+/// Se mira una sola vez: preguntarlo en cada acceso cuesta más que el acceso.
+fn debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ASTEROID_JS_DEBUG").is_some())
+}
 const GLOBAL: usize = 0;
 const DOC: usize = 1;
 const LOCATION: usize = 5;
@@ -907,6 +916,8 @@ impl<'a> Vm<'a> {
                 now: 0,
                 effects: Default::default(),
                 native_props: BTreeMap::new(),
+                native_ids: BTreeMap::new(),
+                samples: BTreeMap::new(),
                 listeners: vec![],
                 preview: None,
                 base: base.to_string(),
@@ -1109,6 +1120,7 @@ impl<'a> Vm<'a> {
             ("protocol", format!("{scheme}:")),
             ("host", host.to_string()),
             ("hostname", host.split(':').next().unwrap_or("").to_string()),
+            ("port", host.split_once(':').map_or("", |h| h.1).to_string()),
             ("origin", format!("{scheme}://{host}")),
             (
                 "pathname",
@@ -2362,8 +2374,71 @@ impl<'a> Vm<'a> {
             _ => Num(0.),
         })
     }
+    fn native_object(&mut self, name: &'static str) -> Res<usize> {
+        if let Some(i) = self.state.native_ids.get(name) { return Ok(*i) }
+        let i = self.alloc(Object::default())?;
+        self.state.native_ids.insert(name, i);
+        Ok(i)
+    }
     fn get(&mut self, base: &V, k: &str) -> Res {
-        if std::env::var_os("ASTEROID_JS_DEBUG").is_some() {
+        if let Native(name) = base {
+            if let Some(&i) = self.state.native_ids.get(name) {
+                if let Some((getter, _)) = self.accessor(i, k) {
+                    return if getter == U { Ok(U) } else { self.invoke(getter, base.clone(), vec![]) };
+                }
+                if let Some(v) = self.state.heap[i].props.get(k) { return Ok(v.clone()) }
+            }
+        }
+        let got = self.get_own(base, k)?;
+        if got != U || k == "constructor" { return Ok(got) }
+        // Métodos colgados del prototipo de un tipo básico.
+        let kind = match base {
+            Str(_) => "String",
+            Num(_) => "Number",
+            Bool(_) => "Boolean",
+            Native(_) => "Function",
+            Obj(i) if self.state.heap[*i].function.is_some() || self.state.heap[*i].bound.is_some() => "Function",
+            Obj(i) => {
+                let Some(name) = self.state.prototypes.iter().find(|(_, p)| *p == i).map(|(n, _)| *n) else { return Ok(U) };
+                return self.sample(name, k);
+            }
+            _ => return Ok(U),
+        };
+        let mut at = self.state.prototypes.get(kind).copied();
+        while let Some(i) = at {
+            if let Some(v) = self.state.heap[i].props.get(k) { return Ok(v.clone()) }
+            at = self.state.heap[i].prototype;
+        }
+        Ok(U)
+    }
+    /// `String.prototype.trim` y parecidos: el mismo que tiene cualquier texto.
+    fn sample(&mut self, name: &'static str, k: &str) -> Res {
+        let value = match self.state.samples.get(name) {
+            Some(v) => v.clone(),
+            None => {
+                let v = match name {
+                    "String" => text(""),
+                    "Number" => Num(0.),
+                    "Boolean" => Bool(false),
+                    "Function" => Native("observer.noop"),
+                    "Array" => self.array(vec![])?,
+                    "Date" | "Map" | "Set" | "WeakMap" | "WeakSet" => self.native(name, U, vec![]).unwrap_or(U),
+                    "RegExp" => self.regexp("a", "")?,
+                    "Promise" => self.native("Promise.resolve", Native("Promise"), vec![])?,
+                    "ArrayBuffer" | "DataView" => { let b = self.native("ArrayBuffer", U, vec![Num(8.)]).unwrap_or(U); if name == "DataView" { self.native("DataView", U, vec![b]).unwrap_or(U) } else { b } }
+                    n if n.ends_with("Array") => self.native(n, U, vec![Num(0.)]).unwrap_or(U),
+                    _ => U,
+                };
+                self.state.samples.insert(name, v.clone());
+                v
+            }
+        };
+        if matches!(value, U | Null) { return Ok(U) }
+        let found = self.get_own(&value, k)?;
+        Ok(if self.callable(&found) { found } else { U })
+    }
+    fn get_own(&mut self, base: &V, k: &str) -> Res {
+        if debug() {
             self.trace.push(format!("{base:?}.{k}"));
             if self.trace.len() > 40 {
                 self.trace.remove(0);
@@ -2401,7 +2476,7 @@ impl<'a> Vm<'a> {
             });
         }
         if matches!(base, U | Null) {
-            if std::env::var_os("ASTEROID_JS_DEBUG").is_some() {
+            if debug() {
                 eprintln!("JS property of {base:?}: .{k}");
             }
             return Err(Error("property of null or undefined"));
@@ -3181,7 +3256,7 @@ impl<'a> Vm<'a> {
             obj.lazy_args = None;
         }
         if obj.constant.contains(&k) {
-            if std::env::var_os("ASTEROID_JS_DEBUG").is_some() {
+            if debug() {
                 eprintln!("JS assignment to constant: {k} on Obj({id}) trace={}", self.trace.join(" -> "));
             }
             return Err(Error("assignment to constant"));
@@ -3321,7 +3396,7 @@ impl<'a> Vm<'a> {
             }
             current = obj.parent;
         }
-        if std::env::var_os("ASTEROID_JS_DEBUG").is_some() {
+        if debug() {
             eprintln!("JS unbound identifier: {k}");
         }
         Err(Error("unbound identifier"))
@@ -3352,8 +3427,13 @@ impl<'a> Vm<'a> {
                 let k = self.property_key(key, env)?;
                 if let Obj(id) = obj {
                     Ok((id, k))
-                } else {
+                } else if let Native(name) = obj {
+                    Ok((self.native_object(name)?, k))
+                } else if matches!(obj, U | Null) {
                     Err(Error("invalid property assignment"))
+                } else {
+                    // En un número o un texto se pierde, sin más.
+                    Ok((self.alloc(Object::default())?, k))
                 }
             }
             _ => Err(Error("invalid assignment")),
@@ -3551,7 +3631,7 @@ impl<'a> Vm<'a> {
                 } else {
                     (self.operand(callee, env)?, Obj(GLOBAL))
                 };
-                if std::env::var_os("ASTEROID_JS_DEBUG").is_some()
+                if debug()
                     && !self.callable(&f)
                 {
                     let what = match callee.as_ref() {
@@ -3663,31 +3743,7 @@ impl<'a> Vm<'a> {
             }
             N::ForOf(names, x, body) => {
                 let value = self.eval(x, env)?;
-                let mut items: Vec<V> = Vec::new();
-                match &value {
-                    Str(text) => {
-                        if text.len() > 16384 {
-                            return Err(Error("enumeration budget"));
-                        }
-                        items = text.chars().map(|c| V::Str(c.to_string().into())).collect();
-                    }
-                    Obj(i) => {
-                        // Array, NodeList/HTMLCollection y array-like:
-                        // length numérico e índices 0..length.
-                        let len = match self.get(&value, "length")? {
-                            Num(n) if n >= 0. => (n as usize).min(16384),
-                            _ => 0,
-                        };
-                        if len > 0 || self.state.heap[*i].array {
-                            for index in 0..len {
-                                items.push(self.get(&value, &index.to_string())?);
-                            }
-                        } else if let Ok(iter_fn) = self.get(&value, "Symbol.iterator") {
-                            let _ = iter_fn;
-                        }
-                    }
-                    _ => return Err(Error("value is not iterable")),
-                }
+                let items = self.iterate(&value)?;
                 let boundary = self.state.heap.len();
                 for item in items {
                     for (key, name) in names {
@@ -3828,26 +3884,53 @@ impl<'a> Vm<'a> {
         }
     }
     // Fuse only bounded lists of immediate operands into a call or array.
+    /// Todo lo que da un valor al recorrerlo.
+    fn iterate(&mut self, value: &V) -> Res<Vec<V>> {
+        const MOST: usize = 262_144;
+        let Obj(i) = value else {
+            return match value {
+                Str(t) => {
+                    self.charge(t.len() * 16)?;
+                    Ok(t.chars().map(|c| V::Str(c.to_string().into())).collect())
+                }
+                _ => Err(Error("value is not iterable")),
+            };
+        };
+        if !self.state.heap[*i].array {
+            // Los que traen su propio iterador mandan.
+            let own = self.get(value, "Symbol.iterator")?;
+            let own = if own == U { self.get(value, &Symbol(1).string())? } else { own };
+            if self.callable(&own) && !matches!(own, Native(_)) {
+                let it = self.invoke(own, value.clone(), vec![])?;
+                return self.drain(&it, MOST);
+            }
+        }
+        let len = self.get(value, "length")?;
+        if len == U {
+            let next = self.get(value, "next")?;
+            if self.callable(&next) { return self.drain(value, MOST) }
+        }
+        let len = match len { Num(n) if n >= 0. => (n as usize).min(MOST), _ => 0 };
+        let mut out = Vec::with_capacity(len.min(1024));
+        for n in 0..len { out.push(self.get(value, &n.to_string())?) }
+        Ok(out)
+    }
+    fn drain(&mut self, it: &V, most: usize) -> Res<Vec<V>> {
+        let next = self.get(it, "next")?;
+        let mut out = Vec::new();
+        while out.len() < most {
+            let step = self.invoke(next.clone(), it.clone(), vec![])?;
+            if self.get(&step, "done")?.truth() { return Ok(out) }
+            out.push(self.get(&step, "value")?);
+        }
+        Err(Error("enumeration budget"))
+    }
     fn values(&mut self, items: &[Tree], env: usize) -> Res<Vec<V>> {
         let mut out = Vec::new();
         for x in items {
             if let N::Spread(inner) = x.as_ref() {
                 let value = self.eval(inner, env)?;
-                match &value {
-                    Str(text) => {
-                        out.extend(text.chars().map(|c| V::Str(c.to_string().into())));
-                    }
-                    Obj(_) => {
-                        let len = match self.get(&value, "length")? {
-                            Num(n) if n >= 0. => (n as usize).min(16384),
-                            _ => 0,
-                        };
-                        for index in 0..len {
-                            out.push(self.get(&value, &index.to_string())?);
-                        }
-                    }
-                    _ => return Err(Error("value is not iterable")),
-                }
+                out.extend(self.iterate(&value)?);
             } else if items.len() <= 8 {
                 out.push(self.operand(x, env)?);
             } else {
@@ -4077,7 +4160,7 @@ impl<'a> Vm<'a> {
             Obj(i) => self.user_call(i, receiver, args),
             Native(name) => self.native(name, receiver, args),
             other => {
-                if std::env::var_os("ASTEROID_JS_DEBUG").is_some() {
+                if debug() {
                     eprintln!("JS value is not callable: {other:?}");
                 }
                 Err(Error("value is not callable"))
@@ -4111,7 +4194,8 @@ impl<'a> Vm<'a> {
         if let Some(focused) = &self.state.focused {
             record(&mut work, focused);
         }
-        for v in self.net_roots().iter().chain(&self.typed) {
+        work.extend(self.state.native_ids.values().copied());
+        for v in self.net_roots().iter().chain(&self.typed).chain(self.state.samples.values()) {
             record(&mut work, v);
         }
         for job in &self.state.pending {
@@ -4662,7 +4746,7 @@ impl<'a> Vm<'a> {
         }
     }
     fn native(&mut self, name: &'static str, receiver: V, args: Vec<V>) -> Res {
-        let debug = std::env::var_os("ASTEROID_JS_DEBUG").is_some();
+        let debug = debug();
         let result = self.native_inner(name, receiver, args);
         if debug && result.is_err() {
             eprintln!("JS native failed: {name}");
@@ -5309,7 +5393,7 @@ impl<'a> Vm<'a> {
                         .map_or(Null, Obj));
                 }
                 let Obj(i) = first else {
-                    if std::env::var_os("ASTEROID_JS_DEBUG").is_some() {
+                    if debug() {
                         eprintln!("JS expected object in {name}: {first:?}");
                     }
                     return Err(Error("expected object"));
@@ -5329,7 +5413,7 @@ impl<'a> Vm<'a> {
                     return Ok(first);
                 }
                 let Obj(i) = first else {
-                    if std::env::var_os("ASTEROID_JS_DEBUG").is_some() {
+                    if debug() {
                         eprintln!("JS expected object in {name}: {first:?}");
                     }
                     return Err(Error("expected object"));
@@ -5365,7 +5449,7 @@ impl<'a> Vm<'a> {
             }
             "keys" | "values" | "entries" => {
                 let Obj(i) = first else {
-                    if std::env::var_os("ASTEROID_JS_DEBUG").is_some() {
+                    if debug() {
                         eprintln!("JS expected object in {name}: {first:?}");
                     }
                     return Err(Error("expected object"));
@@ -5393,7 +5477,7 @@ impl<'a> Vm<'a> {
             }
             "assign" => {
                 let Obj(target) = first.clone() else {
-                    if std::env::var_os("ASTEROID_JS_DEBUG").is_some() {
+                    if debug() {
                         eprintln!("JS expected object in {name}: {first:?}");
                     }
                     return Err(Error("expected object"));
@@ -6662,7 +6746,13 @@ impl<'a> Vm<'a> {
             }
             "event.getModifierState" => Ok(Bool(false)),
             "event.composedPath" => self.array(vec![]),
-            "console.log" => Ok(U),
+            "console.log" => {
+                if self.net.is_some() && self.state.frame_log.len() < 400 && std::env::var_os("TOBY_REGISTRO").is_some() {
+                    let line = args.iter().map(|a| match a { Obj(_) => self.get(a, "message").map(|m| if m == U { a.string() } else { m.string() }).unwrap_or_default(), v => v.string() }).collect::<Vec<_>>().join(" ");
+                    self.state.frame_log.push(format!("consola: {line}"));
+                }
+                Ok(U)
+            }
             "URL.createObjectURL" => {
                 self.sequence += 1;
                 if let Obj(i) = first.clone() {
@@ -8121,7 +8211,7 @@ impl<'a> Vm<'a> {
                 continue;
             }
             let Some(el) = find_mut(root, detached, &id) else {
-                if std::env::var_os("ASTEROID_JS_DEBUG").is_some() {
+                if debug() {
                     eprintln!("JS missing DOM target: id={id:?} key={key:?} write={write_index}");
                 }
                 return Err(Error("missing DOM target"));
@@ -8369,7 +8459,7 @@ pub(super) fn execute(
         let tree = match super::syntax::parse(&source) {
             Ok(t) => t,
             Err(at) => {
-                if std::env::var_os("ASTEROID_JS_DEBUG").is_some() {
+                if debug() {
                     let from = at.saturating_sub(80);
                     let to = (at + 80).min(source.len());
                     let mut from = from;
@@ -8401,7 +8491,7 @@ pub(super) fn execute(
                 completed.insert(number);
             }
             Err(err) => {
-                if std::env::var_os("ASTEROID_JS_DEBUG").is_some() {
+                if debug() {
                     if let Flow::Throw(value) = &err {
                         let message = vm
                             .get(value, "message")
@@ -8451,7 +8541,7 @@ pub(super) fn execute(
         let saved = live.is_none().then(|| (vm.state.clone(), vm.root.clone()));
         let before = vm.steps;
         if let Err(e) = vm.run_job(job).and_then(|_| vm.flush(title)) {
-            if std::env::var_os("ASTEROID_JS_DEBUG").is_some() {
+            if debug() {
                 if let Flow::Throw(value) = &e {
                     let message = vm
                         .get(value, "message")

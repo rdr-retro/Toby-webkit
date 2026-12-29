@@ -44,3 +44,7 @@ Google: el formulario se envía bien y su script se ejecuta entero, pero respond
 `web::open_live` abre la página en su hilo y devuelve una `OpenPage`: se le mandan sucesos (`live::Act`) y responde con la página cambiada (`live::Update`) y con si deja hacer lo de siempre (seguir el enlace, enviar). Está en `vm/js_live.rs`; `vm/js_prelude.js` tiene `fetch`, `XMLHttpRequest` y `setInterval`. Lo de otros sitios solo se lee con su permiso (CORS). Al salir de la página su hilo se para.
 
 `--pulsa TEXTO` (repetible) pulsa lo que tenga ese texto usando la ventana sin abrirla, y `--banco` mide los milisegundos por imagen.
+
+## Captcha de Google
+
+Se prueba en `https://www.google.com/recaptcha/api2/demo`, no con búsquedas (bloquean la conexión). Su script ya se lee y arranca, pero el intérprete actual no da para él: los objetos no guardan el orden de sus claves, `Function` y los `set` de un objeto literal fallan, los `ArrayBuffer` no se comparten entre vistas, no hay generadores, `Proxy` ni etiquetas. Antes hay que rehacer el núcleo de JavaScript; después, `iframe` como página viva aparte con `postMessage` y `MessageChannel`.

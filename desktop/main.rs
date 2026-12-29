@@ -2413,6 +2413,16 @@ mod tests {
     }
 
     #[test]
+    fn nested_brackets_are_read_once_and_built_ins_can_be_extended() {
+        // Leído de las dos maneras en cada nivel, esto no acabaría nunca.
+        let deep = format!("{}1{}", "(0,".repeat(60), ")".repeat(60));
+        let (b, _rx) = alive(&format!("<!doctype html><body><p id=p></p><script>var x={deep};String.doble=function(s){{return s+s}};String.prototype.eco=function(){{return this+'!'}};\
+            var o={{}};o[Symbol.iterator]=function(){{var n=0;return{{next:function(){{return n<3?{{value:n++,done:false}}:{{done:true}}}}}}}};var t='';for(var v of o)t+=v;\
+            document.getElementById('p').textContent=[x,String.doble('a'),'b'.eco(),t,String.prototype.slice.call('hola',1),String.fromCodePoint(233)].join(' ')</script>"));
+        assert!(says(&b, "1 aa b! 012 ola é"));
+    }
+
+    #[test]
     fn page_adapts_to_the_drawer_and_its_width() {
         let (mut b, _rx) = alive("<!doctype html><style>#a{display:none}@media(max-width:700px){#a{display:block}}</style><body><p id=a>estrecha</p><p id=w>ancha</p><script>addEventListener('resize',function(){document.getElementById('w').textContent='mide '+innerWidth})</script>");
         assert!(!says(&b, "estrecha"));

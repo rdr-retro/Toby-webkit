@@ -106,4 +106,32 @@
     return id;
   };
   window.clearInterval = window.clearTimeout = (function(stop){ return function(id){ if (id in running) { stop(running[id]); delete running[id]; } else stop(id); }; })(window.clearTimeout);
+
+  // Lo que falta en los tipos básicos.
+  function add(to, all){ if (to) Object.keys(all).forEach(function(k){ if (to[k] === undefined) to[k] = all[k]; }); }
+  add(String, {
+    fromCodePoint: function(){ var out = ''; for (var i = 0; i < arguments.length; i++) { var c = Number(arguments[i]); if (!(c >= 0 && c <= 0x10ffff) || c % 1) throw new RangeError('Invalid code point ' + arguments[i]); out += c > 0xffff ? String.fromCharCode(0xd800 + ((c - 0x10000) >> 10), 0xdc00 + ((c - 0x10000) & 0x3ff)) : String.fromCharCode(c); } return out; }
+  });
+  add(Math, {
+    sinh: function(x){ return (Math.exp(x) - Math.exp(-x)) / 2; }, cosh: function(x){ return (Math.exp(x) + Math.exp(-x)) / 2; },
+    tanh: function(x){ if (x > 20) return 1; if (x < -20) return -1; var a = Math.exp(x), b = Math.exp(-x); return (a - b) / (a + b); },
+    asinh: function(x){ return x < 0 ? -Math.asinh(-x) : x === Infinity ? x : Math.log(x + Math.sqrt(x * x + 1)); }, acosh: function(x){ return Math.log(x + Math.sqrt(x * x - 1)); }, atanh: function(x){ return Math.log((1 + x) / (1 - x)) / 2; },
+    expm1: function(x){ return Math.abs(x) < 1e-5 ? x + x * x / 2 : Math.exp(x) - 1; }, log1p: function(x){ return Math.abs(x) < 1e-5 ? x - x * x / 2 : Math.log(1 + x); }
+  });
+  add(Object, {
+    hasOwn: function(o, k){ return Object.prototype.hasOwnProperty.call(o, k); },
+    getOwnPropertySymbols: function(){ return []; },
+    getOwnPropertyDescriptors: function(o){ var out = {}; Object.getOwnPropertyNames(o).forEach(function(k){ out[k] = Object.getOwnPropertyDescriptor(o, k); }); return out; }
+  });
+  add(Promise, {
+    allSettled: function(list){ return Promise.all(Array.from(list).map(function(p){ return Promise.resolve(p).then(function(v){ return { status: 'fulfilled', value: v }; }, function(e){ return { status: 'rejected', reason: e }; }); })); },
+    any: function(list){ return new Promise(function(ok, no){ var all = Array.from(list), left = all.length, bad = []; if (!left) no(new Error('All promises were rejected')); all.forEach(function(p, i){ Promise.resolve(p).then(ok, function(e){ bad[i] = e; if (!--left) { var x = new Error('All promises were rejected'); x.errors = bad; no(x); } }); }); }); }
+  });
+  add(Array.prototype, {
+    findLast: function(f, t){ for (var i = this.length - 1; i >= 0; i--) if (f.call(t, this[i], i, this)) return this[i]; },
+    findLastIndex: function(f, t){ for (var i = this.length - 1; i >= 0; i--) if (f.call(t, this[i], i, this)) return i; return -1; },
+    lastIndexOf: function(v){ for (var i = this.length - 1; i >= 0; i--) if (this[i] === v) return i; return -1; },
+    reduceRight: function(f, v){ var i = this.length - 1; if (arguments.length < 2) v = this[i--]; for (; i >= 0; i--) v = f(v, this[i], i, this); return v; },
+    toSorted: function(f){ return this.slice().sort(f); }, toReversed: function(){ return this.slice().reverse(); }
+  });
 })();
