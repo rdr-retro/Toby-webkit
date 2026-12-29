@@ -13,7 +13,7 @@
 //!   padding `(12, 22, 12, 0)`, rows `Inicio` and `Ajustes` of `58px` height and
 //!   `17px` text, footer `Nueva pestaña` blue pill `#1762df` + `ic_tabs` circle).
 //! - Content (`page`) slides right by `menuOffset`, gains rounded corners
-//!   `48 * fraction` and is covered by a `0x16000000` scrim (click to close).
+//!   `24 * fraction` (below the tab bar) and is covered by a `0x16000000` scrim (click to close).
 
 use crate::fonts::{FontBook, FontKey};
 use crate::paint::Canvas;
@@ -96,6 +96,7 @@ const AJUSTES_HTML: &str = concat!(
     "<h2>Menú lateral</h2>",
     "<ul>",
     "<li>Botón circular bajo la barra de pestañas: abre o cierra este menú (igual que en Toby nav para Android).</li>",
+    "<li>Arrastra su borde derecho para hacerlo más ancho o más estrecho.</li>",
     "<li><b>Inicio</b> abre la página local <code>about:inicio</code>.</li>",
     "<li><b>Nueva pestaña</b> abre otra pestaña en memoria; también puedes usar <code>+</code> arriba, <code>Ctrl+T</code> o el botón circular de puntos para la lista «Pestañas».</li>",
     "</ul>",
@@ -131,8 +132,25 @@ pub fn local_about_html(url: &str) -> Option<&'static str> {
     }
 }
 
+const DRAWER_W: f32 = 240.0;
+const DRAWER_MIN_W: f32 = 200.0;
+/// Page strip that always stays visible beside the open drawer.
+const DRAWER_REST: f32 = 90.0;
+/// Half width of the strip that grabs the drawer edge.
+const DRAWER_GRIP: f32 = 5.0;
+
+thread_local! {
+    /// Width chosen by dragging the edge (the whole UI runs in one thread).
+    static DRAWER: std::cell::Cell<f32> = const { std::cell::Cell::new(DRAWER_W) };
+}
+
+/// The drawer edge follows the mouse, within the limits of `menu_offset`.
+pub fn resize_drawer(x: f32, win_w: f32) {
+    DRAWER.set(x.max(DRAWER_MIN_W).min((win_w - DRAWER_REST).max(DRAWER_MIN_W)));
+}
+
 pub fn menu_offset(win_w: f32) -> f32 {
-    (win_w - (106.0f32).max(win_w * 0.16)).max(0.0)
+    DRAWER.get().min(win_w - DRAWER_REST).max(0.0)
 }
 
 pub fn content_x_offset(progress: f32, win_w: f32) -> f32 {
@@ -149,6 +167,8 @@ pub struct MenuUi {
     pub progress: f32,
     pub tabs_view: bool,
     pub dirty: bool,
+    /// The drawer edge is being dragged.
+    pub resizing: bool,
     anim_from: f32,
     anim_start: Option<Instant>,
 }
@@ -160,6 +180,7 @@ impl MenuUi {
             progress: 0.0,
             tabs_view: false,
             dirty: true,
+            resizing: false,
             anim_from: 0.0,
             anim_start: None,
         }
@@ -251,7 +272,7 @@ fn footer_rects(win_w: f32, win_h: f32) -> (Rect4, Rect4) {
 
 fn tabs_close_rect(win_w: f32) -> Rect4 {
     let drawer_w = menu_offset(win_w);
-    (drawer_w - 12.0 - 92.0, MENU_TOP, 92.0, 48.0)
+    (drawer_w - 12.0 - 72.0, MENU_TOP + 6.0, 72.0, 36.0)
 }
 
 fn tabs_list_bottom(win_h: f32) -> f32 {
@@ -783,6 +804,7 @@ pub enum MenuAction {
     ToggleButton,
     Address,
     Dismiss,
+    ResizeDrawer,
     Home,
     Settings,
     NewTab,
@@ -807,6 +829,7 @@ pub fn is_pointer_action(a: &MenuAction) -> bool {
             | MenuAction::Swallow
             | MenuAction::Dismiss
             | MenuAction::Address
+            | MenuAction::ResizeDrawer
             | MenuAction::DragWindow
     )
 }
@@ -934,6 +957,9 @@ pub fn action_at(
         return MenuAction::PassToPage;
     }
     let dx = content_x_offset(progress, win_w);
+    if progress >= 1.0 && (x - dx).abs() <= DRAWER_GRIP {
+        return MenuAction::ResizeDrawer;
+    }
     if x >= dx {
         return MenuAction::Dismiss;
     }
@@ -1219,7 +1245,7 @@ fn draw_tabs_view(
     mouse: (f32, f32),
 ) {
     let title = format!("Pestañas ({})", tabs.len());
-    let hkey = FontKey::new(18.0, true, false, false);
+    let hkey = FontKey::new(16.0, true, false, false);
     draw_label(
         canvas,
         fonts,
@@ -1237,7 +1263,7 @@ fn draw_tabs_view(
     } else {
         0xfff0_f5ff
     };
-    canvas.fill_round_rect(cr.0, cr.1, cr.2, cr.3, 24.0, cr_bg);
+    canvas.fill_round_rect(cr.0, cr.1, cr.2, cr.3, 18.0, cr_bg);
     let ckey = FontKey::new(14.0, true, false, false);
     let cl = "Cerrar";
     let clw = fonts.measure(ckey, cl);
@@ -1511,14 +1537,21 @@ pub fn compose_frame(
 
     // Layer order inside `content`: page (0), address (elevation 6),
     // dismiss veil (elevation 8). Menu button and top tab bar stay above the veil.
-    let radius = 48.0 * progress;
-    out.push_clip(offset, 0.0, w as f32, h as f32, radius);
+    // The rounded corners start below the tab bar, which would cover them.
+    let radius = 24.0 * progress;
+    out.push_clip(offset, TAB_BAR_H, w as f32, (h as f32 - TAB_BAR_H).max(1.0), radius);
     out.blit(page, offset.round() as i32, 0);
     draw_address_pill(&mut out, fonts, addr, progress, w as f32);
     if progress > 0.0 {
         out.fill_rect(offset, 0.0, w as f32, h as f32, SCRIM);
     }
     out.pop_clip();
+    if progress >= 1.0 {
+        // Grip that shows the edge can be dragged.
+        let hover = action_at(mouse.0, mouse.1, w as f32, h as f32, progress, open, tabs_view, tabs.len()) == MenuAction::ResizeDrawer;
+        let mid = (h as f32 + TAB_BAR_H) * 0.5;
+        out.fill_round_rect(offset - 7.0, mid - 20.0, 4.0, 40.0, 2.0, if hover { BLUE } else { 0x3020_2833 });
+    }
 
     draw_menu_button(&mut out, progress, w as f32, mouse);
     draw_tab_bar(&mut out, fonts, w as f32, tabs, maximized, mouse);
@@ -1534,7 +1567,7 @@ mod tests {
         let w = 1120.0;
         let h = 760.0;
         let offset = menu_offset(w);
-        assert!((offset - (1120.0 - 179.2)).abs() < 1e-3);
+        assert_eq!(offset, DRAWER_W);
 
         // Closed: click inside circle toggles; outside passes to page.
         assert_eq!(
@@ -1581,9 +1614,19 @@ mod tests {
             MenuAction::Dismiss
         );
         assert_eq!(
-            action_at(400.0, 400.0, w, h, 1.0, true, false, 1),
+            action_at(150.0, 400.0, w, h, 1.0, true, false, 1),
             MenuAction::Swallow
         );
+        // The edge can be dragged, within limits, only when fully open.
+        assert_eq!(action_at(offset + 2.0, 400.0, w, h, 1.0, true, false, 1), MenuAction::ResizeDrawer);
+        assert_ne!(action_at(offset * 0.5, 400.0, w, h, 0.5, true, false, 1), MenuAction::ResizeDrawer);
+        resize_drawer(500.0, w);
+        assert_eq!(menu_offset(w), 500.0);
+        assert_eq!(menu_offset(412.0), 412.0 - DRAWER_REST, "a narrow window keeps part of the page");
+        resize_drawer(10.0, w);
+        assert_eq!(menu_offset(w), DRAWER_MIN_W);
+        resize_drawer(5000.0, w);
+        assert_eq!(menu_offset(w), w - DRAWER_REST);
     }
 
     #[test]
@@ -1683,10 +1726,10 @@ mod tests {
             (0.0, 0.0),
         );
         let fb_open = open_img.to_framebuffer();
-        // Drawer background at (200, 400) is white, scrimmed page at (offset+300, 400) is dimmed green.
-        assert_eq!(fb_open[(400 * 640 + 200) as usize], 0xffff_ffff);
+        // Drawer background at (100, 400) is white, scrimmed page at (offset+300, 400) is dimmed green.
+        assert_eq!(fb_open[(400 * 640 + 100) as usize], 0xffff_ffff);
         let off = content_x_offset(1.0, 640.0).round() as usize;
-        assert_eq!(off, 534);
+        assert_eq!(off, 240);
         assert!(off + 60 < 640);
         let dim = fb_open[(400 * 640 + off + 60) as usize];
         assert_ne!(dim, 0xff12_ab34, "page should be under dismiss scrim");
@@ -1698,6 +1741,10 @@ mod tests {
         // Floating button rides with content at dx + 10 (still white outside icon strokes).
         assert_eq!(fb_open[(47 * 640 + off + 25) as usize], 0xffff_ffff);
         assert!(is_ink(fb_open[(56 * 640 + off + 20) as usize]));
+        // The page corner is cut right below the tab bar.
+        let corner = (TAB_BAR_H as usize + 1) * 640 + off + 1;
+        assert_eq!(fb_open[corner], 0xffff_ffff);
+        assert_ne!(fb_open[corner + 40], 0xffff_ffff);
         // Top tab bar is above both drawer and veil (not scrimmed).
         assert_eq!(fb_open[(1 * 640 + 320) as usize], 0xfff3_f6fb);
     }

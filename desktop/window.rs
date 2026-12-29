@@ -29,6 +29,8 @@ pub enum CursorShape {
     Arrow,
     Hand,
     IBeam,
+    /// Left-right arrow: an edge that can be dragged.
+    Sides,
 }
 
 #[derive(Debug, Clone)]
@@ -401,6 +403,7 @@ mod imp {
         arrow: *mut c_void,
         hand_cur: *mut c_void,
         ibeam_cur: *mut c_void,
+        sides_cur: *mut c_void,
     }
 
     fn cursor_handle(state: &WinState) -> *mut c_void {
@@ -408,6 +411,7 @@ mod imp {
             CursorShape::Arrow => state.arrow,
             CursorShape::Hand => state.hand_cur,
             CursorShape::IBeam => state.ibeam_cur,
+            CursorShape::Sides => state.sides_cur,
         }
     }
 
@@ -772,6 +776,7 @@ mod imp {
                 let arrow = LoadCursorW(ptr::null_mut(), 32512usize as *const u16);
                 let hand_cur = LoadCursorW(ptr::null_mut(), 32649usize as *const u16);
                 let ibeam_cur = LoadCursorW(ptr::null_mut(), 32513usize as *const u16);
+                let sides_cur = LoadCursorW(ptr::null_mut(), 32644usize as *const u16);
                 let mut state = Box::new(WinState {
                     frame: Vec::new(),
                     fw: 0,
@@ -781,6 +786,7 @@ mod imp {
                     arrow,
                     hand_cur,
                     ibeam_cur,
+                    sides_cur,
                 });
                 let hwnd = CreateWindowExW(
                     0,
@@ -1220,6 +1226,7 @@ mod imp {
         arrow: c_ulong,
         hand: c_ulong,
         ibeam: c_ulong,
+        sides: c_ulong,
         cursor: CursorShape,
     }
 
@@ -1279,6 +1286,7 @@ mod imp {
                 let arrow = XCreateFontCursor(dpy, 68); // XC_left_ptr
                 let hand = XCreateFontCursor(dpy, 60); // XC_hand2
                 let ibeam = XCreateFontCursor(dpy, 152); // XC_xterm
+                let sides = XCreateFontCursor(dpy, 108); // XC_sb_h_double_arrow
 
                 let w = Self {
                     dpy,
@@ -1299,6 +1307,7 @@ mod imp {
                     arrow,
                     hand,
                     ibeam,
+                    sides,
                     cursor: CursorShape::Arrow,
                 };
                 w.set_title(title);
@@ -1431,6 +1440,7 @@ mod imp {
                     CursorShape::Arrow => self.arrow,
                     CursorShape::Hand => self.hand,
                     CursorShape::IBeam => self.ibeam,
+                    CursorShape::Sides => self.sides,
                 };
                 XDefineCursor(self.dpy, self.win, cur);
                 XFlush(self.dpy);
@@ -1750,6 +1760,9 @@ mod imp {
                     }
                     if self.hand != 0 {
                         XFreeCursor(self.dpy, self.hand);
+                    }
+                    if self.sides != 0 {
+                        XFreeCursor(self.dpy, self.sides);
                     }
                     if self.ibeam != 0 {
                         XFreeCursor(self.dpy, self.ibeam);
@@ -2202,6 +2215,7 @@ mod imp {
         arrow: Id,
         hand: Id,
         ibeam: Id,
+        sides: Id,
         cursor_state: CursorShape,
     }
 
@@ -2347,9 +2361,11 @@ mod imp {
                 let arrow = msg_id(cls("NSCursor"), "arrowCursor");
                 let hand = msg_id(cls("NSCursor"), "pointingHandCursor");
                 let ibeam = msg_id(cls("NSCursor"), "IBeamCursor");
+                let sides = msg_id(cls("NSCursor"), "resizeLeftRightCursor");
                 msg_void(arrow, "retain");
                 msg_void(hand, "retain");
                 msg_void(ibeam, "retain");
+                msg_void(sides, "retain");
 
                 msg_void(pool, "drain");
                 let _ = c_long::MAX;
@@ -2361,6 +2377,7 @@ mod imp {
                     arrow,
                     hand,
                     ibeam,
+                    sides,
                     cursor_state: CursorShape::Arrow,
                 })
             }
@@ -2404,6 +2421,7 @@ mod imp {
                     CursorShape::Arrow => self.arrow,
                     CursorShape::Hand => self.hand,
                     CursorShape::IBeam => self.ibeam,
+                    CursorShape::Sides => self.sides,
                 };
                 msg_void(cur, "set");
                 msg_void(pool, "drain");

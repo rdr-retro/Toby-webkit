@@ -438,7 +438,7 @@ impl Browser {
                     self.follow(&href, win);
                 }
             }
-            MenuAction::Swallow => {}
+            MenuAction::Swallow | MenuAction::ResizeDrawer => {}
             MenuAction::ToggleButton => {
                 // WebActivity.setMenu: `if (open) stopEditing();`
                 if !self.menu.open {
@@ -733,6 +733,9 @@ impl Browser {
 
     fn cursor_shape_at(&self, x: f32, y: f32) -> CursorShape {
         let act = self.menu_action_at(x, y);
+        if act == MenuAction::ResizeDrawer || self.menu.resizing {
+            return CursorShape::Sides;
+        }
         if act == MenuAction::Address {
             return CursorShape::IBeam;
         }
@@ -764,6 +767,11 @@ impl Browser {
         self.mouse = (x, y);
         self.mouse_down = true;
         let w = self.win_size.0 as f32;
+        if self.menu_action_at(x, y) == MenuAction::ResizeDrawer {
+            self.menu.resizing = true;
+            self.paint_dirty = true;
+            return;
+        }
         let page = self.menu_action_at(x, y) == MenuAction::PassToPage && !self.menu.is_active();
         self.fields.pressed = None;
         if !page {
@@ -791,6 +799,11 @@ impl Browser {
 
     fn handle_mouse_move(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
+        if self.menu.resizing {
+            chrome::resize_drawer(x, self.win_size.0 as f32);
+            self.paint_dirty = true;
+            return;
+        }
         if self.mouse_down {
             if let Some(view) = &self.view {
                 self.paint_dirty |= self.fields.drag(&self.seen, x, y, &view.tree, &self.fonts);
@@ -810,6 +823,10 @@ impl Browser {
         self.mouse = (x, y);
         self.mouse_down = false;
         self.addr.dragging = false;
+        if std::mem::take(&mut self.menu.resizing) {
+            self.paint_dirty = true;
+            return;
+        }
         if let Some(f) = &mut self.fields.focus {
             f.edit.dragging = false;
         }
@@ -1199,13 +1216,15 @@ fn run_headless_screenshot(
     );
     let mut addr = chrome::AddressUi::new();
     addr.set_url_display(&final_url);
+    // Para mirar el menú sin ventana: `menu` o `pestañas`.
+    let menu = std::env::var("TOBY_MENU").ok().map(|v| v != "menu");
     let composed = chrome::compose_frame(
         &rendered.canvas,
         &fonts,
         &addr,
-        0.0,
-        false,
-        false,
+        if menu.is_some() { 1.0 } else { 0.0 },
+        menu.is_some(),
+        menu == Some(true),
         &[(page.title.clone(), true)],
         false,
         (-100.0, -100.0),
@@ -1781,6 +1800,22 @@ mod tests {
         b.render_frame();
         typing(&mut b, "!");
         assert_eq!(b.fields.controls[1].value, "hola!");
+    }
+
+    #[test]
+    fn dragging_the_drawer_edge_resizes_it_and_keeps_it_open() {
+        let mut b = test_browser();
+        b.menu.open = true;
+        b.menu.progress = 1.0;
+        let edge = chrome::menu_offset(1000.0);
+        assert_eq!(b.cursor_shape_at(edge, 300.0), CursorShape::Sides);
+        b.handle_mouse_down(edge, 300.0);
+        b.handle_mouse_move(420.0, 310.0);
+        b.handle_mouse_up(420.0, 310.0, None);
+        assert_eq!(chrome::menu_offset(1000.0), 420.0);
+        assert!(b.menu.open && !b.menu.resizing);
+        b.handle_mouse_move(600.0, 310.0);
+        assert_eq!(chrome::menu_offset(1000.0), 420.0);
     }
 
     #[test]
