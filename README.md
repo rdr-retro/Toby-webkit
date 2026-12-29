@@ -1,15 +1,15 @@
-# ASTEROID WebView
+# Toby nav
 
 **No copiamos, interpretamos.**
 
-ASTEROID interpreta HTML, CSS y un subconjunto de JavaScript en Rust. La interfaz de escritorio (`asteroid-desktop`) está escrita al 100 % en Rust y vive en el mismo proceso que el motor: dibuja por software con `tiny-skia` y `ab_glyph` usando fuentes TTF embebidas, y la ventana nativa (Win32, X11 o Cocoa) únicamente presenta píxeles `0xFFRRGGBB`. No hay Python, ni Tk, ni widgets nativos del sistema, ni Chromium/WebKit/V8. curl gestiona HTTP y HTTPS.
+El motor Toby nav interpreta HTML, CSS y un subconjunto de JavaScript en Rust. La interfaz de escritorio (`asteroid-desktop`) está escrita al 100 % en Rust y vive en el mismo proceso que el motor: dibuja por software con `tiny-skia` y `ab_glyph` usando fuentes TTF embebidas, y la ventana nativa (Win32, X11 o Cocoa) únicamente presenta píxeles `0xFFRRGGBB`. No hay Python, ni Tk, ni widgets nativos del sistema, ni Chromium/WebKit/V8. curl gestiona HTTP y HTTPS.
 
 Para retomar el desarrollo desde otra sesión, utiliza el [prompt de continuación](CONTINUAR.md).
 
 ## Toby nav para Android y Asteroid
 
 [Fuentes, recursos y compilación del APK](asteroid-apps/navegador/README.md).
-Toby nav 1.3 para Android incluye el motor ASTEROID en Rust para ARM y ARM64.
+Toby nav 1.3 para Android incluye el motor Toby nav en Rust para ARM y ARM64.
 
 ## Abrir el navegador de escritorio
 

@@ -1,4 +1,4 @@
-//! Box/flow/flex layout and painting of ASTEROID's `Visual` stream.
+//! Box/flow/flex layout and painting of Toby nav's `Visual` stream.
 //!
 //! Everything is laid out in document coordinates and software-rendered into
 //! a tiny-skia pixmap. No native controls are created: form widgets are painted

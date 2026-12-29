@@ -1,0 +1,12 @@
+//! Núcleo de JavaScript de Toby nav, escrito desde cero.
+#![allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub mod ast;
+pub mod big;
+pub mod compile;
+pub mod lex;
+pub mod lib;
+pub mod object;
+pub mod parse;
+pub mod regex;
+pub mod value;
+pub mod vm;

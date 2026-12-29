@@ -1,4 +1,4 @@
-//! ASTEROID desktop shell: 100 % Rust GUI in the same process as the engine.
+//! Toby nav desktop shell: 100 % Rust GUI in the same process as the engine.
 //!
 //! No Tk, no native widgets, no toolbars or native address bar: the top chrome
 //! (circular menu button, drawer and Android's `address` pill) is drawn in
@@ -861,7 +861,7 @@ impl Browser {
         self.scroll_y = 0.0;
         self.content_height = 0.0;
         if let Some(w) = win {
-            w.set_title(&format!("Cargando {resolved} — ASTEROID"));
+            w.set_title(&format!("Cargando {resolved} — Toby nav"));
         }
         self.told_size = self.page_size();
         let vp = page_room(self.told_size);
@@ -897,9 +897,9 @@ impl Browser {
     fn update_title(&self, win: Option<&Window>) {
         let title = match &self.view {
             Some(v) if !v.page_title.trim().is_empty() => {
-                format!("{} — ASTEROID", v.page_title.trim())
+                format!("{} — Toby nav", v.page_title.trim())
             }
-            _ => format!("{} — ASTEROID", self.current_url),
+            _ => format!("{} — Toby nav", self.current_url),
         };
         let title = if self.loading {
             format!("{title} (cargando)")
@@ -1293,7 +1293,7 @@ impl Browser {
                     lines.push(self.current_url.clone());
                     lines.push(err.clone());
                 } else {
-                    lines.push("ASTEROID".to_owned());
+                    lines.push("Toby nav".to_owned());
                 }
                 let max_w = (w as f32 - 80.0).max(80.0);
                 let mut y = chrome::TOP_PAD + 20.0;
@@ -1791,7 +1791,7 @@ fn run_self_test() -> Result<(), String> {
 fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
     let jar = prepare_jar();
     let fonts = FontBook::new();
-    let mut win = Window::new("ASTEROID", size.0, size.1)?;
+    let mut win = Window::new("Toby nav", size.0, size.1)?;
     let actual_size = win.size();
     let actual_size = if actual_size.0 > 0 && actual_size.1 > 0 {
         actual_size

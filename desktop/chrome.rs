@@ -91,7 +91,7 @@ const AJUSTES_HTML: &str = concat!(
     "code{font-family:monospace;background:#e4ecf8;color:#173d79;padding:2px 5px;border-radius:4px}",
     "</style></head><body>",
     "<h1>Ajustes de escritorio</h1>",
-    "<p>Motor propio <b>ASTEROID</b> · «No copiamos, interpretamos». Interfaz 100% Rust por software, sin widgets nativos.</p>",
+    "<p>Motor propio <b>Toby nav</b> · «No copiamos, interpretamos». Interfaz 100% Rust por software, sin widgets nativos.</p>",
     "<h2>Ventana sin bordes y barra de pestañas</h2>",
     "<ul>",
     "<li>La ventana no tiene barra de título nativa: las pestañas son píldoras en la fila superior.</li>",
