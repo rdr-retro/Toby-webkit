@@ -36,6 +36,12 @@ pub(crate) struct Geometry {
     pub opacity: f32,
     pub hidden: bool,
     pub overflow_hidden: bool,
+    /// Lo que no cabe se ve desplazando la caja por dentro.
+    pub scrolls: bool,
+    /// Los clics la atraviesan (se hereda).
+    pub untouchable: bool,
+    /// Pide el cursor de mano (se hereda).
+    pub pointer: bool,
     pub max_height: Option<f32>,
     pub flex_grow: f32,
     pub flex_shrink: f32,
@@ -110,7 +116,7 @@ impl Default for Geometry {
             column: false, gap: 0., justify: 0, items: 0, valign: 0,
             fill: None, italic: false, pre: false, position: 0,
             inset: [None; 4], inset_pct: [None; 4], opacity: 1.,
-            hidden: false, overflow_hidden: false, max_height: None,
+            hidden: false, overflow_hidden: false, scrolls: false, untouchable: false, pointer: false, max_height: None,
             flex_grow: 0., flex_shrink: 1., align_self: 0, order: 0,
             z_index: 0, shadow: None, translate: (0., 0.),
             translate_pct: (0., 0.), rotate: 0., origin: (0.5, 0.5), wrap: false, min_pct: None, bg_image: String::new(),
@@ -387,7 +393,7 @@ impl Style {
     pub(super) fn keyword(&mut self, k: &str, v: &str, parent: &Style) -> bool {
         let same = v.eq_ignore_ascii_case("inherit");
         // Las que se heredan solas vuelven a lo del padre también con `unset`.
-        let flows = matches!(k, "color" | "font-size" | "font-weight" | "font-style" | "font" | "font-family" | "line-height" | "text-align" | "text-transform" | "white-space" | "visibility" | "list-style" | "list-style-type" | "fill");
+        let flows = matches!(k, "color" | "font-size" | "font-weight" | "font-style" | "font" | "font-family" | "line-height" | "text-align" | "text-transform" | "white-space" | "visibility" | "pointer-events" | "cursor" | "list-style" | "list-style-type" | "fill");
         let from = if same || flows && matches!(v, "unset" | "revert" | "revert-layer") { parent.clone() }
             else if matches!(v, "initial" | "unset" | "revert" | "revert-layer") { Style { size: self.size, viewport: self.viewport, ..Style::default() } }
             else { return false };
@@ -426,7 +432,9 @@ impl Style {
             "position" => g.position = f.position,
             "float" => self.float = from.float,
             "opacity" => g.opacity = f.opacity,
-            "overflow" => g.overflow_hidden = f.overflow_hidden,
+            "overflow" => (g.overflow_hidden, g.scrolls) = (f.overflow_hidden, f.scrolls),
+            "pointer-events" => g.untouchable = f.untouchable,
+            "cursor" => g.pointer = f.pointer,
             "vertical-align" => g.valign = f.valign,
             "box-sizing" => g.border_box = f.border_box,
             "flex" => (g.flex_grow, g.flex_shrink, g.basis, g.basis_pct) = (f.flex_grow, f.flex_shrink, f.basis, f.basis_pct),
@@ -883,8 +891,12 @@ impl Style {
             }
             "visibility" => self.layout.hidden = matches!(v, "hidden" | "collapse"),
             "overflow" | "overflow-x" | "overflow-y" => {
-                self.layout.overflow_hidden = matches!(v.split(' ').next(), Some("hidden" | "clip" | "auto" | "scroll"))
+                let (x, y) = v.split_once(' ').unwrap_or((v, v));
+                self.layout.overflow_hidden = matches!(x, "hidden" | "clip" | "auto" | "scroll");
+                if k != "overflow-x" { self.layout.scrolls = matches!(y.trim(), "auto" | "scroll") }
             }
+            "pointer-events" => self.layout.untouchable = v == "none",
+            "cursor" => self.layout.pointer = v.contains("pointer"),
             "flex-wrap" => self.layout.wrap = v.starts_with("wrap"),
             "flex-flow" => {
                 self.layout.column = v.contains("column");

@@ -30,7 +30,7 @@ Los archivos `vm/web.rs`, `vm/js*.rs`, `vm/css_*.rs` y `vm/svg.rs` están tambi�
 1. `::before` y `::after`, máscaras, degradados e imágenes SVG: iconos y logotipos.
 2. Orden de pintado con `z-index` y cajas fijas al desplazar.
 3. Tiempo de carga: el JavaScript de GitHub y BBC se lleva casi todo.
-4. JavaScript vivo: hoy los scripts solo corren al cargar. Falta que sigan vivos y reciban clics, teclas y envíos (los botones que dependen de ellos, como los del aviso de cookies de Google, no hacen nada).
+4. `iframe` como página aparte (cada uno con sus scripts, `postMessage` y scripts añadidos sobre la marcha): sin eso no se ve el captcha de Google ni muchos vídeos y formularios incrustados.
 5. Llevar `desktop/flow.rs` y la pintura a ASTEROID y servir con ellos `android.webkit.WebView`.
 
 ## Formularios
@@ -38,3 +38,9 @@ Los archivos `vm/web.rs`, `vm/js*.rs`, `vm/css_*.rs` y `vm/svg.rs` están tambi�
 `vm/forms.rs` reúne los controles y prepara la petición (GET, POST y multipart); `desktop/fields.rs` lleva lo escrito, el cursor y las listas. Se prueba sin ventana con `--escribe TEXTO`, que escribe en el primer campo y pulsa Intro. `TOBY_REGISTRO=1` enseña qué scripts fallan y `TOBY_REGISTRO=cajas`, además, las cajas colocadas.
 
 Google: el formulario se envía bien y su script se ejecuta entero, pero responde con su página de «tráfico inusual» (captcha). No se disfraza el navegador para esquivarla. DuckDuckGo y Wikipedia sí dan resultados.
+
+## Páginas vivas
+
+`web::open_live` abre la página en su hilo y devuelve una `OpenPage`: se le mandan sucesos (`live::Act`) y responde con la página cambiada (`live::Update`) y con si deja hacer lo de siempre (seguir el enlace, enviar). Está en `vm/js_live.rs`; `vm/js_prelude.js` tiene `fetch`, `XMLHttpRequest` y `setInterval`. Lo de otros sitios solo se lee con su permiso (CORS). Al salir de la página su hilo se para.
+
+`--pulsa TEXTO` (repetible) pulsa lo que tenga ese texto usando la ventana sin abrirla, y `--banco` mide los milisegundos por imagen.

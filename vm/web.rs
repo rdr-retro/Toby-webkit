@@ -12,6 +12,7 @@ mod svg;
 use css_values::color as parse_color;
 #[path = "js.rs"]
 mod js;
+pub(crate) use js::live;
 #[path = "forms.rs"]
 pub(crate) mod forms;
 #[path = "js_session.rs"]
@@ -676,6 +677,8 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &css_selectors::Sheet
             list_style: parent.layout.list_style,
             moves: parent.layout.moves,
             hidden: parent.layout.hidden,
+            untouchable: parent.layout.untouchable,
+            pointer: parent.layout.pointer,
             break_word: parent.layout.break_word,
             spacing: parent.layout.spacing,
             collapse: parent.layout.collapse,
@@ -829,6 +832,9 @@ pub(crate) enum Visual {
         form: Option<usize>,
         /// Control de `Page::controls` que es, o al que lleva si es su etiqueta.
         control: Option<usize>,
+        /// Nombre interno del elemento, para mandarle sucesos, y su `id`.
+        handle: String,
+        id: String,
         name: String,
         value: String,
         view: [f32; 4],
@@ -1020,6 +1026,8 @@ impl Visual {
             kind,
             form,
             control,
+            handle: el.handle.clone().unwrap_or_default(),
+            id: attr("id").into(),
             name: if is_media {
                 attr("data-blocked").into()
             } else {
@@ -1419,6 +1427,7 @@ struct CssSource {
 }
 
 /// Lo que se usa de una respuesta de red, venga del sistema que venga.
+#[derive(Clone)]
 struct Got { status: i32, headers: Vec<(String, String)>, body: Vec<u8> }
 
 fn get(url: &str) -> Option<Got> {
@@ -1428,7 +1437,10 @@ fn get(url: &str) -> Option<Got> {
 
 thread_local! {
     /// Hojas ya pedidas de esta página, y la medida para `media`.
-    static STYLE_CACHE: std::cell::RefCell<HashMap<String, Option<Got>>> = Default::default();
+    static STYLE_CACHE: std::cell::RefCell<HashMap<String, Option<std::sync::Arc<Got>>>> = Default::default();
+    /// Una página viva se vuelve a dibujar muchas veces: guarda sus hojas.
+    static STYLE_KEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STYLE_SHEET: std::cell::RefCell<Option<(u64, css_selectors::Sheet)>> = const { std::cell::RefCell::new(None) };
     /// Con scripts, los estilos de `<noscript>` no cuentan.
     static STYLE_SCRIPTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STYLE_VIEW: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((1100., 680.)) };
@@ -1451,13 +1463,14 @@ fn prefetch_css(root: &Node, base: &str) {
     }
     let mut urls = Vec::new();
     links(root, base, &mut urls);
+    STYLE_CACHE.with_borrow(|c| urls.retain(|u| !c.contains_key(u)));
     if urls.len() < 2 { return; }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for _ in 0..urls.len().min(8) {
             s.spawn(|| while let Some(url) = urls.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                let got = get(url);
+                let got = get(url).map(std::sync::Arc::new);
                 done.lock().unwrap().push((url.clone(), got));
             });
         }
@@ -1560,8 +1573,12 @@ fn fetch_css(url: &str, out: &mut Vec<CssSource>, seen: &mut Vec<String>, depth:
         return;
     }
     seen.push(url.to_string());
-    let ready = STYLE_CACHE.with_borrow_mut(|c| c.remove(url));
-    let Some(response) = ready.unwrap_or_else(|| get(url)) else { return };
+    let ready = STYLE_CACHE.with_borrow(|c| c.get(url).cloned()).unwrap_or_else(|| {
+        let got = get(url).map(std::sync::Arc::new);
+        STYLE_CACHE.with_borrow_mut(|c| c.insert(url.to_owned(), got.clone()));
+        got
+    });
+    let Some(response) = ready else { return };
     let ok = response.status == 200
         || response.status == 203
         || response.status == 204
@@ -1740,6 +1757,8 @@ fn find_tag_text(root: &Node, tag: &str) -> Option<String> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ScriptEffects {
     pub navigation: Option<String>,
+    /// Formulario que un script ha mandado enviar.
+    pub submit: Option<String>,
     pub cookies: Vec<String>,
     /// MediaSource segments appended by page JS: (mime, bytes) in
     /// append order. The host muxes/plays them with its decoder;
@@ -3789,6 +3808,55 @@ pub(crate) fn render_viewport(
     enabled: bool,
     viewport: (f32, f32),
 ) -> Page {
+    render_with(html, base, density, enabled, viewport, None)
+}
+
+/// Página abierta que sigue atendiendo a la persona. Al soltarla se para.
+pub(crate) struct OpenPage {
+    post: std::sync::mpsc::Sender<live::Msg>,
+    pub updates: std::sync::mpsc::Receiver<live::Update>,
+    seq: u64,
+}
+
+impl OpenPage {
+    /// Manda un suceso; devuelve su número, o nada si ya no atiende.
+    pub fn send(&mut self, act: live::Act) -> Option<u64> {
+        self.seq += 1;
+        self.post.send(live::Msg::Act(self.seq, act)).ok().map(|_| self.seq)
+    }
+}
+
+impl Drop for OpenPage {
+    fn drop(&mut self) {
+        let _ = self.post.send(live::Msg::Close);
+    }
+}
+
+/// Abre la página y la deja viva si tiene scripts.
+pub(crate) fn open_live(html: String, base: String, viewport: (f32, f32)) -> Option<(Page, Option<OpenPage>)> {
+    let (post, inbox) = std::sync::mpsc::channel();
+    let (tx, updates) = std::sync::mpsc::channel();
+    let live = live::Live { inbox, post: post.clone(), updates: tx.clone(), show: Box::new(|_, _, _, _| empty_page("")) };
+    std::thread::Builder::new().name("toby-pagina".into()).stack_size(8 << 20).spawn(move || {
+        let page = render_with(&html, &base, 1., true, viewport, Some(live));
+        // Sin scripts no hay sesión: la página llega entera de una vez.
+        let effects = page.effects.clone();
+        let _ = tx.send(live::Update { page: Some(page), effects, live: false, seq: 0, allowed: None });
+    }).ok()?;
+    let first = updates.recv().ok()?;
+    let mut page = first.page?;
+    page.effects = first.effects;
+    Some((page, first.live.then_some(OpenPage { post, updates, seq: 0 })))
+}
+
+fn render_with(
+    html: &str,
+    base: &str,
+    density: f32,
+    enabled: bool,
+    viewport: (f32, f32),
+    live: Option<live::Live>,
+) -> Page {
     let mut root = Node::Element(parse_document(html));
     // Meta viewport en móvil: el layout se hace al ancho declarado y
     // se escala a la pantalla, como en un navegador real. En
@@ -3810,37 +3878,65 @@ pub(crate) fn render_viewport(
     if enabled {
         fetch_external_scripts(&mut root, base);
     }
+    let quirks = !html.trim_start().get(..256.min(html.trim_start().len())).unwrap_or(html).to_ascii_lowercase().contains("<!doctype");
+    let live = live.map(|mut l| {
+        let base = base.to_owned();
+        l.show = Box::new(move |root, title, scripts, log| {
+            STYLE_KEEP.set(true);
+            let mut root = root.clone();
+            let mut page = draw_tree(&mut root, title.to_owned(), scripts, quirks, true, &base, density, viewport);
+            page.script_log = log;
+            page
+        });
+        l
+    });
     let scripts = if enabled {
-        js::run(&mut root, &mut title, &mut log, base, &mut effects, viewport)
+        js::run(&mut root, &mut title, &mut log, base, &mut effects, viewport, live)
     } else {
         (0, 0)
     };
-    inject_metadata_fallback(&mut root, viewport);
+    let mut page = draw_tree(&mut root, title, scripts, quirks, enabled, base, density, viewport);
+    page.effects = effects;
+    page.script_log = log;
+    page
+}
+
+/// De los elementos, con sus estilos, a lo que hay que dibujar.
+#[allow(clippy::too_many_arguments)]
+fn draw_tree(root: &mut Node, title: String, scripts: (usize, usize), quirks: bool, enabled: bool, base: &str, density: f32, viewport: (f32, f32)) -> Page {
+    use std::hash::{Hash, Hasher};
+    inject_metadata_fallback(root, viewport);
     let mut sources = Vec::new();
     let mut seen = Vec::new();
     STYLE_VIEW.set(viewport);
     STYLE_SCRIPTS.set(enabled);
-    prefetch_css(&root, base);
-    collect_css(&root, base, &mut sources, &mut seen, 0);
-    STYLE_CACHE.with_borrow_mut(|c| c.clear());
-    let mut rules = Vec::new();
-    for source in &sources {
-        rules.extend(css_selectors::stylesheet(&rewrite_css_urls(&strip_css_imports(&source.text), &source.base), viewport));
-    }
-    // A igual prioridad manda la última escrita.
-    rules.sort_by_key(|r| r.specificity);
-    let rules = css_selectors::Sheet::new(rules);
+    prefetch_css(root, base);
+    collect_css(root, base, &mut sources, &mut seen, 0);
+    if !STYLE_KEEP.get() { STYLE_CACHE.with_borrow_mut(|c| c.clear()); }
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    for source in &sources { (&source.text, &source.base).hash(&mut key) }
+    let key = key.finish();
+    let ready = STYLE_SHEET.with_borrow_mut(|s| s.take()).filter(|s| s.0 == key).map(|s| s.1);
+    let rules = ready.unwrap_or_else(|| {
+        let mut rules = Vec::new();
+        for source in &sources {
+            rules.extend(css_selectors::stylesheet(&rewrite_css_urls(&strip_css_imports(&source.text), &source.base), viewport));
+        }
+        // A igual prioridad manda la última escrita.
+        rules.sort_by_key(|r| r.specificity);
+        css_selectors::Sheet::new(rules)
+    });
     let mut builder = Builder::new();
     builder.scripting = enabled;
-    let found = forms::collect(&root, base);
+    let found = forms::collect(root, base);
     builder.owner = found.owner;
     render_node(
-        &root,
+        root,
         &mut Vec::new(),
         &mut builder,
         &Style {
             viewport,
-            quirks: !html.trim_start().get(..256.min(html.trim_start().len())).unwrap_or(html).to_ascii_lowercase().contains("<!doctype"),
+            quirks,
             size: 16. * density,
             ..Style::default()
         },
@@ -3848,12 +3944,11 @@ pub(crate) fn render_viewport(
         base,
         density,
     );
+    if STYLE_KEEP.get() { STYLE_SHEET.set(Some((key, rules))) }
     let mut page = builder.finish(title, scripts);
     page.density = density;
     page.sending = found.forms;
     page.controls = found.controls;
-    page.effects = effects;
-    page.script_log = log;
     page
 }
 

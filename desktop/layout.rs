@@ -44,6 +44,11 @@ pub struct ElementData {
     pub control: Option<usize>,
     pub checked: bool,
     pub multiline: bool,
+    /// Nombre interno en el motor, e `id` de la página.
+    pub handle: String,
+    pub id: String,
+    /// Cuánto se ha desplazado por dentro.
+    pub scroll: f32,
     /// Solo en el campo donde se está escribiendo.
     pub edit: Option<AddressUi>,
 }
@@ -126,6 +131,9 @@ impl Tree {
             control: None,
             checked: false,
             multiline: false,
+            handle: String::new(),
+            id: String::new(),
+            scroll: 0.0,
             edit: None,
         }];
         let mut stack: Vec<usize> = vec![0];
@@ -157,6 +165,8 @@ impl Tree {
                     view,
                     polygons,
                     control,
+                    handle,
+                    id,
                     ..
                 } => {
                     let d = (*depth + 1).min(stack.len());
@@ -180,6 +190,9 @@ impl Tree {
                         control,
                         checked: false,
                         multiline: tag == "textarea",
+                        handle: handle.clone(),
+                        id: id.clone(),
+                        scroll: 0.0,
                         edit: None,
                         link,
                         moves: style.layout.moves,
@@ -248,11 +261,40 @@ pub fn compute_layout(
     (flow.frags, root, h)
 }
 
+/// Zona que se desplaza por dentro: dónde se ve, qué elemento es y su tope.
+#[derive(Debug, Clone)]
+pub struct Scroller {
+    pub area: (f32, f32, f32, f32),
+    pub elem: usize,
+    pub most: f32,
+}
+
 pub struct Rendered {
     pub canvas: Canvas,
     pub links: Vec<LinkRect>,
     pub fields: Vec<FieldRect>,
+    /// Qué elemento se ve en cada sitio; manda el último pintado.
+    pub hits: Vec<((f32, f32, f32, f32), usize)>,
+    pub scrollers: Vec<Scroller>,
     pub content_height: f32,
+}
+
+/// Lo que hace falta para pintar una página y lo que se va apuntando.
+struct Painter<'a> {
+    elems: &'a [ElementData],
+    frags: &'a [Fragment],
+    fonts: &'a FontBook,
+    images: &'a HashMap<String, RgbaImage>,
+    cache: &'a mut HashMap<String, Pixmap>,
+    canvas: Canvas,
+    links: Vec<LinkRect>,
+    fields: Vec<FieldRect>,
+    hits: Vec<((f32, f32, f32, f32), usize)>,
+    scrollers: Vec<Scroller>,
+    /// Capas fijas: van encima de todo y no se mueven con la página.
+    fixed: Vec<(usize, f32, f32)>,
+    scroll_y: f32,
+    bottom: f32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -268,52 +310,79 @@ pub fn paint_page(
     scroll_y: f32,
     top_pad: f32,
 ) -> Rendered {
-    let bg = page_bg.unwrap_or(0xffff_ffff);
-    let mut canvas = Canvas::new(viewport_px.0, viewport_px.1, bg);
-    let mut links = Vec::new();
-    let mut fields = Vec::new();
-    let mut max_doc_bottom: f32 = top_pad + frags[root].h;
-    paint_box(
-        &tree.elems,
+    let mut p = Painter {
+        elems: &tree.elems,
         frags,
-        root,
-        0.0,
-        top_pad - scroll_y,
-        scroll_y,
         fonts,
         images,
-        pixmap_cache,
-        &mut canvas,
-        &mut links,
-        &mut fields,
-        &mut max_doc_bottom,
-        0,
-    );
+        cache: pixmap_cache,
+        canvas: Canvas::new(viewport_px.0, viewport_px.1, page_bg.unwrap_or(0xffff_ffff)),
+        links: Vec::new(),
+        fields: Vec::new(),
+        hits: Vec::new(),
+        scrollers: Vec::new(),
+        fixed: Vec::new(),
+        scroll_y,
+        bottom: top_pad + frags[root].h,
+    };
+    p.paint(root, 0.0, top_pad - scroll_y, scroll_y, 0);
+    // Una capa fija puede traer otras dentro.
+    while !p.fixed.is_empty() {
+        let mut layers = std::mem::take(&mut p.fixed);
+        layers.sort_by_key(|l| tree.elems[frags[l.0].node].style.layout.z_index);
+        for (idx, x, y) in layers {
+            let bottom = p.bottom;
+            p.paint(idx, x, y, 0.0, 0);
+            p.bottom = bottom;
+        }
+    }
     Rendered {
-        canvas,
-        links,
-        fields,
-        content_height: max_doc_bottom.max(top_pad + frags[root].h),
+        canvas: p.canvas,
+        links: p.links,
+        fields: p.fields,
+        hits: p.hits,
+        scrollers: p.scrollers,
+        content_height: p.bottom,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_box(
-    elems: &[ElementData],
-    frags: &[Fragment],
-    idx: usize,
-    base_x: f32,
-    base_y: f32,
-    scroll_y: f32,
-    fonts: &FontBook,
-    images: &HashMap<String, RgbaImage>,
-    pixmap_cache: &mut HashMap<String, Pixmap>,
-    canvas: &mut Canvas,
-    links: &mut Vec<LinkRect>,
-    fields: &mut Vec<FieldRect>,
-    max_doc_bottom: &mut f32,
-    depth: usize,
-) {
+/// Hasta dónde llega lo que hay dentro de una caja, desde su contenido.
+fn extent(elems: &[ElementData], frags: &[Fragment], idx: usize, depth: usize) -> f32 {
+    let mut most = 0.0f32;
+    if depth > 300 { return most }
+    for &c in &frags[idx].children {
+        let f = &frags[c];
+        let g = &elems[f.node].style.layout;
+        let boxed = !f.anon && !f.holder && f.text.is_none();
+        if boxed && g.position == 3 { continue }
+        most = most.max(f.y + f.h);
+        if !(boxed && g.overflow_hidden) { most = most.max(f.y + f.top + extent(elems, frags, c, depth + 1)) }
+    }
+    most
+}
+
+/// Altura en la página de un elemento, para ir a él.
+pub fn top_of(tree: &Tree, frags: &[Fragment], root: usize, id: &str) -> Option<f32> {
+    fn find(elems: &[ElementData], frags: &[Fragment], i: usize, y: f32, id: &str, depth: usize) -> Option<f32> {
+        let f = &frags[i];
+        if depth > 300 { return None }
+        if elems[f.node].id == id && !f.anon { return Some(y + f.y) }
+        f.children.iter().find_map(|&c| find(elems, frags, c, y + f.y + f.top, id, depth + 1))
+    }
+    find(&tree.elems, frags, root, 0.0, id, 0)
+}
+
+impl Painter<'_> {
+fn note(&mut self, n: usize, (l, t, r, b): (f32, f32, f32, f32)) {
+    if self.elems[n].style.layout.untouchable { return }
+    let c = self.canvas.clip_bounds();
+    let area = (l.max(c.0), t.max(c.1), r.min(c.2), b.min(c.3));
+    if area.2 > area.0 && area.3 > area.1 { self.hits.push((area, n)) }
+}
+
+/// `shift` es cuánto se ha movido ya por desplazamientos.
+fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usize) {
+    let (elems, frags, fonts, images, scroll_y) = (self.elems, self.frags, self.fonts, self.images, self.scroll_y);
     if depth > 300 || idx >= frags.len() {
         return;
     }
@@ -327,33 +396,38 @@ fn paint_box(
         let line_h = b.h.max(1.0);
         let px = base_x + b.x;
         let py = base_y + b.y;
-        *max_doc_bottom = (*max_doc_bottom).max(py + scroll_y + b.h);
+        self.bottom = self.bottom.max(py + scroll_y + b.h);
         if alpha_of(s.color) != 0 {
             let tw = fonts.measure(key, text);
-            let baseline = canvas.draw_text(fonts, key, s.color, text, px, py, line_h);
+            let baseline = self.canvas.draw_text(fonts, key, s.color, text, px, py, line_h);
             let th = (key.px() * 0.06).max(1.0);
             if s.underline {
-                canvas.fill_rect(px, baseline + (key.px() * 0.07).max(1.0), tw, th, s.color);
+                self.canvas.fill_rect(px, baseline + (key.px() * 0.07).max(1.0), tw, th, s.color);
             }
             if s.strike {
-                canvas.fill_rect(px, py + line_h * 0.5, tw, th, s.color);
+                self.canvas.fill_rect(px, py + line_h * 0.5, tw, th, s.color);
             }
         }
+        self.note(b.node, (px, py, px + b.w, py + line_h));
         if !e.link.is_empty() && b.w > 0.0 {
-            links.push((px, py, px + b.w, py + line_h, e.link.clone()));
+            self.links.push((px, py, px + b.w, py + line_h, e.link.clone()));
         }
         if let Some(control) = e.control.filter(|_| b.w > 0.0) {
             let area = (px, py, px + b.w, py + line_h);
-            fields.push(FieldRect { area, hit: area, control, elem: None });
+            self.fields.push(FieldRect { area, hit: area, control, elem: None });
         }
         return;
     }
 
+    if g.position == 3 && !b.anon && !b.holder && depth > 0 {
+        self.fixed.push((idx, base_x, base_y + shift));
+        return;
+    }
     let mut bx = base_x + b.x;
     let mut by = base_y + b.y;
     if b.anon || b.holder {
         for &child in &b.children {
-            paint_box(elems, frags, child, bx, by, scroll_y, fonts, images, pixmap_cache, canvas, links, fields, max_doc_bottom, depth + 1);
+            self.paint(child, bx, by, shift, depth + 1);
         }
         return;
     }
@@ -373,112 +447,112 @@ fn paint_box(
     let h = (b.h - m[0] - m[2]).max(0.0);
     let cx = bx + b.left;
     let cy = by + b.top;
-    *max_doc_bottom = (*max_doc_bottom).max(top + scroll_y + h);
+    self.bottom = self.bottom.max(top + scroll_y + h);
 
+    if w > 0.0 && h > 0.0 { self.note(b.node, (left, top, left + w, top + h)) }
     // Sin saber dibujar la máscara, mejor nada que un cuadro de color.
     let bg = if g.masked { 0 } else { s.background.unwrap_or(0) };
     let bws = e.bws();
     let radius = g.radius.max(0.0);
 
     if let Some(sh) = g.shadow {
-        canvas.draw_shadow(left, top, w, h, radius, sh);
+        self.canvas.draw_shadow(left, top, w, h, radius, sh);
     }
 
     let control = is_control(e);
     let mark = matches!(e.kind.as_str(), "checkbox" | "radio") && e.tag == "input";
-    if !mark { canvas.draw_box_frame(left, top, w, h, radius, bg, bws, s.border_color, false); }
+    if !mark { self.canvas.draw_box_frame(left, top, w, h, radius, bg, bws, s.border_color, false); }
     if let Some(i) = e.control.filter(|_| w > 0.0 && h > 0.0) {
         // Solo cuenta lo que se ve dentro de los recortes de sus padres.
-        let (l, t, r, d) = canvas.clip_bounds();
+        let (l, t, r, d) = self.canvas.clip_bounds();
         let hit = (left.max(l), top.max(t), (left + w).min(r), (top + h).min(d));
         if control || hit.2 > hit.0 && hit.3 > hit.1 {
-            fields.push(FieldRect { area: (left, top, left + w, top + h), hit, control: i, elem: control.then_some(b.node) });
+            self.fields.push(FieldRect { area: (left, top, left + w, top + h), hit, control: i, elem: control.then_some(b.node) });
         }
         if e.edit.is_some() && matches!(e.tag.as_str(), "button" | "select") {
-            canvas.draw_box_frame(left - 2.0, top - 2.0, w + 4.0, h + 4.0, radius + 2.0, 0, [2.0; 4], 0xff17_62df, false);
+            self.canvas.draw_box_frame(left - 2.0, top - 2.0, w + 4.0, h + 4.0, radius + 2.0, 0, [2.0; 4], 0xff17_62df, false);
         }
     }
 
     if !e.bg_image.is_empty() && w > 0.0 && h > 0.0 {
         let area = (left + bws[3], top + bws[0], w - bws[1] - bws[3], h - bws[0] - bws[2]);
-        paint_background(e, area, radius, images, pixmap_cache, canvas);
+        paint_background(e, area, radius, images, self.cache, &mut self.canvas);
     }
 
     let key = e.font_key();
     if control {
-        paint_static_control(e, key, fonts, canvas, left, top, w, h, bws, b.children.len(), s.color);
+        paint_static_control(e, key, fonts, &mut self.canvas, left, top, w, h, bws, b.children.len(), s.color);
     } else if e.tag == "svg" {
-        if canvas.intersects(cx, cy, b.cw, b.ch) {
+        if self.canvas.intersects(cx, cy, b.cw, b.ch) {
             let (vx, vy, vw, vh) = (e.view[0], e.view[1], e.view[2], e.view[3]);
             let scale = (b.cw / vw.max(0.001)).min(b.ch / vh.max(0.001));
             let tx = cx + (b.cw - vw * scale) * 0.5 - vx * scale;
             let ty = cy + (b.ch - vh * scale) * 0.5 - vy * scale;
             for (fill, group) in &e.polygons {
-                canvas.fill_svg_group(group, scale, tx, ty, *fill);
+                self.canvas.fill_svg_group(group, scale, tx, ty, *fill);
             }
         }
     } else if e.tag == "video" {
         if b.cw > 0.0 && b.ch > 0.0 {
-            canvas.fill_rect(cx, cy, b.cw, b.ch, 0xff00_0000);
+            self.canvas.fill_rect(cx, cy, b.cw, b.ch, 0xff00_0000);
             if !e.url.is_empty() {
-                canvas.draw_image(pixmap_cache, images, &e.url, cx, cy, b.cw, b.ch, 0.0);
+                self.canvas.draw_image(self.cache, images, &e.url, cx, cy, b.cw, b.ch, 0.0);
             }
         }
     } else if e.tag == "img" {
         if b.cw > 0.0 && b.ch > 0.0 {
-            let drew = canvas.draw_image(pixmap_cache, images, &e.url, cx, cy, b.cw, b.ch, radius);
+            let drew = self.canvas.draw_image(self.cache, images, &e.url, cx, cy, b.cw, b.ch, radius);
             if !drew && !e.label.is_empty() {
                 let tw = fonts.measure(key, &e.label);
                 let lh = fonts.linespace(key);
                 let tx = cx + (b.cw - tw) * 0.5;
                 let ty = cy + (b.ch - lh) * 0.5;
-                canvas.push_clip(cx, cy, b.cw, b.ch, 0.0);
-                canvas.draw_text(fonts, key, s.color, &e.label, tx, ty, lh);
-                canvas.pop_clip();
+                self.canvas.push_clip(cx, cy, b.cw, b.ch, 0.0);
+                self.canvas.draw_text(fonts, key, s.color, &e.label, tx, ty, lh);
+                self.canvas.pop_clip();
             }
         }
     }
     if g.list_item && g.list_style != 0 && s.display == Display::Block {
-        paint_marker(e, key, fonts, canvas, cx, cy);
+        paint_marker(e, key, fonts, &mut self.canvas, cx, cy);
     }
 
-    let clip = g.overflow_hidden && b.cw > 0.0 && b.ch > 0.0;
+    // Lo que se sale de la página entera se ve desplazándola, no se recorta.
+    let clip = g.overflow_hidden && !matches!(e.tag.as_str(), "html" | "body") && b.cw > 0.0 && b.ch > 0.0;
+    let inner = (left + bws[3], top + bws[0], (w - bws[1] - bws[3]).max(0.0), (h - bws[0] - bws[2]).max(0.0));
+    let mut moved = 0.0;
+    let bottom = self.bottom;
     if clip {
-        canvas.push_clip(
-            left + bws[3],
-            top + bws[0],
-            (w - bws[1] - bws[3]).max(0.0),
-            (h - bws[0] - bws[2]).max(0.0),
-            radius,
-        );
+        self.canvas.push_clip(inner.0, inner.1, inner.2, inner.3, radius);
+        if g.scrolls {
+            let room = inner.3 - s.padding[0] - s.padding[2];
+            let most = (extent(elems, frags, idx, 0) - room).max(0.0);
+            if most > 1.0 {
+                moved = e.scroll.clamp(0.0, most);
+                let c = self.canvas.clip_bounds();
+                self.scrollers.push(Scroller { area: c, elem: b.node, most });
+            }
+        }
     }
-
     for &child in &b.children {
-        paint_box(
-            elems,
-            frags,
-            child,
-            cx,
-            cy,
-            scroll_y,
-            fonts,
-            images,
-            pixmap_cache,
-            canvas,
-            links,
-            fields,
-            max_doc_bottom,
-            depth + 1,
-        );
+        self.paint(child, cx, cy - moved, shift + moved, depth + 1);
     }
-
     if clip {
-        canvas.pop_clip();
+        if self.scrollers.last().is_some_and(|z| z.elem == b.node) || moved > 0.0 {
+            if let Some(z) = self.scrollers.iter().rev().find(|z| z.elem == b.node) {
+                let size = (inner.3 * inner.3 / (inner.3 + z.most)).max(24.0).min(inner.3);
+                let at = inner.1 + (inner.3 - size) * moved / z.most;
+                self.canvas.fill_round_rect(inner.0 + inner.2 - 8.0, at + 2.0, 5.0, size - 4.0, 2.5, 0x6020_2833);
+            }
+        }
+        self.canvas.pop_clip();
+        self.bottom = bottom;
     }
 
     if e.tag == "a" && !e.url.is_empty() && w > 0.0 && h > 0.0 {
-        links.push((left, top, left + w, top + h, e.url.clone()));
+        self.links.push((left, top, left + w, top + h, e.url.clone()));
     }
+}
 }
 
 /// Imagen de fondo con su medida, su sitio y su repetición, recortada a la caja.

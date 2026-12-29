@@ -271,6 +271,132 @@ pub fn valid(url: &str) -> bool {
     (scheme == "https" || scheme == "http") && !authority.contains('@')
 }
 
+/// Petición de un script de la página.
+#[derive(Debug, Clone)]
+pub struct NetAsk {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub cookies: bool,
+    pub from: String,
+}
+#[derive(Debug, Clone)]
+pub struct NetReply {
+    pub status: i32,
+    pub message: String,
+    /// Dirección final, tras las redirecciones.
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Fichero de cookies de esta sesión. Se cambia de uno en uno.
+static JAR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+pub fn use_jar(path: &Path) {
+    *JAR.lock().unwrap() = Some(path.to_owned());
+}
+
+/// Cookies que puede leer un script de esa página: las de servidor no.
+pub fn page_cookies(url: &str) -> String {
+    let jar = JAR.lock().unwrap();
+    let (Some(path), Some((scheme, _, host))) = (jar.as_ref(), split_url(url)) else { return String::new() };
+    let page = url.split("://").nth(1).and_then(|r| r.find('/').map(|i| &r[i..])).unwrap_or("/");
+    let page = page.split(['?', '#']).next().unwrap_or("/");
+    let now = unix_now();
+    parse_jar_text(&fs::read_to_string(path).unwrap_or_default()).iter().filter(|r| {
+        let domain = r.domain.trim_start_matches('.').to_ascii_lowercase();
+        let base = r.path.trim_end_matches('/');
+        !r.http_only && (host == domain || r.flag && host.ends_with(&format!(".{domain}")))
+            && (page == base || page.strip_prefix(base).is_some_and(|p| p.starts_with('/')))
+            && (!r.secure || scheme == "https") && (r.expires == 0 || r.expires > now)
+    }).map(|r| format!("{}={}", r.name, r.value)).collect::<Vec<_>>().join("; ")
+}
+
+pub fn store_cookies(url: &str, cookies: &[String]) {
+    let jar = JAR.lock().unwrap();
+    if let Some(path) = jar.as_ref() { commit_cookies(cookies, url, path) }
+}
+
+/// Hace una petición de un script. Varias pueden ir a la vez, así que cada una
+/// escribe sus cookies aparte y luego se juntan.
+pub fn exchange(ask: &NetAsk) -> Result<NetReply, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !valid(&ask.url) { return Err("URL no admitida".into()) }
+    let jar = if ask.cookies { JAR.lock().unwrap().clone() } else { None };
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let own = |what: &str| std::env::temp_dir().join(format!("toby-{}-{n}-{what}", std::process::id()));
+    let (heads, sent, mine) = (own("cabeceras"), own("cuerpo"), own("cookies"));
+    let before = jar.as_ref().map(|p| fs::read_to_string(p).unwrap_or_default());
+    let mut cmd = Command::new("curl");
+    cmd.args(["-q", "-gsS", "-L", "--max-redirs", "8", "--proto", "=https,http", "--proto-redir", if ask.url.starts_with("https:") { "=https" } else { "=https,http" }, "--max-time", "25", "--max-filesize", "8000000", "-A", web::UA_DESKTOP, "-H", "Accept-Language: es-ES,es;q=0.9", "-H", "@-", "-D"]).arg(&heads);
+    if let Some(text) = &before {
+        fs::write(&mine, text).map_err(|e| e.to_string())?;
+        cmd.arg("-b").arg(&mine).arg("-c").arg(&mine);
+    }
+    if let Some(from) = referer(&ask.from, &ask.url) { cmd.arg("-e").arg(from); }
+    match (&ask.body, ask.method.as_str()) {
+        (_, "HEAD") => { cmd.arg("-I"); }
+        (Some(b), m) => {
+            fs::write(&sent, b).map_err(|e| e.to_string())?;
+            let mut at = std::ffi::OsString::from("@");
+            at.push(&sent);
+            cmd.arg("--data-binary").arg(at);
+            if m != "POST" { cmd.args(["-X", m]); }
+        }
+        (None, "GET") => {}
+        (None, "POST") => { cmd.args(["--data-binary", ""]); }
+        (None, m) => { cmd.args(["-X", m]); }
+    }
+    cmd.args(["-w", "\n%{http_code}\n%{url_effective}", "--", &ask.url]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    no_window(&mut cmd);
+    let run = || -> Result<NetReply, String> {
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        if let Some(mut input) = child.stdin.take() {
+            for (k, v) in &ask.headers { let _ = writeln!(input, "{k}: {v}"); }
+            if ask.body.is_some() && !ask.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) { let _ = writeln!(input, "Content-Type:"); }
+        }
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).chars().take(200).collect()) }
+        let mut parts = out.stdout.rsplitn(3, |b| *b == b'\n');
+        let url = String::from_utf8_lossy(parts.next().unwrap_or_default()).trim().to_owned();
+        let status = String::from_utf8_lossy(parts.next().unwrap_or_default()).trim().parse().map_err(|_| "HTTP")?;
+        let body = if ask.method == "HEAD" { vec![] } else { parts.next().unwrap_or_default().to_vec() };
+        let raw = String::from_utf8_lossy(&fs::read(&heads).unwrap_or_default()).replace('\r', "");
+        // Con redirecciones hay varios bloques: vale el último.
+        let last = raw.trim_end().rsplit("\n\n").next().unwrap_or("").to_owned();
+        let mut lines = last.lines();
+        let message = lines.next().unwrap_or("").splitn(3, ' ').nth(2).unwrap_or("").to_owned();
+        let headers = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())).collect();
+        Ok(NetReply { status, message, url, headers, body })
+    };
+    let got = { let mut run = run; run() };
+    if let (Some(before), Ok(_)) = (&before, &got) { merge_cookies(before, &fs::read_to_string(&mine).unwrap_or_default()) }
+    for f in [&heads, &sent, &mine] { let _ = fs::remove_file(f); }
+    got
+}
+
+/// Pasa a las cookies de todos lo que ha cambiado en las de una petición.
+fn merge_cookies(before: &str, after: &str) {
+    let jar = JAR.lock().unwrap();
+    let Some(path) = jar.as_ref() else { return };
+    if let Some(text) = merged(&fs::read_to_string(path).unwrap_or_default(), before, after) { let _ = fs::write(path, text); }
+}
+fn merged(now: &str, before: &str, after: &str) -> Option<String> {
+    let (old, new) = (parse_jar_text(before), parse_jar_text(after));
+    let same = |a: &CookieRow, b: &CookieRow| a.name == b.name && a.domain == b.domain && a.path == b.path;
+    let gone = |r: &CookieRow| old.iter().any(|o| same(o, r)) && !new.iter().any(|n| same(n, r));
+    let fresh: Vec<&CookieRow> = new.iter().filter(|n| !old.iter().any(|o| same(o, n) && o.value == n.value && o.expires == n.expires)).collect();
+    let mut rows = parse_jar_text(now);
+    let count = rows.len();
+    rows.retain(|r| !gone(r) && !fresh.iter().any(|f| same(f, r)));
+    if rows.len() == count && fresh.is_empty() { return None }
+    let mut text = serialize_jar(&rows);
+    text.push_str(serialize_refs(&fresh).split_once("\n\n").map_or("", |t| t.1));
+    Some(text)
+}
+
 pub fn http_request(
     _: &str,
     url: &str,
@@ -380,26 +506,44 @@ fn referer(from: &str, to: &str) -> Option<String> {
     Some(format!("{scheme}://{authority}/"))
 }
 
+/// Página abierta, su dirección y, si tiene scripts, lo que la mantiene viva.
+pub type Loaded = (web::Page, String, Option<web::OpenPage>);
+
 pub fn load_from(
     ask: &Ask,
     jar: &Path,
     viewport: (f32, f32),
-    mut early_stage: impl FnMut(&web::Page, &str),
+    early_stage: impl FnMut(&web::Page, &str),
 ) -> Result<(web::Page, String), String> {
+    load_with(ask, jar, viewport, false, early_stage).map(|(p, u, _)| (p, u))
+}
+
+pub fn load_with(
+    ask: &Ask,
+    jar: &Path,
+    viewport: (f32, f32),
+    live: bool,
+    mut early_stage: impl FnMut(&web::Page, &str),
+) -> Result<Loaded, String> {
+    use_jar(jar);
+    let render = |html: &str, url: &str| match live {
+        true => web::open_live(html.to_owned(), url.to_owned(), viewport).ok_or("la página no se ha podido abrir".to_owned()),
+        false => Ok((web::render_viewport(html, url, 1.0, true, viewport), None)),
+    };
     let url = &ask.url;
     if let Some(html) = crate::chrome::local_about_html(url) {
         let final_url = url.to_owned();
         let early = web::render_viewport(html, &final_url, 1.0, false, viewport);
         early_stage(&early, &final_url);
-        let page = web::render_viewport(html, &final_url, 1.0, true, viewport);
-        return Ok((page, final_url));
+        let (page, open) = render(html, &final_url)?;
+        return Ok((page, final_url, open));
     }
     let mut current = url.to_owned();
     let mut from = ask.from.clone();
-    let mut body = ask.body.as_ref();
-    for _hop in 0..4 {
+    let mut body = ask.body.clone();
+    for _hop in 0..6 {
         let (raw, _status, final_url, mime) =
-            transfer(&current, Some(jar), body.take(), false, true, referer(&from, &current))?;
+            transfer(&current, Some(jar), body.take().as_ref(), false, true, referer(&from, &current))?;
         let html = web::decode_html(&raw, &mime);
         // Standard <meta http-equiv="refresh"> redirect (e.g. Google -> ?gbv=1).
         if let Some(target) = meta_refresh_url(&html) {
@@ -412,7 +556,7 @@ pub fn load_from(
         }
         let early = web::render_viewport(&without_noscript(&html), &final_url, 1.0, false, viewport);
         early_stage(&early, &final_url);
-        let page = web::render_viewport(&html, &final_url, 1.0, true, viewport);
+        let (page, open) = render(&html, &final_url)?;
         if std::env::var_os("TOBY_REGISTRO").is_some() {
             eprintln!("{final_url}: {} de {} scripts, navega a {:?}, {} cookies", page.scripts.0, page.scripts.1, page.effects.navigation, page.effects.cookies.len());
             for line in page.script_log.iter().take(40) { eprintln!("  {}", line.chars().take(300).collect::<String>()); }
@@ -438,7 +582,15 @@ pub fn load_from(
                 continue;
             }
         }
-        return Ok((page, final_url));
+        // Un formulario que se envía solo, como el de muchos inicios de sesión.
+        let sent = page.effects.submit.as_ref().and_then(|h| page.sending.iter().position(|f| &f.handle == h))
+            .and_then(|f| web::forms::request(&page.sending, &page.controls, f, None, &final_url));
+        if let Some(r) = sent {
+            from = final_url;
+            (current, body) = (r.url, r.body);
+            continue;
+        }
+        return Ok((page, final_url, open));
     }
     Err("Demasiadas navegaciones consecutivas".into())
 }
@@ -691,6 +843,10 @@ fn parse_jar_text(text: &str) -> Vec<CookieRow> {
 }
 
 fn serialize_jar(rows: &[CookieRow]) -> String {
+    serialize_refs(&rows.iter().collect::<Vec<_>>())
+}
+
+fn serialize_refs(rows: &[&CookieRow]) -> String {
     let mut out = String::from(
         "# Netscape HTTP Cookie File\n# Written by asteroid-desktop.\n\n",
     );
@@ -841,6 +997,7 @@ pub fn commit_cookies(cookies: &[String], page_url: &str, path: &Path) {
         if attrs.contains_key("httponly") {
             continue;
         }
+        let shared = attrs.get("domain").is_some_and(|d| d.trim_start_matches('.').contains('.'));
         let domain = attrs
             .get("domain")
             .map(|d| d.trim_start_matches('.').to_ascii_lowercase())
@@ -857,6 +1014,7 @@ pub fn commit_cookies(cookies: &[String], page_url: &str, path: &Path) {
         {
             continue;
         }
+        let owner = if shared { format!(".{domain}") } else { host.clone() };
         let mut cookie_path = attrs.get("path").cloned().unwrap_or_default();
         if !cookie_path.starts_with('/') {
             cookie_path = default_path_of(page_url);
@@ -875,13 +1033,13 @@ pub fn commit_cookies(cookies: &[String], page_url: &str, path: &Path) {
         }
         if let Some(e) = expiry {
             if e <= now {
-                rows.retain(|r| !(r.name == name && r.domain == host && r.path == cookie_path));
+                rows.retain(|r| !(r.name == name && r.domain == owner && r.path == cookie_path));
                 continue;
             }
         }
         let row = CookieRow {
-            domain: host.clone(),
-            flag: false,
+            domain: owner,
+            flag: shared,
             path: cookie_path,
             secure: true,
             expires: expiry.unwrap_or(0),
@@ -1041,6 +1199,19 @@ pub fn fetch_images_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cookies_of_parallel_requests_are_joined() {
+        let row = |n: &str, v: &str| format!("a.org\tFALSE\t/\tFALSE\t0\t{n}\t{v}\n");
+        let before = row("a", "1") + &row("b", "1");
+        // Mientras tanto otra petición ha puesto `c` y ha cambiado `a`.
+        let now = row("a", "2") + &row("b", "1") + &row("c", "1");
+        let after = row("a", "1") + &format!("#HttpOnly_{}", row("d", "9"));
+        let text = merged(&now, &before, &after).unwrap();
+        let rows: Vec<_> = parse_jar_text(&text).iter().map(|r| (r.name.clone(), r.value.clone(), r.http_only)).collect();
+        assert_eq!(rows, [("a".into(), "2".into(), false), ("c".into(), "1".into(), false), ("d".to_owned(), "9".to_owned(), true)]);
+        assert!(merged(&now, &before, &before).is_none());
+    }
 
     /// Un POST de verdad contra un servidor de aquí, que además redirige.
     #[test]

@@ -36,6 +36,13 @@ const BTN_X: f32 = 10.0;
 const BTN_Y: f32 = 6.0 + TAB_BAR_H;
 const BTN_SIZE: f32 = 30.0;
 const BTN_ICON: f32 = 16.0;
+/// Back, forward, star and reload, between the menu button and the address.
+const TOOL_X: f32 = 44.0;
+const TOOL_STEP: f32 = 34.0;
+const TOOLS: [MenuAction; 4] = [MenuAction::Back, MenuAction::Forward, MenuAction::Star, MenuAction::Reload];
+/// Bookmark rows of the drawer.
+const MARK_H: f32 = 40.0;
+const MARKS_TOP: f32 = MENU_TOP + 2.0 * ROW_H + 34.0;
 
 const MENU_TOP: f32 = 22.0 + TAB_BAR_H;
 const MENU_SIDE: f32 = 12.0;
@@ -63,7 +70,7 @@ pub const SELECTION_BG: u32 = 0x3317_62df;
 
 // Address pill: same behavior as in `WebActivity.java`, but much smaller
 // (30 px high next to a 30 px button) to leave the room to the page.
-const ADDR_X: f32 = 48.0;
+const ADDR_X: f32 = TOOL_X + 4.0 * TOOL_STEP + 2.0;
 const ADDR_Y: f32 = 6.0 + TAB_BAR_H;
 const ADDR_H: f32 = 30.0;
 const ADDR_RIGHT: f32 = 10.0;
@@ -804,6 +811,12 @@ pub enum MenuAction {
     ToggleButton,
     Address,
     Dismiss,
+    Back,
+    Forward,
+    Star,
+    Reload,
+    OpenMark(usize),
+    RemoveMark(usize),
     ResizeDrawer,
     Home,
     Settings,
@@ -934,6 +947,91 @@ pub fn tab_bar_action_at(x: f32, y: f32, win_w: f32, tab_count: usize) -> Option
     Some(MenuAction::DragWindow)
 }
 
+/// State the top bar and the drawer show about the current page.
+#[derive(Default)]
+pub struct Bar {
+    pub back: bool,
+    pub forward: bool,
+    /// `None` when the page cannot be saved, else whether it already is.
+    pub star: Option<bool>,
+    /// Bookmark names, in the order of the drawer.
+    pub marks: Vec<String>,
+}
+
+fn tool_rect(i: usize, progress: f32, win_w: f32) -> Rect4 {
+    (content_x_offset(progress, win_w) + TOOL_X + i as f32 * TOOL_STEP, BTN_Y, BTN_SIZE, BTN_SIZE)
+}
+
+fn mark_rect(i: usize, win_w: f32) -> Rect4 {
+    (MENU_SIDE, MARKS_TOP + i as f32 * MARK_H, (menu_offset(win_w) - 2.0 * MENU_SIDE).max(0.0), MARK_H)
+}
+/// How many bookmarks fit above the drawer footer.
+fn marks_shown(count: usize, win_h: f32) -> usize {
+    count.min(((win_h - 72.0 - MARKS_TOP) / MARK_H).max(0.0) as usize)
+}
+
+/// Bookmark of the open drawer under the mouse, or the `×` that removes it.
+pub fn mark_at(x: f32, y: f32, win: (f32, f32), count: usize) -> Option<MenuAction> {
+    (0..marks_shown(count, win.1)).find(|&i| inside(mark_rect(i, win.0), x, y)).map(|i| {
+        let r = mark_rect(i, win.0);
+        if x > r.0 + r.2 - 34.0 { MenuAction::RemoveMark(i) } else { MenuAction::OpenMark(i) }
+    })
+}
+
+fn draw_marks(canvas: &mut Canvas, fonts: &FontBook, win: (f32, f32), marks: &[String], mouse: (f32, f32)) {
+    if marks.is_empty() { return }
+    let title = FontKey::new(13.0, true, false, false);
+    draw_label(canvas, fonts, title, HINT_INK, "Marcadores", MENU_SIDE + 16.0, (MARKS_TOP - 30.0, 26.0), 160.0);
+    let key = FontKey::new(15.0, false, false, false);
+    for (i, name) in marks.iter().enumerate().take(marks_shown(marks.len(), win.1)) {
+        let r = mark_rect(i, win.0);
+        if inside(r, mouse.0, mouse.1) {
+            canvas.fill_round_rect(r.0 + 8.0, r.1 + 2.0, (r.2 - 16.0).max(1.0), r.3 - 4.0, 10.0, 0x0d00_0000);
+            draw_cross(canvas, r.0 + r.2 - 22.0, r.1 + r.3 * 0.5, 4.0, INK, 1.5);
+        }
+        draw_label(canvas, fonts, key, INK, name, r.0 + 16.0, (r.1, r.3), (r.2 - 54.0).max(20.0));
+    }
+}
+
+/// Same strokes as `ic_back`, `ic_forward`, `ic_star` and `ic_saved`.
+fn draw_tools(canvas: &mut Canvas, bar: &Bar, progress: f32, win_w: f32, mouse: (f32, f32)) {
+    const STAR: [(f32, f32); 10] = [(12.0, 2.0), (15.0, 8.5), (22.0, 9.3), (16.8, 14.2), (18.2, 21.5), (12.0, 18.0), (5.8, 21.5), (7.2, 14.2), (2.0, 9.3), (9.0, 8.5)];
+    for i in 0..TOOLS.len() {
+        let r = tool_rect(i, progress, win_w);
+        let on = [bar.back, bar.forward, bar.star.is_some(), true][i];
+        draw_circle_shell(canvas, r, on && inside(r, mouse.0, mouse.1), 0x2e);
+        let ink = if on { INK } else { 0x4d00_0000 | INK & 0xff_ffff };
+        let k = BTN_ICON / 24.0;
+        let (ox, oy) = (r.0 + (BTN_SIZE - BTN_ICON) * 0.5, r.1 + (BTN_SIZE - BTN_ICON) * 0.5);
+        let mut pb = PathBuilder::new();
+        let mut line = |points: &[(f32, f32)], close: bool| {
+            for (n, p) in points.iter().enumerate() {
+                let (x, y) = (ox + p.0 * k, oy + p.1 * k);
+                if n == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
+            }
+            if close { pb.close() }
+        };
+        match i {
+            0 => { line(&[(20.0, 12.0), (4.0, 12.0)], false); line(&[(11.0, 5.0), (4.0, 12.0), (11.0, 19.0)], false) }
+            1 => { line(&[(4.0, 12.0), (20.0, 12.0)], false); line(&[(13.0, 5.0), (20.0, 12.0), (13.0, 19.0)], false) }
+            2 => {
+                line(&STAR, true);
+                if bar.star == Some(true) { canvas.fill_svg_group(&[STAR.to_vec()], k, ox, oy, BLUE) }
+            }
+            _ => {
+                // Almost a full turn, and the head of the arrow at its end.
+                let turn: Vec<(f32, f32)> = (0..=40).map(|n| { let a = (-50.0 - 290.0 * n as f32 / 40.0).to_radians(); (12.0 + 8.5 * a.cos(), 12.0 + 8.5 * a.sin()) }).collect();
+                let start = turn[0];
+                line(&turn, false);
+                line(&[(start.0 + 1.2, start.1 - 5.6), (start.0 + 0.4, start.1 + 0.2), (start.0 - 5.4, start.1 + 0.6)], false);
+            }
+        }
+        if let Some(p) = pb.finish() {
+            canvas.stroke_path(&p, if i == 2 && bar.star == Some(true) { BLUE } else { ink }, 1.6);
+        }
+    }
+}
+
 pub fn action_at(
     x: f32,
     y: f32,
@@ -953,6 +1051,11 @@ pub fn action_at(
     if progress <= 0.0 && !open_target {
         if in_address(x, y, progress, win_w) {
             return MenuAction::Address;
+        }
+        for (i, tool) in TOOLS.iter().enumerate() {
+            if inside(tool_rect(i, 0.0, win_w), x, y) {
+                return tool.clone();
+            }
         }
         return MenuAction::PassToPage;
     }
@@ -1513,6 +1616,7 @@ pub fn compose_frame(
     page: &Canvas,
     fonts: &FontBook,
     addr: &AddressUi,
+    bar: &Bar,
     progress: f32,
     open: bool,
     tabs_view: bool,
@@ -1528,12 +1632,16 @@ pub fn compose_frame(
     if progress <= 0.0001 && !open {
         out.take_from(page);
         draw_menu_button(&mut out, 0.0, w as f32, mouse);
+        draw_tools(&mut out, bar, 0.0, w as f32, mouse);
         draw_address_pill(&mut out, fonts, addr, 0.0, w as f32);
         draw_tab_bar(&mut out, fonts, w as f32, tabs, maximized, mouse);
         return out;
     }
 
     draw_drawer(&mut out, fonts, w as f32, h as f32, tabs_view, tabs, mouse);
+    if !tabs_view {
+        draw_marks(&mut out, fonts, (w as f32, h as f32), &bar.marks, mouse);
+    }
 
     // Layer order inside `content`: page (0), address (elevation 6),
     // dismiss veil (elevation 8). Menu button and top tab bar stay above the veil.
@@ -1541,6 +1649,7 @@ pub fn compose_frame(
     let radius = 24.0 * progress;
     out.push_clip(offset, TAB_BAR_H, w as f32, (h as f32 - TAB_BAR_H).max(1.0), radius);
     out.blit(page, offset.round() as i32, 0);
+    draw_tools(&mut out, bar, progress, w as f32, (-1.0, -1.0));
     draw_address_pill(&mut out, fonts, addr, progress, w as f32);
     if progress > 0.0 {
         out.fill_rect(offset, 0.0, w as f32, h as f32, SCRIM);
@@ -1579,7 +1688,7 @@ mod tests {
             MenuAction::PassToPage
         );
         assert_eq!(
-            action_at(44.0, 59.0, w, h, 0.0, false, false, 1),
+            action_at(179.0, 59.0, w, h, 0.0, false, false, 1),
             MenuAction::PassToPage
         );
 
@@ -1667,6 +1776,7 @@ mod tests {
             &page,
             &fonts,
             &AddressUi::new(),
+            &Bar::default(),
             0.0,
             false,
             false,
@@ -1718,6 +1828,7 @@ mod tests {
             &page,
             &fonts,
             &AddressUi::new(),
+            &Bar::default(),
             1.0,
             true,
             false,
@@ -1753,22 +1864,22 @@ mod tests {
     fn address_pill_geometry_and_hit_test() {
         let (w, h) = (1120.0, 760.0);
         let r = address_rect(w, 0.0);
-        assert_eq!(r, (48.0, 44.0, 1062.0, 30.0));
-        // Right margin 10, 8px gap from menu button (10..40 -> 48..).
+        assert_eq!(r, (182.0, 44.0, 928.0, 30.0));
+        // Right margin 10, 6px gap from the last button (146..176 -> 182..).
         assert_eq!(r.0 + r.2, w - 10.0);
-        assert_eq!(action_at(50.0, 59.0, w, h, 0.0, false, false, 1), MenuAction::Address);
+        assert_eq!(action_at(184.0, 59.0, w, h, 0.0, false, false, 1), MenuAction::Address);
         assert_eq!(action_at(1095.0, 59.0, w, h, 0.0, false, false, 1), MenuAction::Address);
-        assert_eq!(action_at(44.0, 59.0, w, h, 0.0, false, false, 1), MenuAction::PassToPage);
+        assert_eq!(action_at(179.0, 59.0, w, h, 0.0, false, false, 1), MenuAction::PassToPage);
         assert_eq!(action_at(300.0, 42.0, w, h, 0.0, false, false, 1), MenuAction::PassToPage);
         // Above ADDR_Y but inside tab bar: handled by tab bar, never page.
         assert_ne!(action_at(300.0, 37.0, w, h, 0.0, false, false, 1), MenuAction::PassToPage);
         // Corner outside capsule rounding passes through to page.
-        assert_eq!(action_at(48.5, 44.5, w, h, 0.0, false, false, 1), MenuAction::PassToPage);
+        assert_eq!(action_at(182.5, 44.5, w, h, 0.0, false, false, 1), MenuAction::PassToPage);
         assert!(!is_pointer_action(&MenuAction::Address));
 
         // When drawer opens, address moves with content and clicks hit scrim/drawer, not the field.
         let dx = content_x_offset(1.0, w);
-        assert_eq!(address_rect(w, 1.0).0, 48.0 + dx);
+        assert_eq!(address_rect(w, 1.0).0, 182.0 + dx);
         assert_eq!(
             action_at(dx + 120.0, 59.0, w, h, 1.0, true, false, 1),
             MenuAction::Dismiss
@@ -1778,6 +1889,21 @@ mod tests {
             action_at(mid_pill.0 + 30.0, 59.0, w, h, 0.5, true, false, 1),
             MenuAction::Dismiss
         );
+    }
+
+    #[test]
+    fn tools_and_bookmarks_answer_where_they_are_drawn() {
+        let (w, h) = (1000.0, 700.0);
+        for (i, tool) in TOOLS.iter().enumerate() {
+            let r = tool_rect(i, 0.0, w);
+            assert_eq!(&action_at(r.0 + 15.0, r.1 + 15.0, w, h, 0.0, false, false, 1), tool);
+            assert_eq!(action_at(content_x_offset(1.0, w) + r.0 + 15.0, r.1 + 15.0, w, h, 1.0, true, false, 1), MenuAction::Dismiss);
+        }
+        let r = mark_rect(1, w);
+        assert_eq!(mark_at(r.0 + 30.0, r.1 + 10.0, (w, h), 2), Some(MenuAction::OpenMark(1)));
+        assert_eq!(mark_at(r.0 + r.2 - 20.0, r.1 + 10.0, (w, h), 2), Some(MenuAction::RemoveMark(1)));
+        assert_eq!(mark_at(r.0 + 30.0, r.1 + 10.0, (w, h), 1), None);
+        assert!(mark_rect(marks_shown(99, h), w).1 + MARK_H > h - 72.0 && mark_rect(marks_shown(99, h) - 1, w).1 + MARK_H <= h - 72.0);
     }
 
     #[test]
@@ -1863,10 +1989,10 @@ mod tests {
         draw_address_pill(&mut c, &fonts, &pill, 0.0, 400.0);
         let fb = c.to_framebuffer();
         // Outside pill corner remains green; interior is white; hint draws gray pixels (#616975).
-        assert_eq!(fb[(45 * 400 + 48) as usize], 0xff12_ab34);
-        assert_eq!(fb[(47 * 400 + 200) as usize], 0xffff_ffff);
+        assert_eq!(fb[(45 * 400 + 182) as usize], 0xff12_ab34);
+        assert_eq!(fb[(47 * 400 + 250) as usize], 0xffff_ffff);
         let hint_ink = (46..72)
-            .flat_map(|y| (60..300).map(move |x| (y * 400 + x) as usize))
+            .flat_map(|y| (194..380).map(move |x| (y * 400 + x) as usize))
             .filter(|&i| (fb[i] >> 16) & 0xff < 0x80 && (fb[i] >> 8) & 0xff < 0x90)
             .count();
         assert!(hint_ink > 40, "hint text not rendered ({hint_ink})");
@@ -1891,7 +2017,7 @@ mod tests {
             let fb = c.to_framebuffer();
             (46..74)
                 .find(|&y| {
-                    (62..74).any(|x| (fb[y * 400 + x] >> 16) & 0xff < 100)
+                    (196..208).any(|x| (fb[y * 400 + x] >> 16) & 0xff < 100)
                 })
                 .unwrap()
         };

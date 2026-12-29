@@ -1,6 +1,8 @@
 //! Bounded, per-document JS evaluator. No host eval or native handles.
 #[path = "js_pattern.rs"]
 mod pattern;
+#[path = "js_live.rs"]
+pub(crate) mod live;
 use super::syntax::{Node as N, Tree};
 use super::{find, Element, Node};
 use std::collections::{BTreeMap, HashSet};
@@ -154,6 +156,8 @@ struct State {
     preview: Option<(Node, usize)>,
     base: String,
     next_node: usize,
+    /// Cambios de la página ya aplicados, para no repetir nombres.
+    flushed: usize,
     next_job_seq: u64,
     focused: Option<V>,
     current_frame: Option<String>,
@@ -180,6 +184,14 @@ struct Vm<'a> {
     trace: Vec<String>,
     pump_depth: usize,
     frame_depth: usize,
+    /// Desde cuándo se cuenta el límite de tiempo, y cuántos segundos.
+    clock: std::time::Instant,
+    limit: u64,
+    net: Option<live::Net>,
+    /// Clic de la persona en curso, y si la página lo ha dejado pasar.
+    trusted: Option<(f32, f32)>,
+    click_ok: bool,
+    typed: Option<V>,
 }
 const DOM_WRITE_BUDGET: usize = 65_536;
 const PENDING_BUDGET: usize = 4_096;
@@ -453,6 +465,8 @@ impl<'a> Vm<'a> {
             "decodeURI",
             "postMessage",
             "alert",
+            "__net",
+            "__net_abort",
             "_DumpException",
             "reportError",
             "confirm",
@@ -897,6 +911,7 @@ impl<'a> Vm<'a> {
                 preview: None,
                 base: base.to_string(),
                 next_node: 0,
+                flushed: 0,
                 next_job_seq: 0,
                 focused: None,
                 current_frame: None,
@@ -914,6 +929,12 @@ impl<'a> Vm<'a> {
             trace: vec![],
             pump_depth: 0,
             frame_depth: 0,
+            clock: std::time::Instant::now(),
+            limit: TIME_BUDGET_SECS,
+            net: None,
+            trusted: None,
+            click_ok: true,
+            typed: None,
         };
         vm.bytes = 1_048_576;
         for (prop, tag) in [
@@ -1011,7 +1032,7 @@ impl<'a> Vm<'a> {
                 &mut tree,
                 &mut self.state.detached,
                 vec![write],
-                applied + offset,
+                self.state.flushed + applied + offset,
             ) {
                 self.state.preview = Some((tree, applied + offset));
                 return Err(e);
@@ -1398,7 +1419,8 @@ impl<'a> Vm<'a> {
                     self.get(&listener.callback, "handleEvent")?
                 };
                 if self.callable(&callback) {
-                    self.invoke(callback, node.clone(), vec![event.clone()])?;
+                    let done = self.invoke(callback, node.clone(), vec![event.clone()]);
+                    self.tolerate(done)?;
                 }
                 if self.state.heap[event_id]
                     .props
@@ -1437,8 +1459,15 @@ impl<'a> Vm<'a> {
                         }
                     };
                     if handler_ok {
+                        let handler = match handler {
+                            Some(h) => Some(h),
+                            None => self.inline_handler(*node_id, &kind),
+                        };
                         if let Some(handler) = handler.filter(|h| self.callable(h)) {
-                            self.invoke(handler, node.clone(), vec![event.clone()])?;
+                            let done = self.invoke(handler, node.clone(), vec![event.clone()]);
+                            if self.tolerate(done)? == Bool(false) {
+                                self.state.heap[event_id].props.insert("defaultPrevented".into(), Bool(true));
+                            }
                         }
                     }
                 }
@@ -1466,6 +1495,27 @@ impl<'a> Vm<'a> {
             .get("defaultPrevented")
             .is_some_and(V::truth))
     }
+    /// Con la página viva, un fallo en un oyente no estropea a los demás.
+    fn tolerate(&mut self, done: Res) -> Res {
+        match done {
+            Err(e) if self.net.is_some() && !matches!(&e, Error(m) if m.ends_with("budget")) => {
+                let what = match &e { Flow::Throw(v) => { let v = v.clone(); self.get(&v, "message").map(|m| m.string()).unwrap_or_default() } _ => String::new() };
+                if self.state.frame_log.len() < 400 { self.state.frame_log.push(format!("oyente: {} {what}", e.message())) }
+                Ok(U)
+            }
+            other => other,
+        }
+    }
+    /// `onclick="..."` y parecidos escritos en el HTML.
+    fn inline_handler(&mut self, id: usize, kind: &str) -> Option<V> {
+        let handle = self.state.heap[id].dom.clone()?;
+        let name = format!("on{kind}");
+        let source = self.find_snapshot(&handle)?.1.into_iter().find(|(k, _)| k.eq_ignore_ascii_case(&name))?.1;
+        let f = self.dynamic(text(format!("window.__inline = function(event) {{ {source}\n}}")), GLOBAL).ok()?;
+        let f = if self.callable(&f) { f } else { self.state.heap[GLOBAL].props.get("__inline").cloned()? };
+        self.state.heap[id].props.insert(name, f.clone());
+        Some(f)
+    }
     fn fire_simple(&mut self, target: V, kind: &str, bubbles: bool) -> Res<bool> {
         let options = self.alloc(Object::default())?;
         self.state.heap[options]
@@ -1479,6 +1529,11 @@ impl<'a> Vm<'a> {
             text(kind),
             Obj(options),
         )?;
+        if let (Some(at), Obj(i), true) = (self.trusted, &event, matches!(kind, "click" | "input" | "change")) {
+            for (k, v) in [("isTrusted", Bool(true)), ("detail", Num(1.)), ("clientX", Num(at.0 as f64)), ("clientY", Num(at.1 as f64)), ("pageX", Num(at.0 as f64)), ("pageY", Num(at.1 as f64))] {
+                self.state.heap[*i].props.insert(k.into(), v);
+            }
+        }
         self.dispatch_event(target, event, EventFilter::All)
     }
     fn dispatch_lifecycle(&mut self, kind: &str, frame: Option<&str>) -> Res<()> {
@@ -1545,6 +1600,7 @@ impl<'a> Vm<'a> {
                 .map(|(_, v)| v.clone())
         };
         if attr("disabled").is_some() {
+            self.click_ok = false;
             return Ok(U);
         }
         let input_type = attr("type").unwrap_or_default().to_ascii_lowercase();
@@ -1556,9 +1612,22 @@ impl<'a> Vm<'a> {
             } else {
                 !was_checked
             };
+            if input_type == "radio" && next {
+                // De un grupo solo queda una marcada.
+                if let Some(name) = attr("name").filter(|n| !n.contains(['"', '\\'])) {
+                    let group = self.query("querySelectorAll", &format!("input[name=\"{name}\"]"), None)?;
+                    for i in 0..self.get(&group, "length")?.number() as usize {
+                        let other = self.get(&group, &i.to_string())?;
+                        if let (Obj(o), true) = (&other, other != receiver) {
+                            if self.get(&other, "checked")?.truth() { self.put(*o, "checked".into(), Bool(false))?; }
+                        }
+                    }
+                }
+            }
             self.put(id, "checked".into(), Bool(next))?;
         }
         let allowed = self.fire_simple(receiver.clone(), "click", true)?;
+        self.click_ok = allowed;
         if toggle && !allowed {
             self.put(id, "checked".into(), Bool(was_checked))?;
             return Ok(U);
@@ -2748,6 +2817,9 @@ impl<'a> Vm<'a> {
                 return Ok(Obj(id));
             }
             if is_dom {
+                if matches!(k, "submit" | "requestSubmit") && self.net.is_some() && self.dom_property(base, "tagName")?.string() == "FORM" {
+                    return Ok(Native(if k == "submit" { "submit" } else { "requestSubmit" }));
+                }
                 for name in [
                     "setAttribute",
                     "appendChild",
@@ -3290,7 +3362,7 @@ impl<'a> Vm<'a> {
     #[inline]
     fn tick(&mut self) -> Res<()> {
         self.steps = self.steps.checked_sub(1).ok_or(Error("step budget"))?;
-        if self.steps % 4096 == 0 && self.started.elapsed().as_secs() >= TIME_BUDGET_SECS {
+        if self.steps % 4096 == 0 && self.clock.elapsed().as_secs() >= self.limit {
             return Err(Error("time budget"));
         }
         Ok(())
@@ -3994,7 +4066,7 @@ impl<'a> Vm<'a> {
         })
     }
     fn invoke(&mut self, callee: V, receiver: V, args: Vec<V>) -> Res {
-        if self.steps % 4096 == 0 && self.started.elapsed().as_secs() >= TIME_BUDGET_SECS {
+        if self.steps % 4096 == 0 && self.clock.elapsed().as_secs() >= self.limit {
             return Err(Error("time budget"));
         }
         if self.depth >= 768 {
@@ -4038,6 +4110,9 @@ impl<'a> Vm<'a> {
         }
         if let Some(focused) = &self.state.focused {
             record(&mut work, focused);
+        }
+        for v in self.net_roots().iter().chain(&self.typed) {
+            record(&mut work, v);
         }
         for job in &self.state.pending {
             record(&mut work, &job.callback);
@@ -4256,7 +4331,7 @@ impl<'a> Vm<'a> {
                 }
             }
         }
-        if self.started.elapsed().as_secs() >= TIME_BUDGET_SECS {
+        if self.clock.elapsed().as_secs() >= self.limit {
             return Err(Error("time budget"));
         }
         if single {
@@ -4735,7 +4810,7 @@ impl<'a> Vm<'a> {
                 }
                 // setters, local or UTC fields
                 let v = first.number() as i64;
-                let (mut y, mut mo, mut d, mut h, mut mi, mut sec, mut msec) =
+                let (mut y, mut mo, mut d, mut h, mut mi, sec, mut msec) =
                     (y, mo, d, h, mi, sec, msec);
                 match name {
                     "setFullYear" | "setUTCFullYear" => y = v,
@@ -4977,7 +5052,7 @@ impl<'a> Vm<'a> {
                     .get("__items")
                     .cloned()
                     .unwrap_or(U);
-                let Obj(items_id) = items else {
+                let Obj(_) = items else {
                     return Err(Error("invalid collection receiver"));
                 };
                 let len = self.get(&items, "length")?.number() as usize;
@@ -5966,6 +6041,19 @@ impl<'a> Vm<'a> {
                     None if name == "closest" => Ok(Null),
                     None => Ok(Bool(false)),
                 }
+            }
+            "__net" => self.net_ask(&args),
+            "__net_abort" => {
+                self.net_abort(first.number() as u32);
+                Ok(U)
+            }
+            "submit" | "requestSubmit" => {
+                let Obj(i) = &receiver else { return Ok(U) };
+                let Some(handle) = self.state.heap[*i].dom.clone() else { return Ok(U) };
+                if name == "submit" || self.fire_simple(receiver, "submit", true)? {
+                    self.state.effects.submit = Some(handle);
+                }
+                Ok(U)
             }
             "click" => self.click_element(receiver),
             "focus" => {
@@ -7155,7 +7243,7 @@ impl<'a> Vm<'a> {
                 Ok(U)
             }
             "Object.isFrozen" => Ok(Bool(false)),
-            "Object.isExtensible" | "Reflect.isExtensible" => Ok(Bool(true)),
+            "Object.isExtensible" => Ok(Bool(true)),
             "Object.is" => Ok(Bool(first == second)),
             "Object.getOwnPropertyNames" => {
                 let names = match &first {
@@ -8100,6 +8188,7 @@ impl<'a> Vm<'a> {
             if let Some((tree, _)) = self.state.preview.take() {
                 *self.root = tree;
             }
+            self.state.flushed += self.state.writes.len();
             self.state.writes.clear();
         }
         *title = self.state.heap[DOC]
@@ -8262,8 +8351,11 @@ pub(super) fn execute(
     base: &str,
     effects: &mut super::super::ScriptEffects,
     viewport: (f32, f32),
+    total: usize,
+    live: Option<live::Live>,
 ) -> usize {
     let mut vm = Vm::new(root, title, base, viewport);
+    if live.is_some() { vm.go_live() }
     let mut completed = HashSet::new();
     // Lifecycle jobs are queued up front; listeners registered by scripts
     // (or pumped early by an await) are dispatched from the listener list.
@@ -8297,8 +8389,10 @@ pub(super) fn execute(
         vm.steps = 64_000_000;
         vm.bytes = 536_870_912;
         vm.initial_bytes = vm.bytes;
-        let saved = vm.state.clone();
-        let saved_root = vm.root.clone();
+        vm.clock = std::time::Instant::now();
+        // Una página viva conserva lo hecho antes de un fallo, como en
+        // cualquier navegador, y se ahorra copiarlo todo cada vez.
+        let saved = live.is_none().then(|| (vm.state.clone(), vm.root.clone()));
         match vm.eval(&tree, GLOBAL).and_then(|_| vm.flush(title)) {
             Ok(()) => {
                 completed.insert(number);
@@ -8313,15 +8407,15 @@ pub(super) fn execute(
                         eprintln!("JS throw #{number}: {value:?} {message}");
                     }
                 }
-                if source.len() > 32_768 {
+                if let (true, _) | (_, None) = (source.len() > 32_768, &saved) {
                     // A real browser keeps the partial effects of a
                     // bundle that throws halfway: registrations made
                     // before the error stay visible to later scripts.
                     // Small inline scripts keep transactional rollback.
                     let _ = vm.flush(title);
-                } else {
-                    vm.state = saved;
-                    *vm.root = saved_root;
+                } else if let Some((state, root)) = saved {
+                    vm.state = state;
+                    *vm.root = root;
                 }
                 log.push(format!("#{number} {}", err.message()));
             }
@@ -8335,14 +8429,15 @@ pub(super) fn execute(
     // The limit counts cumulative allocation, including temporary frames.
     let mut event_memory = 512_000_000usize;
     for _ in 0..PENDING_BUDGET {
-        let Some(job) = vm.pick_job() else { break };
+        let next = if live.is_some() { vm.pick_due(live::HORIZON) } else { vm.pick_job() };
+        let Some(job) = next else { break };
         vm.owner = job.owner;
         let reserved = vm.state.pending.len().min(128);
         vm.steps = event_budget.saturating_sub(reserved * 1024);
         vm.bytes = event_memory.saturating_sub(reserved * 4096);
         vm.initial_bytes = vm.bytes;
         let before_bytes = vm.bytes;
-        vm.state.now = job.at;
+        vm.state.now = job.at.max(vm.state.now);
         vm.state.phase = if matches!(job.kind, Task::Ready(_)) {
             "interactive"
         } else if matches!(job.kind, Task::Microtask(_)) {
@@ -8350,8 +8445,7 @@ pub(super) fn execute(
         } else {
             "complete"
         };
-        let saved = vm.state.clone();
-        let saved_root = vm.root.clone();
+        let saved = live.is_none().then(|| (vm.state.clone(), vm.root.clone()));
         let before = vm.steps;
         if let Err(e) = vm.run_job(job).and_then(|_| vm.flush(title)) {
             if std::env::var_os("ASTEROID_JS_DEBUG").is_some() {
@@ -8363,8 +8457,12 @@ pub(super) fn execute(
                     eprintln!("JS callback throw: {value:?} {message} trace={}", vm.trace.join(" -> "));
                 }
             }
-            vm.state = saved;
-            *vm.root = saved_root;
+            if let Some((state, root)) = saved {
+                vm.state = state;
+                *vm.root = root;
+            } else {
+                let _ = vm.flush(title);
+            }
             completed.remove(&vm.owner);
             log.push(format!("#{} callback: {}", vm.owner, e.message()));
         }
@@ -8372,7 +8470,8 @@ pub(super) fn execute(
         event_memory =
             event_memory.saturating_sub(before_bytes.saturating_sub(vm.bytes));
     }
-    for job in vm.state.pending.clone() {
+    let left = if live.is_some() { vec![] } else { vm.state.pending.clone() };
+    for job in left {
         if completed.remove(&job.owner) {
             log.push(format!("#{} callback budget", job.owner));
         }
@@ -8385,6 +8484,12 @@ pub(super) fn execute(
     indices.sort_unstable();
     for n in &indices {
         log.push(format!("#{n} completed"))
+    }
+    if let Some(live) = live {
+        vm.state.effects.media_segments = vm.state.media_segments.clone();
+        vm.state.frame_log.clear();
+        vm.live(title, live, (indices.len(), total), std::mem::take(log));
+        return indices.len();
     }
     *effects = vm.state.effects.clone();
     effects.media_segments = vm.state.media_segments.clone();

@@ -46,6 +46,7 @@ mod gui {
 mod android;
 
 mod chrome;
+mod marks;
 mod fields;
 mod fonts;
 mod flow;
@@ -71,6 +72,15 @@ const DEFAULT_URL: &str = "https://www.google.com/";
 const MAX_HISTORY: usize = 15;
 const WHEEL_STEP: f32 = 60.0;
 
+/// Lo que hace el navegador tras un suceso si la página no lo impide.
+#[derive(Debug, Clone)]
+enum After {
+    Nothing,
+    Follow(String),
+    Press(usize, Option<(f32, f32, f32, f32)>),
+    Send(web::forms::Request),
+}
+
 type Load = (u64, android::Ask, (f32, f32));
 
 enum WorkerMsg {
@@ -81,7 +91,7 @@ enum WorkerMsg {
     },
     Done {
         page_id: u64,
-        result: Result<(web::Page, String), String>,
+        result: Result<android::Loaded, String>,
     },
 }
 
@@ -132,6 +142,15 @@ struct Browser {
     /// Página a la que pertenece lo escrito.
     fields_page: u64,
     seen: Vec<FieldRect>,
+    /// Qué elemento hay en cada sitio y qué zonas se desplazan por dentro.
+    hits: Vec<((f32, f32, f32, f32), usize)>,
+    scrollers: Vec<layout::Scroller>,
+    /// Scripts de la página abierta, que siguen atendiendo.
+    open: Option<web::OpenPage>,
+    /// Lo que se hará cuando la página conteste a un suceso.
+    waiting: Option<(u64, Instant, After)>,
+    sent: u64,
+    told: Option<usize>,
     content_height: f32,
     scroll_y: f32,
     loading: bool,
@@ -151,6 +170,7 @@ struct Browser {
     current_tab: usize,
     restore_scroll: Option<f32>,
     addr: chrome::AddressUi,
+    marks: marks::Marks,
     mouse_down: bool,
     maximized: bool,
     quit_requested: bool,
@@ -191,7 +211,7 @@ fn spawn_worker(
                 }
                 let latest_c = Arc::clone(&latest_id);
                 let tx_c = stage_tx.clone();
-                let res = android::load_from(&ask, &jar, vp, |page, final_url| {
+                let res = android::load_with(&ask, &jar, vp, true, |page, final_url| {
                     if latest_c.load(Ordering::Relaxed) == req_id {
                         let _ = tx_c.send(WorkerMsg::Stage {
                             page_id: req_id,
@@ -247,6 +267,12 @@ impl Browser {
             fields: Fields::default(),
             fields_page: 0,
             seen: Vec::new(),
+            hits: Vec::new(),
+            scrollers: Vec::new(),
+            open: None,
+            waiting: None,
+            sent: 0,
+            told: None,
             content_height: 0.0,
             scroll_y: 0.0,
             loading: false,
@@ -264,6 +290,7 @@ impl Browser {
             current_tab: 0,
             restore_scroll: None,
             addr: chrome::AddressUi::new(),
+            marks: marks::Marks::default(),
             mouse_down: false,
             maximized: false,
             quit_requested: false,
@@ -407,7 +434,7 @@ impl Browser {
     }
 
     fn menu_action_at(&self, x: f32, y: f32) -> MenuAction {
-        chrome::action_at(
+        let act = chrome::action_at(
             x,
             y,
             self.win_size.0 as f32,
@@ -416,7 +443,21 @@ impl Browser {
             self.menu.open,
             self.menu.tabs_view,
             self.tabs.len(),
-        )
+        );
+        if act == MenuAction::Swallow && self.menu.progress >= 1.0 && !self.menu.tabs_view {
+            let win = (self.win_size.0 as f32, self.win_size.1 as f32);
+            return chrome::mark_at(x, y, win, self.marks.list.len()).unwrap_or(act);
+        }
+        act
+    }
+
+    fn bar(&self) -> chrome::Bar {
+        chrome::Bar {
+            back: self.hist_index > 0,
+            forward: self.hist_index + 1 < self.history.len(),
+            star: self.current_url.contains("://").then(|| self.marks.has(&self.current_url)),
+            marks: self.marks.list.iter().map(|m| m.1.clone()).collect(),
+        }
     }
 
     fn handle_menu_action(&mut self, action: MenuAction, x: f32, y: f32, win: Option<&Window>) {
@@ -426,23 +467,14 @@ impl Browser {
                     self.addr.unfocus();
                     self.chrome_dirty = true;
                 }
+                let list = self.fields.popup.as_ref().map(|p| p.control);
                 if self.fields.popup_click(self.win_size, x, y) {
                     self.fields.pressed = None;
+                    if let Some(i) = list { self.chosen(i, win) }
                     return;
                 }
                 let pressed = self.fields.pressed.take();
-                if let Some((i, area)) = self.live_field(x, y).map(|r| (r.control, r.elem.map(|_| r.area))) {
-                    if pressed == Some(i) {
-                        let area = area.or_else(|| self.seen.iter().find(|r| r.control == i && r.elem.is_some()).map(|r| r.area));
-                        let base = self.current_url.clone();
-                        let done = self.fields.activate(i, area, &base);
-                        self.settle(done, win);
-                    }
-                    return;
-                }
-                if let Some(href) = link_at(&self.links, x, y) {
-                    self.follow(&href, win);
-                }
+                self.click(x, y, pressed, win);
             }
             MenuAction::Swallow | MenuAction::ResizeDrawer => {}
             MenuAction::ToggleButton => {
@@ -456,6 +488,21 @@ impl Browser {
             // so click-and-drag selection works like a real text field.
             MenuAction::Address => {}
             MenuAction::Dismiss => self.menu.close(),
+            MenuAction::Back => self.go_back(win),
+            MenuAction::Forward => self.go_forward(win),
+            MenuAction::Reload => self.reload(win),
+            MenuAction::Star => {
+                if self.bar().star.is_some() {
+                    self.marks.toggle(&self.current_url, &self.live_title());
+                }
+            }
+            MenuAction::OpenMark(i) => {
+                if let Some(url) = self.marks.list.get(i).map(|m| m.0.clone()) {
+                    self.menu.close();
+                    self.navigate(&url, true, win);
+                }
+            }
+            MenuAction::RemoveMark(i) => self.marks.remove(i),
             MenuAction::Home => {
                 self.menu.close();
                 self.navigate(chrome::HOME_URL, true, win);
@@ -502,7 +549,133 @@ impl Browser {
     /// Control bajo el ratón; mientras carga otra página ya no valen.
     fn live_field(&self, x: f32, y: f32) -> Option<&FieldRect> {
         if self.fields_page != self.page_id { return None }
-        field_at(&self.seen, x, y).filter(|r| r.control < self.fields.controls.len())
+        let top = self.hit(x, y)?;
+        let owner = self.view.as_ref()?.tree.elems.get(top)?.control;
+        field_at(&self.seen, x, y).filter(|r| r.control < self.fields.controls.len() && owner == Some(r.control))
+    }
+
+    /// Elemento que se ve en ese sitio.
+    fn hit(&self, x: f32, y: f32) -> Option<usize> {
+        if self.fields_page != self.page_id { return None }
+        self.hits.iter().rev().find(|(r, _)| x >= r.0 && x <= r.2 && y >= r.1 && y <= r.3).map(|h| h.1)
+    }
+
+    fn handle_of(&self, n: usize) -> Option<String> {
+        self.view.as_ref()?.tree.elems.get(n).map(|e| e.handle.clone()).filter(|h| !h.is_empty())
+    }
+
+    fn click(&mut self, x: f32, y: f32, pressed: Option<usize>, win: Option<&Window>) {
+        let Some(n) = self.hit(x, y) else { return };
+        let Some(link) = self.view.as_ref().map(|v| v.tree.elems[n].link.clone()) else { return };
+        let field = self.live_field(x, y).filter(|r| pressed == Some(r.control)).map(|r| (r.control, r.elem.map(|_| r.area)));
+        let after = match field {
+            Some((i, area)) => After::Press(i, area.or_else(|| self.seen.iter().find(|r| r.control == i && r.elem.is_some()).map(|r| r.area))),
+            None if !link.is_empty() => After::Follow(link),
+            None => After::Nothing,
+        };
+        let Some(target) = self.handle_of(n).filter(|_| self.open.is_some()) else { return self.finish(after, win) };
+        let mut form = None;
+        if let After::Press(i, _) = &after {
+            let c = self.fields.controls[*i].clone();
+            if c.disabled { return }
+            // Una lista la abre la ventana; casillas y opciones las cambia la página.
+            if c.tag == "select" { self.finish(after.clone(), win) }
+            if c.submits() { form = c.form.and_then(|f| self.fields.form_handle(f)) }
+        }
+        let after = match after {
+            After::Press(i, _) if !self.fields.controls[i].submits() && self.fields.controls[i].kind != "reset" => After::Nothing,
+            a => a,
+        };
+        self.tell(web::live::Act::Click { target, at: (x, y - chrome::TOP_PAD), form }, after, win);
+    }
+
+    /// Cuenta un suceso a la página y deja pendiente lo de después.
+    fn tell(&mut self, act: web::live::Act, after: After, win: Option<&Window>) {
+        match self.open.as_mut().and_then(|o| o.send(act)) {
+            Some(n) => {
+                self.sent = n;
+                if !matches!(after, After::Nothing) { self.waiting = Some((n, Instant::now(), after)) }
+            }
+            None => self.finish(after, win),
+        }
+    }
+
+    fn finish(&mut self, after: After, win: Option<&Window>) {
+        match after {
+            After::Nothing => {}
+            After::Follow(link) => {
+                if let Some(id) = self.inside(&link) {
+                    if let Some(y) = self.view.as_ref().and_then(|v| layout::top_of(&v.tree, &self.frags, self.root, &id)) {
+                        self.scroll_y = y.clamp(0.0, self.max_scroll());
+                        self.paint_dirty = true;
+                    }
+                } else if !link.starts_with("javascript:") {
+                    self.follow(&link, win);
+                }
+            }
+            After::Press(i, area) => {
+                let base = self.current_url.clone();
+                let done = self.fields.activate(i, area, &base);
+                self.settle(done, win);
+            }
+            After::Send(r) => self.settle(Outcome::Send(r), win),
+        }
+    }
+
+    /// Sitio de esta misma página al que lleva un enlace con `#`.
+    fn inside(&self, link: &str) -> Option<String> {
+        let (page, id) = link.split_once('#')?;
+        let here = self.current_url.split('#').next().unwrap_or("");
+        (page.is_empty() || page == here).then(|| String::from_utf8_lossy(&android::percent_decode(id)).into_owned())
+    }
+
+    /// Lo que ha cambiado en la página desde la última vez.
+    fn handle_open(&mut self, win: Option<&Window>) {
+        while let Some(u) = self.open.as_ref().and_then(|o| o.updates.try_recv().ok()) {
+            let ready = u.seq >= self.sent;
+            if let Some(page) = &u.page { self.refresh(page, ready) }
+            if let Some(url) = u.effects.navigation {
+                self.waiting = None;
+                let url = web::resolve_url(&self.current_url, &url);
+                if self.inside(&url).is_none() || !url.contains('#') { self.follow(&url, win); return }
+            }
+            if let Some(h) = u.effects.submit {
+                let base = self.current_url.clone();
+                if let Some(f) = self.fields.form_at(&h) {
+                    self.waiting = None;
+                    let out = self.fields.submit(Some(f), None, &base);
+                    self.settle(out, win);
+                    return;
+                }
+            }
+            if let (Some(ok), Some((n, _, after))) = (u.allowed, self.waiting.clone()) {
+                if u.seq >= n {
+                    self.waiting = None;
+                    if ok { self.finish(after, win) }
+                }
+            }
+            if u.page.is_some() { self.update_title(win) }
+        }
+        // Una página que no contesta no puede dejar muerto un enlace.
+        if let Some((_, since, after)) = self.waiting.clone() {
+            if since.elapsed() > Duration::from_secs(3) {
+                self.waiting = None;
+                self.finish(after, win);
+            }
+        }
+    }
+
+    /// Cambia la página abierta por su versión nueva sin perder el sitio.
+    fn refresh(&mut self, page: &web::Page, ready: bool) {
+        let url = self.current_url.clone();
+        let scrolls: HashMap<String, f32> = self.view.iter().flat_map(|v| v.tree.elems.iter().filter(|e| e.scroll > 0.0).map(|e| (e.handle.clone(), e.scroll))).collect();
+        if ready { self.fields.untouch() }
+        self.apply_page(page, &url);
+        if let Some(v) = &mut self.view {
+            for e in &mut v.tree.elems {
+                if let Some(s) = scrolls.get(&e.handle) { e.scroll = *s }
+            }
+        }
     }
 
     /// Enlace pulsado en la página: la siguiente sabe de dónde se viene.
@@ -529,11 +702,68 @@ impl Browser {
             _ => None,
         };
         let base = self.current_url.clone();
+        let before = self.fields.focus.as_ref().map(|f| (f.control, f.edit.text.clone()));
         let out = self.fields.key(key, ctrl, alt, shift, &view.tree, &self.fonts, &self.seen, &base, &mut clip);
         if out == Outcome::Ignored { return false }
-        self.settle(out, win);
+        let at = before.as_ref().map(|b| b.0);
+        let target = at.and_then(|i| self.fields.controls.get(i)).map(|c| c.handle.clone()).filter(|h| !h.is_empty() && self.open.is_some());
+        match (out, target, before) {
+            // Intro: la página decide antes si se envía.
+            (Outcome::Send(r), Some(target), Some((i, _))) => {
+                let c = &self.fields.controls[i];
+                let form = c.form.and_then(|f| self.fields.form_handle(f));
+                let button = c.form.and_then(|f| web::forms::default_button(&self.fields.controls, f)).map(|b| self.fields.controls[b].handle.clone());
+                let act = if c.writable() { web::live::Act::Enter { target, button, form } } else { web::live::Act::Click { target, at: (0.0, 0.0), form } };
+                self.tell(act, After::Send(r), win);
+            }
+            (Outcome::Done, Some(target), Some((i, old))) => {
+                let c = &self.fields.controls[i];
+                if c.writable() {
+                    if c.value != old { let act = web::live::Act::Type { target, key: key_name(key, shift), value: c.value.clone() }; self.tell(act, After::Nothing, win) }
+                    else if key == Key::Return { self.tell(web::live::Act::Enter { target, button: None, form: None }, After::Nothing, win) }
+                } else if matches!(key, Key::Space | Key::Return) && !c.submits() && c.tag != "select" {
+                    // La casilla la cambia la página; aquí ya se ve cambiada.
+                    self.tell(web::live::Act::Click { target, at: (0.0, 0.0), form: None }, After::Nothing, win);
+                } else if c.tag == "select" { self.chosen(i, win) }
+            }
+            (out, _, _) => self.settle(out, win),
+        }
+        self.paint_dirty = true;
+        self.tell_focus();
         if key == Key::Tab { self.reveal() }
         true
+    }
+
+    fn chosen(&mut self, i: usize, win: Option<&Window>) {
+        let c = &self.fields.controls[i];
+        if let Some(at) = c.choices.iter().position(|o| o.2) {
+            let act = web::live::Act::Choose { target: c.handle.clone(), at };
+            self.tell(act, After::Nothing, win);
+        }
+    }
+
+    /// Avisa a la página de en qué campo se está.
+    fn tell_focus(&mut self) {
+        let now = self.fields.focus.as_ref().map(|f| f.control);
+        if now == self.told || self.open.is_none() { return }
+        self.told = now;
+        let act = match now.and_then(|i| self.fields.controls.get(i)) { Some(c) => web::live::Act::Focus(c.handle.clone()), None => web::live::Act::Blur };
+        self.tell(act, After::Nothing, None);
+    }
+
+    /// Rueda sobre una zona que se desplaza por dentro, si le queda recorrido.
+    fn scroll_inside(&mut self, x: f32, y: f32, by: f32) -> bool {
+        let Some(view) = &mut self.view else { return false };
+        for z in self.scrollers.iter().rev().filter(|z| x >= z.area.0 && x <= z.area.2 && y >= z.area.1 && y <= z.area.3) {
+            let Some(e) = view.tree.elems.get_mut(z.elem) else { continue };
+            let to = (e.scroll + by).clamp(0.0, z.most);
+            if (to - e.scroll).abs() > 0.5 {
+                e.scroll = to;
+                self.paint_dirty = true;
+                return true;
+            }
+        }
+        false
     }
 
     /// Mueve la página para que se vea el campo elegido.
@@ -603,14 +833,26 @@ impl Browser {
         if let Some(w) = win {
             w.set_title(&format!("Cargando {resolved} — ASTEROID"));
         }
-        let vp = (self.win_size.0 as f32, self.win_size.1 as f32);
+        let vp = page_room(self.win_size);
         self.fields.blur();
+        self.open = None;
+        self.waiting = None;
+        self.told = None;
+        self.sent = 0;
         let _ = self.req_tx.send((self.page_id, android::Ask { url: resolved, ..ask }, vp));
     }
 
     fn go_back(&mut self, win: Option<&Window>) {
         if self.hist_index > 0 {
             self.hist_index -= 1;
+            let url = self.history[self.hist_index].clone();
+            self.navigate(&url, false, win);
+        }
+    }
+
+    fn go_forward(&mut self, win: Option<&Window>) {
+        if self.hist_index + 1 < self.history.len() {
+            self.hist_index += 1;
             let url = self.history[self.hist_index].clone();
             self.navigate(&url, false, win);
         }
@@ -672,6 +914,10 @@ impl Browser {
     }
 
     fn handle_worker(&mut self, msg: WorkerMsg, win: &Window) {
+        self.take_worker(msg, Some(win));
+    }
+
+    fn take_worker(&mut self, msg: WorkerMsg, win: Option<&Window>) {
         match msg {
             WorkerMsg::Stage {
                 page_id,
@@ -682,7 +928,7 @@ impl Browser {
                     return;
                 }
                 self.apply_page(&page, &url);
-                self.update_title(Some(win));
+                self.update_title(win);
             }
             WorkerMsg::Done { page_id, result } => {
                 if page_id != self.page_id {
@@ -690,7 +936,8 @@ impl Browser {
                 }
                 self.loading = false;
                 match result {
-                    Ok((page, final_url)) => {
+                    Ok((page, final_url, open)) => {
+                        self.open = open;
                         self.current_url = final_url.clone();
                         if let Some(slot) = self.history.get_mut(self.hist_index) {
                             *slot = final_url.clone();
@@ -708,7 +955,7 @@ impl Browser {
                         }
                     }
                 }
-                self.update_title(Some(win));
+                self.update_title(win);
                 self.paint_dirty = true;
             }
         }
@@ -751,10 +998,11 @@ impl Browser {
                 return if c.disabled { CursorShape::Arrow } else if c.writable() && r.elem.is_some() { CursorShape::IBeam } else { CursorShape::Hand };
             }
         }
+        let hand = |n: usize| self.view.as_ref().is_some_and(|v| v.tree.elems[n].style.layout.pointer || !v.tree.elems[n].link.is_empty());
         if chrome::is_pointer_action(&act)
             || (act == MenuAction::PassToPage
                 && !self.menu.is_active()
-                && link_at(&self.links, x, y).is_some())
+                && self.hit(x, y).is_some_and(hand))
         {
             return CursorShape::Hand;
         }
@@ -787,6 +1035,7 @@ impl Browser {
                 Some(r) => if let Some(view) = &self.view { self.fields.press(&r, x, y, &view.tree, &self.fonts); }
                 None => { self.fields.blur(); }
             }
+            self.tell_focus();
             self.paint_dirty = true;
         }
         if !self.menu.is_active() && chrome::in_address(x, y, self.menu.progress, w) {
@@ -938,7 +1187,7 @@ impl Browser {
                         &view.tree,
                         &self.fonts,
                         &self.image_dims,
-                        (w as f32, h as f32),
+                        page_room((w, h)),
                     );
                     self.frags = frags;
                     self.root = root;
@@ -983,6 +1232,12 @@ impl Browser {
                 }
                 self.links = rendered.links;
                 self.seen = rendered.fields;
+                // Un botón que la página ha quitado no se queda con el teclado.
+                if self.fields.focus.as_ref().is_some_and(|f| !self.fields.controls[f.control].writable() && !self.seen.iter().any(|r| r.control == f.control)) {
+                    self.fields.blur();
+                }
+                self.hits = rendered.hits;
+                self.scrollers = rendered.scrollers;
                 self.fields.paint_popup(&mut rendered.canvas, &self.fonts, (w, h), self.mouse);
                 Some(rendered.canvas)
             } else {
@@ -1051,6 +1306,7 @@ impl Browser {
             page,
             &self.fonts,
             &self.addr,
+            &self.bar(),
             self.menu.progress,
             self.menu.open,
             self.menu.tabs_view,
@@ -1058,6 +1314,24 @@ impl Browser {
             self.maximized,
             self.mouse,
         )
+    }
+}
+
+/// Sitio que le queda a la página bajo la barra.
+fn page_room((w, h): (u32, u32)) -> (f32, f32) {
+    (w as f32, (h as f32 - chrome::TOP_PAD).max(50.0))
+}
+
+/// Nombre de una tecla como lo espera una página.
+fn key_name(key: Key, shift: bool) -> String {
+    match key {
+        Key::Char(c) if shift => c.to_uppercase().to_string(),
+        Key::Char(c) => c.to_string(),
+        Key::Space => " ".into(),
+        Key::Backspace => "Backspace".into(),
+        Key::Delete => "Delete".into(),
+        Key::Return => "Enter".into(),
+        _ => "Unidentified".into(),
     }
 }
 
@@ -1081,6 +1355,8 @@ struct Cli {
     wait_ms: u64,
     self_test: bool,
     bench: bool,
+    /// Textos que se pulsan, en orden, antes de la captura.
+    presses: Vec<String>,
     /// Texto que se escribe en el primer campo y se envía.
     typed: Option<String>,
     url: String,
@@ -1093,6 +1369,7 @@ fn parse_cli() -> Result<Cli, String> {
         wait_ms: 3500,
         self_test: false,
         bench: false,
+        presses: Vec::new(),
         typed: None,
         url: DEFAULT_URL.to_owned(),
     };
@@ -1113,11 +1390,12 @@ fn parse_cli() -> Result<Cli, String> {
                 cli.wait_ms = w.parse::<u64>().map_err(|_| "--wait invalido")?;
             }
             "--escribe" => cli.typed = Some(args.next().ok_or("--escribe requiere un texto")?),
+            "--pulsa" => cli.presses.push(args.next().ok_or("--pulsa requiere un texto")?),
             "--banco" => cli.bench = true,
             "--self-test" => cli.self_test = true,
             "-h" | "--help" => {
                 println!(
-                    "asteroid-desktop [URL]\n  --screenshot out.png [--size WxH] [--wait MS] [--escribe TEXTO] [URL]\n  --self-test"
+                    "asteroid-desktop [URL]\n  --screenshot out.png [--size WxH] [--wait MS] [--escribe TEXTO] [--pulsa TEXTO]... [URL]\n  --self-test"
                 );
                 std::process::exit(0);
             }
@@ -1155,7 +1433,7 @@ fn run_headless_screenshot(
 ) -> Result<(), String> {
     let jar = prepare_jar();
     let fonts = FontBook::new();
-    let vp = (size.0 as f32, size.1 as f32);
+    let vp = page_room(size);
     let (mut page, mut final_url) = android::load(url, &jar, vp, |_, _| {})?;
     let mut filled = Fields::new(&page.sending, &page.controls);
     if let Some(text) = typed {
@@ -1241,6 +1519,7 @@ fn run_headless_screenshot(
         &rendered.canvas,
         &fonts,
         &addr,
+        &chrome::Bar { star: Some(false), ..Default::default() },
         if menu.is_some() { 1.0 } else { 0.0 },
         menu.is_some(),
         menu == Some(true),
@@ -1261,10 +1540,79 @@ fn run_headless_screenshot(
     Ok(())
 }
 
+/// Usa la ventana sin abrirla: espera a la página, pulsa y la guarda.
+fn run_presses(url: &str, out: &Path, size: (u32, u32), wait_ms: u64, presses: &[String], typed: Option<&str>) -> Result<(), String> {
+    let jar = prepare_jar();
+    let (stage_tx, stage_rx) = mpsc::channel();
+    let (img_tx, img_rx) = mpsc::channel();
+    let latest = Arc::new(AtomicU64::new(0));
+    let req_tx = spawn_worker(jar.clone(), Arc::clone(&latest), stage_tx);
+    let mut b = Browser::new(jar.clone(), FontBook::new(), latest, req_tx, img_tx, size);
+    b.navigate(url, true, None);
+    let pump = |b: &mut Browser, ms: u64| {
+        let limit = Instant::now() + Duration::from_secs(40);
+        let mut quiet = Instant::now();
+        while Instant::now() < limit && (b.loading || quiet.elapsed() < Duration::from_millis(ms)) {
+            if b.loading { quiet = Instant::now() }
+            for m in stage_rx.try_iter() { b.take_worker(m, None) }
+            b.handle_open(None);
+            for m in img_rx.try_iter() { b.handle_image(m) }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        b.render_frame();
+    };
+    pump(&mut b, wait_ms);
+    for text in presses {
+        let view = b.view.as_ref().ok_or("sin página")?;
+        let has = |n: usize| {
+            let e = &view.tree.elems[n];
+            e.label.contains(text.as_str()) || e.children.iter().any(|c| matches!(c, layout::Child::Text(t) if t.contains(text.as_str())))
+        };
+        let exact = |n: usize| {
+            let e = &view.tree.elems[n];
+            e.label.trim() == text || e.children.iter().any(|c| matches!(c, layout::Child::Text(t) if t.trim() == text))
+        };
+        let all = 0..view.tree.elems.len();
+        let mut found: Vec<usize> = all.clone().filter(|&n| exact(n)).collect();
+        if found.is_empty() { found = all.filter(|&n| has(n)).collect() }
+        let spot = |b: &Browser| b.hits.iter().rev().find(|h| found.contains(&h.1)).map(|h| h.0);
+        // Baja, por dentro o por fuera, hasta que se vea.
+        for _ in 0..60 {
+            if spot(&b).is_some() { break }
+            let (x, y) = (size.0 as f32 * 0.5, size.1 as f32 * 0.5);
+            if !b.scroll_inside(x, y, WHEEL_STEP) { b.scroll_by(WHEEL_STEP) }
+            b.render_frame();
+        }
+        let r = spot(&b).ok_or(format!("no se ve «{text}»"))?;
+        let (x, y) = ((r.0 + r.2) * 0.5, (r.1 + r.3) * 0.5);
+        b.handle_mouse_down(x, y);
+        b.handle_mouse_up(x, y, None);
+        pump(&mut b, wait_ms);
+        println!("Pulsado «{text}» en {x:.0},{y:.0}: {}", b.current_url);
+    }
+    if let Some(text) = typed {
+        if b.fields.focus.as_ref().is_none_or(|f| !b.fields.controls[f.control].writable()) {
+            let first = b.seen.iter().find(|r| r.elem.is_some() && b.fields.controls[r.control].writable()).map(|r| r.control);
+            b.fields.focus_on(first.ok_or("no se ve ningún campo de texto")?);
+        }
+        for c in text.chars() {
+            b.field_key(if c == ' ' { Key::Space } else { Key::Char(c) }, false, false, false, None);
+            pump(&mut b, 60);
+        }
+        b.render_frame().save_png(&out.with_extension("escrito.png"))?;
+        b.field_key(Key::Return, false, false, false, None);
+        pump(&mut b, wait_ms);
+        println!("Escrito «{text}»: {}", b.current_url);
+    }
+    let canvas = b.render_frame();
+    let _ = fs::remove_file(&jar);
+    canvas.save_png(out)
+}
+
 /// Milisegundos por imagen de lo que más se repite al usar la ventana.
 fn run_bench(url: &str, size: (u32, u32)) -> Result<(), String> {
     let jar = prepare_jar();
-    let vp = (size.0 as f32, size.1 as f32);
+    let vp = page_room(size);
     let (req_tx, _req) = mpsc::channel();
     let (img_tx, img_rx) = mpsc::channel();
     let mut b = Browser::new(jar.clone(), FontBook::new(), Arc::new(AtomicU64::new(0)), req_tx, img_tx, size);
@@ -1427,6 +1775,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
         img_tx,
         actual_size,
     );
+    browser.marks = marks::Marks::load();
     browser.navigate(&start_url, true, Some(&win));
 
     let mut last_drag_click: Option<(Instant, f32, f32)> = None;
@@ -1448,7 +1797,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
                 Event::MouseWheel(_, dy) => {
                     if browser.fields.popup_scroll(-dy.signum() as i32) {
                         browser.paint_dirty = true;
-                    } else if !browser.menu.is_active() {
+                    } else if !browser.menu.is_active() && !browser.scroll_inside(browser.mouse.0, browser.mouse.1, -dy * WHEEL_STEP) {
                         browser.scroll_by(-dy * WHEEL_STEP);
                     }
                 }
@@ -1546,6 +1895,10 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
                         browser.go_back(Some(&win));
                         continue;
                     }
+                    if Key::Right == key && alt {
+                        browser.go_forward(Some(&win));
+                        continue;
+                    }
                     if matches!(key, Key::F5) || (ctrl && matches!(key, Key::Char(c) if c.eq_ignore_ascii_case(&'r'))) {
                         browser.reload(Some(&win));
                         continue;
@@ -1562,6 +1915,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
 
                     match key {
                         Key::Escape => {
+                            browser.tell(web::live::Act::Key { target: None, key: "Escape".into() }, After::Nothing, Some(&win));
                             if browser.menu.tabs_view {
                                 browser.menu.hide_tabs_view();
                             } else if browser.menu.is_active() {
@@ -1599,6 +1953,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
         for msg in stage_rx.try_iter() {
             browser.handle_worker(msg, &mut win);
         }
+        browser.handle_open(Some(&win));
         for msg in img_rx.try_iter() {
             browser.handle_image(msg);
         }
@@ -1644,6 +1999,13 @@ fn main() {
     if cli.bench {
         if let Err(e) = run_bench(&cli.url, cli.size) {
             eprintln!("Banco fallo: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let (Some(out), false) = (&cli.screenshot, cli.presses.is_empty()) {
+        if let Err(e) = run_presses(&cli.url, out, cli.size, cli.wait_ms, &cli.presses, cli.typed.as_deref()) {
+            eprintln!("Fallo: {e}");
             std::process::exit(1);
         }
         return;
@@ -1862,6 +2224,108 @@ mod tests {
         assert_eq!(b.fields.controls[1].value, "hola!");
     }
 
+    /// Página con scripts vivos dentro de la ventana.
+    fn alive(html: &str) -> (Browser, mpsc::Receiver<Load>) {
+        let (tx, rx) = mpsc::channel();
+        let mut b = test_browser();
+        b.req_tx = tx;
+        b.navigate("https://e.org/dir/", true, None);
+        let _ = rx.try_recv();
+        let (page, open) = web::open_live(html.to_owned(), "https://e.org/dir/".to_owned(), (1000.0, 620.0)).unwrap();
+        b.open = open;
+        assert!(b.open.is_some());
+        b.apply_page(&page, "https://e.org/dir/");
+        b.loading = false;
+        b.render_frame();
+        (b, rx)
+    }
+    /// Atiende a la página hasta que se cumple algo.
+    fn until(b: &mut Browser, what: &str, done: impl Fn(&Browser) -> bool) {
+        let start = Instant::now();
+        while !done(b) {
+            assert!(start.elapsed() < Duration::from_secs(10), "no llega: {what}");
+            b.handle_open(None);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        b.render_frame();
+    }
+    fn press(b: &mut Browser, id: &str) {
+        let n = b.view.as_ref().unwrap().tree.elems.iter().position(|e| e.id == id).unwrap();
+        let r = b.hits.iter().find(|h| h.1 == n).unwrap_or_else(|| panic!("no se ve {id}")).0;
+        let (x, y) = ((r.0 + r.2) * 0.5, (r.1 + r.3) * 0.5);
+        b.handle_mouse_down(x, y);
+        b.handle_mouse_up(x, y, None);
+    }
+    fn says(b: &Browser, text: &str) -> bool {
+        b.view.as_ref().unwrap().tree.elems.iter().any(|e| e.children.iter().any(|c| matches!(c, layout::Child::Text(t) if t.contains(text))))
+    }
+
+    #[test]
+    fn script_buttons_work_after_loading() {
+        let (mut b, rx) = alive("<!doctype html><body><div id=aviso style='position:fixed;inset:0;background:#fff'>Cookies<button id=no>Rechazar</button><button id=roto>Roto</button></div><p id=n>0</p><a id=l href=/otra>Enlace</a><button id=mas onclick='suma(); return false'>+</button>\
+            <script>var n=0;function suma(){n++;document.getElementById('n').textContent='van '+n}\
+            document.addEventListener('click',function(e){if(e.target.id=='no'&&e.isTrusted)document.getElementById('aviso').remove()});\
+            document.getElementById('roto').addEventListener('click',function(){throw new Error('x')});\
+            document.getElementById('l').addEventListener('click',function(e){if(n<2)e.preventDefault()});\
+            setTimeout(function(){document.title='tarde'},4000)</script>");
+        press(&mut b, "roto");
+        press(&mut b, "no");
+        until(&mut b, "quitar el aviso", |b| !says(b, "Cookies"));
+        press(&mut b, "mas");
+        until(&mut b, "contar", |b| says(b, "van 1"));
+        press(&mut b, "l");
+        std::thread::sleep(Duration::from_millis(200));
+        b.handle_open(None);
+        assert!(rx.try_recv().is_err(), "la página ha impedido el enlace");
+        press(&mut b, "mas");
+        until(&mut b, "contar otra vez", |b| says(b, "van 2"));
+        press(&mut b, "l");
+        until(&mut b, "seguir el enlace", |b| b.current_url.ends_with("/otra"));
+        assert_eq!(rx.try_recv().unwrap().1.url, "https://e.org/otra");
+    }
+
+    #[test]
+    fn page_sees_typing_and_can_stop_or_send_the_form() {
+        let (mut b, rx) = alive("<!doctype html><body><form id=f action=/s><input id=q name=q><input type=checkbox id=c name=c><input type=radio name=r id=r1 value=1 checked><input type=radio name=r id=r2 value=2></form><button id=va>Va</button><p id=eco></p>\
+            <script>var q=document.getElementById('q'),f=document.getElementById('f');\
+            q.addEventListener('input',function(){document.getElementById('eco').textContent='eco '+q.value;if(q.value=='abc')q.value='ABC'});\
+            f.addEventListener('submit',function(e){e.preventDefault();document.getElementById('eco').textContent='parado'});\
+            document.getElementById('va').onclick=function(){f.submit()}</script>");
+        press(&mut b, "q");
+        typing(&mut b, "ab");
+        until(&mut b, "eco", |b| says(b, "eco ab"));
+        typing(&mut b, "c");
+        until(&mut b, "cambio de la página", |b| b.fields.controls[0].value == "ABC");
+        typing(&mut b, "d");
+        until(&mut b, "seguir escribiendo", |b| says(b, "eco ABCd"));
+        b.field_key(Key::Return, false, false, false, None);
+        until(&mut b, "envío parado", |b| says(b, "parado"));
+        assert!(rx.try_recv().is_err());
+        press(&mut b, "c");
+        until(&mut b, "casilla", |b| b.fields.controls[1].checked);
+        press(&mut b, "r2");
+        until(&mut b, "opción", |b| b.fields.controls[3].checked && !b.fields.controls[2].checked);
+        press(&mut b, "va");
+        until(&mut b, "envío", |b| b.current_url.contains("/s?"));
+        assert_eq!(rx.try_recv().unwrap().1.url, "https://e.org/s?q=ABCd&c=on&r=2");
+    }
+
+    #[test]
+    fn covered_things_are_not_clicked_and_boxes_scroll_inside() {
+        let (mut b, rx) = opened("<!doctype html><body style='margin:0'><a href=/debajo style='display:block;height:300px'>Debajo</a><div id=z style='position:fixed;top:0;left:0;width:400px;height:200px;overflow:auto;background:#fff'><p style='height:900px;margin:0'>Alto</p><button id=fin>Fin</button></div>");
+        let top = chrome::TOP_PAD;
+        b.click(100.0, top + 100.0, None, None);
+        assert!(rx.try_recv().is_err(), "el enlace está tapado");
+        assert!(!b.hits.iter().any(|h| b.view.as_ref().unwrap().tree.elems[h.1].id == "fin"));
+        for _ in 0..20 { b.scroll_inside(100.0, top + 100.0, WHEEL_STEP); }
+        b.render_frame();
+        let n = b.view.as_ref().unwrap().tree.elems.iter().position(|e| e.id == "fin").unwrap();
+        let r = b.hits.iter().find(|h| h.1 == n).expect("el botón del fondo ya se ve").0;
+        assert!(r.3 <= top + 200.5);
+        b.click(600.0, top + 100.0, None, None);
+        assert_eq!(rx.try_recv().unwrap().1.url, "https://e.org/debajo");
+    }
+
     #[test]
     fn dragging_the_drawer_edge_resizes_it_and_keeps_it_open() {
         let mut b = test_browser();
@@ -1876,6 +2340,29 @@ mod tests {
         assert!(b.menu.open && !b.menu.resizing);
         b.handle_mouse_move(600.0, 310.0);
         assert_eq!(chrome::menu_offset(1000.0), 420.0);
+    }
+
+    #[test]
+    fn arrows_star_and_reload() {
+        let (tx, rx) = mpsc::channel();
+        let mut b = test_browser();
+        b.req_tx = tx;
+        let go = |b: &mut Browser, a| { b.handle_menu_action(a, 0.0, 0.0, None); rx.try_iter().last().map(|l: Load| l.1.url) };
+        b.navigate("https://a.org/", true, None);
+        b.navigate("https://b.org/", true, None);
+        assert!(b.bar().back && !b.bar().forward);
+        assert_eq!(go(&mut b, MenuAction::Forward).as_deref(), Some("https://b.org/"), "no hay adelante: solo lo ya pedido");
+        assert_eq!(go(&mut b, MenuAction::Back).as_deref(), Some("https://a.org/"));
+        assert!(!b.bar().back && b.bar().forward);
+        assert_eq!(go(&mut b, MenuAction::Forward).as_deref(), Some("https://b.org/"));
+        assert_eq!(go(&mut b, MenuAction::Reload).as_deref(), Some("https://b.org/"));
+        go(&mut b, MenuAction::Star);
+        assert_eq!(b.bar().star, Some(true));
+        go(&mut b, MenuAction::Back);
+        assert_eq!(b.bar().star, Some(false));
+        assert_eq!(go(&mut b, MenuAction::OpenMark(0)).as_deref(), Some("https://b.org/"));
+        go(&mut b, MenuAction::Star);
+        assert_eq!(b.bar().star, Some(false));
     }
 
     #[test]

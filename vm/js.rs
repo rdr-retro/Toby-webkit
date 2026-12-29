@@ -1,6 +1,7 @@
 //! Classic inline scripts are parsed before any code is evaluated.
 #[path = "js_runtime.rs"]
 mod runtime;
+pub(crate) use runtime::live;
 #[path = "js_syntax.rs"]
 mod syntax;
 use super::{Element, Node};
@@ -124,6 +125,7 @@ pub(super) fn run(
     base: &str,
     effects: &mut super::ScriptEffects,
     viewport: (f32, f32),
+    live: Option<live::Live>,
 ) -> (usize, usize) {
     let mut scripts = Vec::new();
     let (mut total, mut budget) = (0, 8_388_608);
@@ -134,12 +136,13 @@ pub(super) fn run(
     assign_handles(root, &mut 0);
     // The host may enter through a small Android VM or GUI thread stack.
     // Keep recursive parsing and evaluation off that stack.
+    let mut live = live;
     let completed = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("asteroid-js".into())
             .stack_size(16 * 1024 * 1024)
             .spawn_scoped(scope, || {
-                runtime::execute(root, title, scripts, log, base, effects, viewport)
+                runtime::execute(root, title, scripts, log, base, effects, viewport, total, live.take())
             })
             .ok()
             .and_then(|worker| worker.join().ok())
@@ -773,10 +776,10 @@ fn date_string_search_and_mediasource() {
     assert_eq!(page.title, "2026:11:28:1:-60:12:3:false:true:ended:1");
     assert_eq!(page.effects.media_segments.len(), 1);
     assert_eq!(page.effects.media_segments[0].1.len(), 8);
-    assert!(MediaSource_supported());
+    assert!(media_source_supported());
 }
 
-fn MediaSource_supported() -> bool {
+fn media_source_supported() -> bool {
     let html = "<script>document.title = MediaSource.isTypeSupported('video/mp4; codecs=\"avc1.640028\"') + ':' + MediaSource.isTypeSupported('video/mp4; codecs=\"hvc1.1\"');</script>";
     super::render_with_scripts(html, "", 1., true).title == "true:false"
 }

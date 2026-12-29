@@ -17,6 +17,33 @@ mod gui {
 }
 
 mod android {
+    /// Petición de un script de la página.
+    #[derive(Debug, Clone)]
+    pub struct NetAsk {
+        pub method: String,
+        pub url: String,
+        pub headers: Vec<(String, String)>,
+        pub body: Option<Vec<u8>>,
+        pub cookies: bool,
+        pub from: String,
+    }
+    #[derive(Debug, Clone)]
+    pub struct NetReply {
+        pub status: i32,
+        pub message: String,
+        /// Dirección final, tras las redirecciones.
+        pub url: String,
+        pub headers: Vec<(String, String)>,
+        pub body: Vec<u8>,
+    }
+    /// Esta prueba dibuja la página una vez: los scripts no tienen red.
+    pub fn exchange(ask: &NetAsk) -> Result<NetReply, String> {
+        Err(format!("sin red: {}", ask.url))
+    }
+    pub fn page_cookies(_: &str) -> String {
+        String::new()
+    }
+    pub fn store_cookies(_: &str, _: &[String]) {}
     pub struct Response {
         pub status: i32,
         pub message: String,
@@ -270,6 +297,8 @@ fn paint(page: web::Page) {
                 kind,
                 form,
                 control: _,
+                handle: _,
+                id: _,
                 name,
                 value,
                 view,

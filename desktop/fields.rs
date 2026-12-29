@@ -91,6 +91,15 @@ impl Fields {
         }
     }
 
+    pub fn form_handle(&self, form: usize) -> Option<String> {
+        self.forms.get(form).map(|f| f.handle.clone()).filter(|h| !h.is_empty())
+    }
+    pub fn form_at(&self, handle: &str) -> Option<usize> {
+        self.forms.iter().position(|f| f.handle == handle)
+    }
+    /// La página ya sabe todo lo escrito: a partir de ahora manda ella.
+    pub fn untouch(&mut self) { self.touched.clear() }
+
     pub fn autofocus(&mut self) {
         if self.focus.is_none() {
             if let Some(i) = self.controls.iter().position(|c| c.autofocus && c.writable() && c.focusable()) { self.focus_on(i) }

@@ -1007,7 +1007,6 @@ mod imp {
     use super::{CursorShape, Event, Key, FALLBACK_CLIP};
     use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
     use std::ptr;
-    use std::time::Duration;
 
     #[link(name = "X11")]
     extern "C" {

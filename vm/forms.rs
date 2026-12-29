@@ -10,6 +10,8 @@ pub(crate) struct Form {
     pub multipart: bool,
     /// `method=dialog` o un destino que no es una página: no se envía.
     pub inert: bool,
+    /// Nombre interno del elemento.
+    pub handle: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -27,6 +29,7 @@ pub(crate) struct Control {
     pub multiline: bool,
     pub autofocus: bool,
     pub limit: Option<usize>,
+    pub handle: String,
     /// Lo que un botón de envío cambia de su formulario.
     action: Option<String>,
     method: Option<String>,
@@ -109,6 +112,7 @@ fn list_forms(node: &Node, base: &str, forms: &mut Vec<Form>, ids: &mut HashMap<
             post: method == "post",
             multipart: el.attr("enctype").is_some_and(|e| e.trim().eq_ignore_ascii_case("multipart/form-data")),
             action,
+            handle: el.handle.clone().unwrap_or_default(),
         });
     }
     for child in &el.children { list_forms(child, base, forms, ids) }
@@ -138,7 +142,7 @@ fn walk(node: &Node, form: Option<usize>, off: bool, form_ids: &HashMap<String, 
         }
         let value = match el.tag.as_str() {
             // El primer salto de línea de un textarea no cuenta.
-            "textarea" => match el.attr("value").filter(|v| !v.is_empty()) {
+            "textarea" => match el.attr("value") {
                 Some(v) => v.to_owned(),
                 None => { let t = el.text(); t.strip_prefix('\n').map(str::to_owned).unwrap_or(t) }
             },
@@ -163,6 +167,7 @@ fn walk(node: &Node, form: Option<usize>, off: bool, form_ids: &HashMap<String, 
             action: el.attr("formaction").map(str::to_owned),
             method: el.attr("formmethod").map(|m| m.trim().to_ascii_lowercase()),
             kind,
+            handle: el.handle.clone().unwrap_or_default(),
         });
     }
     for child in &el.children { walk(child, form, off, form_ids, seen, ids, out) }

@@ -4,7 +4,7 @@
 //!
 //! No depende de la ventana ni del sistema: la letra se mide con `FontBook` y
 //! las imágenes llegan ya medidas.
-use crate::fonts::{FontBook, FontKey};
+use crate::fonts::FontBook;
 use crate::layout::{Child, ElementData};
 use crate::web::css_grid::{Line, Track, Tracks};
 use crate::web::{Align, Display, Float};
