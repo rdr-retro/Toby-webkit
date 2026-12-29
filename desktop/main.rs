@@ -46,6 +46,7 @@ mod gui {
 mod android;
 
 mod chrome;
+mod fields;
 mod fonts;
 mod flow;
 mod layout;
@@ -53,6 +54,7 @@ mod paint;
 mod window;
 
 use chrome::MenuAction;
+use fields::{field_at, FieldRect, Fields, Outcome};
 use fonts::FontBook;
 use layout::{compute_layout, paint_page, Fragment, LinkRect, Tree};
 use paint::Canvas;
@@ -68,6 +70,8 @@ use window::{CursorShape, Event, Key, Window};
 const DEFAULT_URL: &str = "https://www.google.com/";
 const MAX_HISTORY: usize = 15;
 const WHEEL_STEP: f32 = 60.0;
+
+type Load = (u64, android::Ask, (f32, f32));
 
 enum WorkerMsg {
     Stage {
@@ -124,6 +128,10 @@ struct Browser {
     frags: Vec<Fragment>,
     root: usize,
     links: Vec<LinkRect>,
+    fields: Fields,
+    /// Página a la que pertenece lo escrito.
+    fields_page: u64,
+    seen: Vec<FieldRect>,
     content_height: f32,
     scroll_y: f32,
     loading: bool,
@@ -131,7 +139,7 @@ struct Browser {
     layout_dirty: bool,
     paint_dirty: bool,
     win_size: (u32, u32),
-    req_tx: mpsc::Sender<(u64, String, (f32, f32))>,
+    req_tx: mpsc::Sender<Load>,
     img_tx: mpsc::Sender<android::ImageLoaded>,
     menu: chrome::MenuUi,
     mouse: (f32, f32),
@@ -168,18 +176,18 @@ fn spawn_worker(
     jar: PathBuf,
     latest_id: Arc<AtomicU64>,
     stage_tx: mpsc::Sender<WorkerMsg>,
-) -> mpsc::Sender<(u64, String, (f32, f32))> {
-    let (req_tx, req_rx) = mpsc::channel::<(u64, String, (f32, f32))>();
+) -> mpsc::Sender<Load> {
+    let (req_tx, req_rx) = mpsc::channel::<Load>();
     std::thread::Builder::new()
         .name("asteroid-loader".into())
         .spawn(move || {
-            while let Ok((req_id, url, vp)) = req_rx.recv() {
+            while let Ok((req_id, ask, vp)) = req_rx.recv() {
                 if latest_id.load(Ordering::Relaxed) != req_id {
                     continue;
                 }
                 let latest_c = Arc::clone(&latest_id);
                 let tx_c = stage_tx.clone();
-                let res = android::load(&url, &jar, vp, |page, final_url| {
+                let res = android::load_from(&ask, &jar, vp, |page, final_url| {
                     if latest_c.load(Ordering::Relaxed) == req_id {
                         let _ = tx_c.send(WorkerMsg::Stage {
                             page_id: req_id,
@@ -211,7 +219,7 @@ impl Browser {
         jar: PathBuf,
         fonts: FontBook,
         latest_id: Arc<AtomicU64>,
-        req_tx: mpsc::Sender<(u64, String, (f32, f32))>,
+        req_tx: mpsc::Sender<Load>,
         img_tx: mpsc::Sender<android::ImageLoaded>,
         size: (u32, u32),
     ) -> Self {
@@ -232,6 +240,9 @@ impl Browser {
             frags: Vec::new(),
             root: 0,
             links: Vec::new(),
+            fields: Fields::default(),
+            fields_page: 0,
+            seen: Vec::new(),
             content_height: 0.0,
             scroll_y: 0.0,
             loading: false,
@@ -409,8 +420,22 @@ impl Browser {
                     self.addr.unfocus();
                     self.paint_dirty = true;
                 }
+                if self.fields.popup_click(self.win_size, x, y) {
+                    self.fields.pressed = None;
+                    return;
+                }
+                let pressed = self.fields.pressed.take();
+                if let Some((i, area)) = self.live_field(x, y).map(|r| (r.control, r.elem.map(|_| r.area))) {
+                    if pressed == Some(i) {
+                        let area = area.or_else(|| self.seen.iter().find(|r| r.control == i && r.elem.is_some()).map(|r| r.area));
+                        let base = self.current_url.clone();
+                        let done = self.fields.activate(i, area, &base);
+                        self.settle(done, win);
+                    }
+                    return;
+                }
                 if let Some(href) = link_at(&self.links, x, y) {
-                    self.navigate(&href, true, win);
+                    self.follow(&href, win);
                 }
             }
             MenuAction::Swallow => {}
@@ -468,7 +493,57 @@ impl Browser {
         }
     }
 
+    /// Control bajo el ratón; mientras carga otra página ya no valen.
+    fn live_field(&self, x: f32, y: f32) -> Option<&FieldRect> {
+        if self.fields_page != self.page_id { return None }
+        field_at(&self.seen, x, y).filter(|r| r.control < self.fields.controls.len())
+    }
+
+    /// Enlace pulsado en la página: la siguiente sabe de dónde se viene.
+    fn follow(&mut self, href: &str, win: Option<&Window>) {
+        let ask = android::Ask { url: href.to_owned(), body: None, from: self.current_url.clone() };
+        self.open(ask, true, win);
+    }
+
+    fn settle(&mut self, outcome: Outcome, win: Option<&Window>) {
+        self.paint_dirty = true;
+        if let Outcome::Send(r) = outcome {
+            let ask = android::Ask { url: r.url, body: r.body, from: self.current_url.clone() };
+            self.open(ask, true, win);
+        }
+    }
+
+    /// Tecla para el campo donde se está escribiendo. `false`: no era suya.
+    fn field_key(&mut self, key: Key, ctrl: bool, alt: bool, shift: bool, win: Option<&Window>) -> bool {
+        if self.menu.is_active() || self.fields_page != self.page_id { return false }
+        let Some(view) = &self.view else { return false };
+        let mut clip = |text: Option<String>| match (text, win) {
+            (Some(s), Some(w)) => { w.set_clipboard(&s); None }
+            (None, Some(w)) => w.get_clipboard(),
+            _ => None,
+        };
+        let base = self.current_url.clone();
+        let out = self.fields.key(key, ctrl, alt, shift, &view.tree, &self.fonts, &self.seen, &base, &mut clip);
+        if out == Outcome::Ignored { return false }
+        self.settle(out, win);
+        if key == Key::Tab { self.reveal() }
+        true
+    }
+
+    /// Mueve la página para que se vea el campo elegido.
+    fn reveal(&mut self) {
+        let Some(i) = self.fields.focus.as_ref().map(|f| f.control) else { return };
+        let Some(r) = self.seen.iter().find(|r| r.control == i && r.elem.is_some()).map(|r| r.area) else { return };
+        let (top, bottom) = (chrome::TOP_PAD + 10.0, self.win_size.1 as f32 - 20.0);
+        if r.1 < top { self.scroll_by(r.1 - top) } else if r.3 > bottom { self.scroll_by(r.3 - bottom) }
+    }
+
     fn navigate(&mut self, target: &str, push_history: bool, win: Option<&Window>) {
+        self.open(android::Ask { url: target.to_owned(), ..Default::default() }, push_history, win);
+    }
+
+    fn open(&mut self, ask: android::Ask, push_history: bool, win: Option<&Window>) {
+        let target = ask.url.as_str();
         let target = target.trim();
         if target.is_empty() {
             return;
@@ -523,7 +598,8 @@ impl Browser {
             w.set_title(&format!("Cargando {resolved} — ASTEROID"));
         }
         let vp = (self.win_size.0 as f32, self.win_size.1 as f32);
-        let _ = self.req_tx.send((self.page_id, resolved, vp));
+        self.fields.blur();
+        let _ = self.req_tx.send((self.page_id, android::Ask { url: resolved, ..ask }, vp));
     }
 
     fn go_back(&mut self, win: Option<&Window>) {
@@ -574,6 +650,12 @@ impl Browser {
                 self.img_tx.clone(),
             );
         }
+        let old = std::mem::replace(&mut self.fields, Fields::new(&page.sending, &page.controls));
+        if self.fields_page == self.page_id {
+            self.fields.carry(old);
+        }
+        self.fields_page = self.page_id;
+        self.seen.clear();
         self.page_bg = page.background;
         self.view = Some(PageView {
             page_title: page.title.clone(),
@@ -610,6 +692,9 @@ impl Browser {
                         // WebActivity.java line 610: only update if field is not focused.
                         self.sync_address_loaded(&final_url);
                         self.apply_page(&page, &final_url);
+                        if !self.addr.focused && self.scroll_y == 0.0 {
+                            self.fields.autofocus();
+                        }
                     }
                     Err(err) => {
                         if self.view.is_none() {
@@ -651,6 +736,12 @@ impl Browser {
         if act == MenuAction::Address {
             return CursorShape::IBeam;
         }
+        if act == MenuAction::PassToPage && !self.menu.is_active() && self.fields.popup.is_none() {
+            if let Some(r) = self.live_field(x, y) {
+                let c = &self.fields.controls[r.control];
+                return if c.disabled { CursorShape::Arrow } else if c.writable() && r.elem.is_some() { CursorShape::IBeam } else { CursorShape::Hand };
+            }
+        }
         if chrome::is_pointer_action(&act)
             || (act == MenuAction::PassToPage
                 && !self.menu.is_active()
@@ -673,6 +764,17 @@ impl Browser {
         self.mouse = (x, y);
         self.mouse_down = true;
         let w = self.win_size.0 as f32;
+        let page = self.menu_action_at(x, y) == MenuAction::PassToPage && !self.menu.is_active();
+        self.fields.pressed = None;
+        if !page {
+            self.paint_dirty |= self.fields.blur();
+        } else if self.fields.popup.is_none() {
+            match self.live_field(x, y).cloned() {
+                Some(r) => if let Some(view) = &self.view { self.fields.press(&r, x, y, &view.tree, &self.fonts); }
+                None => { self.fields.blur(); }
+            }
+            self.paint_dirty = true;
+        }
         if !self.menu.is_active() && chrome::in_address(x, y, self.menu.progress, w) {
             if !self.addr.focused {
                 self.addr.focus_select_all();
@@ -689,6 +791,12 @@ impl Browser {
 
     fn handle_mouse_move(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
+        if self.mouse_down {
+            if let Some(view) = &self.view {
+                self.paint_dirty |= self.fields.drag(&self.seen, x, y, &view.tree, &self.fonts);
+            }
+        }
+        self.paint_dirty |= self.fields.popup.is_some();
         if self.addr.dragging && self.mouse_down && self.addr.focused {
             self.addr.caret = self
                 .addr
@@ -702,6 +810,9 @@ impl Browser {
         self.mouse = (x, y);
         self.mouse_down = false;
         self.addr.dragging = false;
+        if let Some(f) = &mut self.fields.focus {
+            f.edit.dragging = false;
+        }
         let action = self.menu_action_at(x, y);
         self.handle_menu_action(action, x, y, win);
         self.paint_dirty = true;
@@ -776,6 +887,12 @@ impl Browser {
             self.menu.dirty = false;
         }
         self.addr.tick_caret();
+        if let Some(f) = &mut self.fields.focus {
+            f.edit.tick_caret();
+        }
+        if self.fields_page == self.page_id || !self.loading {
+            if let Some(view) = &mut self.view { view.tree.sync(&self.fields); }
+        }
 
         let (w, h) = self.win_size;
         let page_canvas = if self.view.is_some() {
@@ -829,6 +946,8 @@ impl Browser {
                     );
                 }
                 self.links = rendered.links;
+                self.seen = rendered.fields;
+                self.fields.paint_popup(&mut rendered.canvas, &self.fonts, (w, h), self.mouse);
                 Some(rendered.canvas)
             } else {
                 None
@@ -884,7 +1003,7 @@ impl Browser {
 
         let ar = chrome::address_rect(w as f32, self.menu.progress);
         self.addr
-            .ensure_caret_visible(&self.fonts, (ar.2 - 36.0).max(1.0));
+            .ensure_caret_visible(&self.fonts, (ar.2 - 28.0).max(1.0));
 
         self.paint_dirty = false;
         let tabs = self.tab_labels();
@@ -928,6 +1047,8 @@ struct Cli {
     size: (u32, u32),
     wait_ms: u64,
     self_test: bool,
+    /// Texto que se escribe en el primer campo y se envía.
+    typed: Option<String>,
     url: String,
 }
 
@@ -937,6 +1058,7 @@ fn parse_cli() -> Result<Cli, String> {
         size: (1120, 760),
         wait_ms: 3500,
         self_test: false,
+        typed: None,
         url: DEFAULT_URL.to_owned(),
     };
     let mut args = std::env::args().skip(1).peekable();
@@ -955,10 +1077,11 @@ fn parse_cli() -> Result<Cli, String> {
                 let w = args.next().ok_or("--wait requiere milisegundos")?;
                 cli.wait_ms = w.parse::<u64>().map_err(|_| "--wait invalido")?;
             }
+            "--escribe" => cli.typed = Some(args.next().ok_or("--escribe requiere un texto")?),
             "--self-test" => cli.self_test = true,
             "-h" | "--help" => {
                 println!(
-                    "asteroid-desktop [URL]\n  --screenshot out.png [--size WxH] [--wait MS] [URL]\n  --self-test"
+                    "asteroid-desktop [URL]\n  --screenshot out.png [--size WxH] [--wait MS] [--escribe TEXTO] [URL]\n  --self-test"
                 );
                 std::process::exit(0);
             }
@@ -992,12 +1115,38 @@ fn run_headless_screenshot(
     out: &Path,
     size: (u32, u32),
     wait_ms: u64,
+    typed: Option<&str>,
 ) -> Result<(), String> {
     let jar = prepare_jar();
     let fonts = FontBook::new();
     let vp = (size.0 as f32, size.1 as f32);
-    let (page, final_url) = android::load(url, &jar, vp, |_, _| {})?;
-    let tree = Tree::from_visuals(&page.visuals, &final_url);
+    let (mut page, mut final_url) = android::load(url, &jar, vp, |_, _| {})?;
+    let mut filled = Fields::new(&page.sending, &page.controls);
+    if let Some(text) = typed {
+        // Como a mano: se escribe en el primer campo que se ve y se pulsa Intro.
+        filled.autofocus();
+        if filled.focus.is_none() {
+            let first = page.visuals.iter().find_map(|v| match v {
+                web::Visual::Box { control: Some(i), .. } if page.controls[*i].writable() && page.controls[*i].focusable() => Some(*i),
+                _ => None,
+            });
+            filled.focus_on(first.ok_or("la página no tiene ningún campo de texto")?);
+        }
+        let tree = Tree::from_visuals(&page.visuals, &final_url);
+        let mut press = |key| filled.key(key, false, false, false, &tree, &fonts, &[], &final_url, &mut |_| None);
+        for c in text.chars() { press(Key::Char(c)); }
+        match press(Key::Return) {
+            Outcome::Send(r) => {
+                let ask = android::Ask { url: r.url, body: r.body, from: final_url.clone() };
+                (page, final_url) = android::load_from(&ask, &jar, vp, |_, _| {})?;
+                filled = Fields::new(&page.sending, &page.controls);
+            }
+            _ => return Err("el campo no se envía con Intro".into()),
+        }
+    }
+    filled.autofocus();
+    let mut tree = Tree::from_visuals(&page.visuals, &final_url);
+    tree.sync(&filled);
     let candidates = tree.image_candidates();
     let expected = candidates.len().min(10);
     let mut images: HashMap<String, image::RgbaImage> = HashMap::new();
@@ -1033,6 +1182,9 @@ fn run_headless_screenshot(
 
     let mut pixmap_cache = HashMap::new();
     let (frags, root, _) = compute_layout(&tree, &fonts, &image_dims, vp);
+    if std::env::var_os("TOBY_REGISTRO").is_some_and(|v| v == "cajas") {
+        print_boxes(&tree, &frags, root, 0);
+    }
     let rendered = paint_page(
         &tree,
         &frags,
@@ -1069,6 +1221,14 @@ fn run_headless_screenshot(
         page.title
     );
     Ok(())
+}
+
+/// Cajas ya colocadas, para ver dónde se pierde algo.
+fn print_boxes(tree: &Tree, frags: &[Fragment], i: usize, depth: usize) {
+    let (f, e) = (&frags[i], &tree.elems[frags[i].node]);
+    let g = &e.style.layout;
+    eprintln!("{:w$}{}{} {:.0},{:.0} {:.0}x{:.0} {:?} pos{} op{} {}", "", e.tag, if f.anon || f.holder { "*" } else { "" }, f.x, f.y, f.w, f.h, e.style.display, g.position, g.opacity, f.text.as_deref().unwrap_or(""), w = depth);
+    for &c in &f.children { print_boxes(tree, frags, c, depth + 1) }
 }
 
 fn run_self_test() -> Result<(), String> {
@@ -1216,7 +1376,9 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
                     }
                 }
                 Event::MouseWheel(_, dy) => {
-                    if !browser.menu.is_active() {
+                    if browser.fields.popup_scroll(-dy.signum() as i32) {
+                        browser.paint_dirty = true;
+                    } else if !browser.menu.is_active() {
                         browser.scroll_by(-dy * WHEEL_STEP);
                     }
                 }
@@ -1304,6 +1466,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
                     }
                     if ctrl && matches!(key, Key::Char(c) if c.eq_ignore_ascii_case(&'l')) {
                         browser.menu.close();
+                        browser.fields.blur();
                         browser.addr.focus_select_all();
                         browser.paint_dirty = true;
                         win.set_cursor(CursorShape::IBeam);
@@ -1320,6 +1483,10 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
 
                     if browser.addr.focused {
                         browser.handle_address_key(key, ctrl, alt, shift, Some(&win));
+                        continue;
+                    }
+
+                    if browser.field_key(key, ctrl, alt, shift, Some(&win)) {
                         continue;
                     }
 
@@ -1371,6 +1538,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
             || browser.menu.dirty
             || browser.menu.animating()
             || browser.addr.needs_caret_tick()
+            || browser.fields.focus.as_ref().is_some_and(|f| f.edit.needs_caret_tick())
         {
             browser.maximized = win.is_maximized();
             let canvas = browser.render_frame();
@@ -1402,7 +1570,7 @@ fn main() {
         return;
     }
     if let Some(out) = cli.screenshot {
-        if let Err(e) = run_headless_screenshot(&cli.url, &out, cli.size, cli.wait_ms) {
+        if let Err(e) = run_headless_screenshot(&cli.url, &out, cli.size, cli.wait_ms, cli.typed.as_deref()) {
             eprintln!("Screenshot fallo: {e}");
             std::process::exit(1);
         }
@@ -1535,6 +1703,86 @@ mod tests {
         assert_eq!(b.current_url, chrome::HOME_URL);
     }
 
+    /// Una página puesta en la ventana, ya pintada, y lo que pide al enviar.
+    fn opened(html: &str) -> (Browser, mpsc::Receiver<Load>) {
+        let (tx, rx) = mpsc::channel();
+        let mut b = test_browser();
+        b.req_tx = tx;
+        b.navigate("https://e.org/dir/", true, None);
+        let _ = rx.try_recv();
+        let page = web::render_viewport(html, "https://e.org/dir/", 1.0, true, (1000.0, 700.0));
+        b.apply_page(&page, "https://e.org/dir/");
+        b.loading = false;
+        b.render_frame();
+        (b, rx)
+    }
+    fn click(b: &mut Browser, control: usize) {
+        let r = b.seen.iter().find(|r| r.control == control && r.elem.is_some()).unwrap().area;
+        let (x, y) = ((r.0 + r.2) * 0.5, (r.1 + r.3) * 0.5);
+        b.handle_mouse_down(x, y);
+        b.handle_mouse_up(x, y, None);
+        b.render_frame();
+    }
+    fn typing(b: &mut Browser, text: &str) {
+        for c in text.chars() { assert!(b.field_key(if c == ' ' { Key::Space } else { Key::Char(c) }, false, false, false, None)); }
+        b.render_frame();
+    }
+
+    #[test]
+    fn typing_in_a_page_and_enter_sends_the_form() {
+        let (mut b, rx) = opened("<!doctype html><form action=/s><input name=q><input type=checkbox name=c><select name=l><option>a<option>b</select><button name=go value=1>Ir</button></form>");
+        assert!(!b.field_key(Key::Char('x'), false, false, false, None), "sin campo elegido la tecla es de la página");
+        click(&mut b, 0);
+        typing(&mut b, "ñu y má");
+        b.field_key(Key::Left, false, false, false, None);
+        b.field_key(Key::Backspace, false, false, false, None);
+        assert_eq!(b.fields.controls[0].value, "ñu y á");
+        click(&mut b, 1);
+        assert!(b.fields.controls[1].checked);
+        // La lista se abre y se elige la segunda.
+        click(&mut b, 2);
+        let r = b.seen.iter().find(|r| r.control == 2).unwrap().area;
+        b.handle_mouse_down(r.0 + 5.0, r.3 + 2.0 + 4.0 + 45.0);
+        b.handle_mouse_up(r.0 + 5.0, r.3 + 2.0 + 4.0 + 45.0, None);
+        assert!(b.fields.popup.is_none() && rx.try_recv().is_err());
+        click(&mut b, 0);
+        assert!(b.field_key(Key::Return, false, false, false, None));
+        let (_, ask, _) = rx.try_recv().unwrap();
+        assert_eq!((ask.url.as_str(), ask.from.as_str()), ("https://e.org/s?q=%C3%B1u+y+%C3%A1&c=on&l=b&go=1", "https://e.org/dir/"));
+        assert_eq!(b.current_url, ask.url);
+    }
+
+    #[test]
+    fn buttons_post_tab_limits_and_long_text() {
+        let (mut b, rx) = opened("<!doctype html><form method=post><input name=a maxlength=3><textarea name=t style='width:60px;height:40px'></textarea><button type=button>Nada</button><button><span>Enviar</span></button></form>");
+        click(&mut b, 0);
+        typing(&mut b, "abcd");
+        assert_eq!(b.fields.controls[0].value, "abc");
+        b.field_key(Key::Tab, false, false, false, None);
+        typing(&mut b, "uno dos tres cuatro");
+        b.field_key(Key::Up, false, false, false, None);
+        b.field_key(Key::Return, false, false, false, None);
+        assert!(b.fields.controls[1].value.contains('\n') && !b.fields.controls[1].value.ends_with('\n'));
+        click(&mut b, 2);
+        assert!(rx.try_recv().is_err());
+        click(&mut b, 3);
+        let body = String::from_utf8(rx.try_recv().unwrap().1.body.unwrap().1).unwrap();
+        assert!(body.starts_with("a=abc&t=uno+dos+") && body.contains("%0D%0A"), "{body}");
+    }
+
+    #[test]
+    fn text_typed_while_loading_survives() {
+        let html = "<!doctype html><form><input name=q autofocus></form>";
+        let (mut b, _rx) = opened(html);
+        click(&mut b, 0);
+        typing(&mut b, "hola");
+        let page = web::render_viewport(&html.replace("<form>", "<input name=x><form>"), "https://e.org/dir/", 1.0, true, (1000.0, 700.0));
+        b.apply_page(&page, "https://e.org/dir/");
+        b.render_frame();
+        typing(&mut b, "!");
+        assert_eq!(b.fields.controls[1].value, "hola!");
+    }
+
     #[test]
     fn link_hit_test_reverse_order() {
         let links = vec![
@@ -1549,7 +1797,7 @@ mod tests {
     #[test]
     fn address_pill_focus_submit_and_menu_layering() {
         let mut b = test_browser();
-        let (req_tx, req_rx) = mpsc::channel::<(u64, String, (f32, f32))>();
+        let (req_tx, req_rx) = mpsc::channel::<Load>();
         b.req_tx = req_tx;
         b.addr.set_url_display("https://example.com/start");
         b.history = vec![
@@ -1560,13 +1808,13 @@ mod tests {
         b.current_url = "https://example.com/start".to_owned();
 
         // Cursor shapes: I-beam on pill, hand on circular menu button, arrow on page.
-        assert_eq!(b.cursor_shape_at(300.0, 77.0), CursorShape::IBeam);
-        assert_eq!(b.cursor_shape_at(40.0, 77.0), CursorShape::Hand);
+        assert_eq!(b.cursor_shape_at(300.0, 59.0), CursorShape::IBeam);
+        assert_eq!(b.cursor_shape_at(25.0, 59.0), CursorShape::Hand);
         assert_eq!(b.cursor_shape_at(400.0, 400.0), CursorShape::Arrow);
 
         // First click focuses and selects all (Android setSelectAllOnFocus(true)).
-        b.handle_mouse_down(300.0, 77.0);
-        b.handle_mouse_up(300.0, 77.0, None);
+        b.handle_mouse_down(300.0, 59.0);
+        b.handle_mouse_up(300.0, 59.0, None);
         assert!(b.addr.focused);
         assert_eq!(b.addr.selected_text().as_deref(), Some("https://example.com/start"));
 
@@ -1581,7 +1829,7 @@ mod tests {
         // Enter submits `https://wikipedia.org` to the worker, unfocuses and closes menu.
         b.handle_address_key(Key::Return, false, false, false, None);
         let (_, url, _) = req_rx.try_recv().expect("navigation request sent");
-        assert_eq!(url, "https://wikipedia.org");
+        assert_eq!(url.url, "https://wikipedia.org");
         assert!(!b.addr.focused);
         assert_eq!(b.addr.text, "https://wikipedia.org");
 
@@ -1589,8 +1837,8 @@ mod tests {
         b.current_url = "https://es.wikipedia.org/wiki/Rust".to_owned();
         b.sync_address_loaded("https://es.wikipedia.org/wiki/Rust");
         assert_eq!(b.addr.text, "https://es.wikipedia.org/wiki/Rust");
-        b.handle_mouse_down(200.0, 77.0);
-        b.handle_mouse_up(200.0, 77.0, None);
+        b.handle_mouse_down(200.0, 59.0);
+        b.handle_mouse_up(200.0, 59.0, None);
         assert!(b.addr.focused);
         // Simulate `Done` of a redirect: current_url advances, field untouched while focused.
         b.current_url = "https://redirected.example/".to_owned();
@@ -1606,8 +1854,8 @@ mod tests {
         b.hist_index = b.history.len() - 1;
         let idx_before = b.hist_index;
 
-        b.handle_mouse_down(200.0, 77.0);
-        b.handle_mouse_up(200.0, 77.0, None);
+        b.handle_mouse_down(200.0, 59.0);
+        b.handle_mouse_up(200.0, 59.0, None);
         b.handle_address_key(Key::End, false, false, false, None);
         b.handle_address_key(Key::Backspace, false, false, false, None);
         assert_eq!(b.addr.text, "https://redirected.example");
@@ -1616,23 +1864,23 @@ mod tests {
 
         // Opening the drawer unfocuses the pill; clicking its shifted location hits the veil.
         b.handle_address_key(Key::Escape, false, false, false, None);
-        b.handle_mouse_down(200.0, 77.0);
+        b.handle_mouse_down(200.0, 59.0);
         assert!(b.addr.focused);
         // Click on circular menu button unfocuses the pill and opens the drawer.
-        b.handle_mouse_down(40.0, 77.0);
+        b.handle_mouse_down(25.0, 59.0);
         assert!(!b.addr.focused, "MouseDown outside pill unfocuses it");
-        b.handle_mouse_up(40.0, 77.0, None);
+        b.handle_mouse_up(25.0, 59.0, None);
         assert!(b.menu.open, "menu button opened drawer");
         assert!(!b.addr.focused);
 
         b.menu.progress = 1.0;
         let dx = chrome::content_x_offset(1.0, b.win_size.0 as f32);
         let px = 82.0 + dx + 60.0;
-        assert_eq!(b.menu_action_at(px, 77.0), MenuAction::Dismiss);
-        assert_eq!(b.cursor_shape_at(px, 77.0), CursorShape::Arrow);
-        b.handle_mouse_down(px, 77.0);
+        assert_eq!(b.menu_action_at(px, 59.0), MenuAction::Dismiss);
+        assert_eq!(b.cursor_shape_at(px, 59.0), CursorShape::Arrow);
+        b.handle_mouse_down(px, 59.0);
         assert!(!b.addr.focused, "click on scrim must not focus pill");
-        b.handle_mouse_up(px, 77.0, None);
+        b.handle_mouse_up(px, 59.0, None);
         assert!(!b.menu.open, "clicking scrim dismissed the menu");
     }
 
@@ -1713,7 +1961,7 @@ mod tests {
     #[test]
     fn address_pill_home_hint_and_search_target() {
         let mut b = test_browser();
-        let (req_tx, req_rx) = mpsc::channel::<(u64, String, (f32, f32))>();
+        let (req_tx, req_rx) = mpsc::channel::<Load>();
         b.req_tx = req_tx;
 
         // Navigating to about:inicio clears text so the hint is shown.
@@ -1731,7 +1979,7 @@ mod tests {
         b.handle_address_key(Key::Return, false, false, false, None);
         let (_, url, _) = req_rx.try_recv().unwrap();
         assert_eq!(
-            url,
+            url.url,
             "https://html.duckduckgo.com/html/?q=caf%C3%A9%20con%20leche"
         );
 
@@ -1742,7 +1990,7 @@ mod tests {
         b.addr.insert_str("about:ajustes");
         b.handle_address_key(Key::Return, false, false, false, None);
         let (_, url2, _) = req_rx.try_recv().unwrap();
-        assert_eq!(url2, chrome::SETTINGS_URL);
+        assert_eq!(url2.url, chrome::SETTINGS_URL);
         assert_eq!(b.addr.text, chrome::SETTINGS_URL);
     }
 

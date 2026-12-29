@@ -171,7 +171,13 @@ impl Canvas {
                 return;
             }
             if let Some(r) = Rect::from_xywh(rx, ry, rw, rh) {
-                self.pixmap.fill_rect(r, &p, Transform::identity(), mask);
+                // tiny-skia no admite ahí rectángulos que pisan dos columnas
+                // sin llenar ninguna, como el cursor de escribir.
+                if rx.ceil() + 1.0 > (rx + rw).floor() {
+                    self.pixmap.fill_path(&PathBuilder::from_rect(r), &p, FillRule::Winding, Transform::identity(), mask);
+                } else {
+                    self.pixmap.fill_rect(r, &p, Transform::identity(), mask);
+                }
             }
         } else if let Some(path) = round_rect_path(x, y, w, h, radius) {
             self.pixmap

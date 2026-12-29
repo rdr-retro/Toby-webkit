@@ -73,9 +73,24 @@ fn decode_entities(s: &str) -> String {
     out
 }
 
+/// La página sin lo que es solo para navegadores sin JavaScript.
+fn without_noscript(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let (mut out, mut from) = (String::with_capacity(html.len()), 0);
+    while let Some(open) = lower[from..].find("<noscript").map(|i| i + from) {
+        out.push_str(&html[from..open]);
+        from = lower[open..].find("</noscript").map_or(lower.len(), |i| i + open);
+    }
+    out + &html[from..]
+}
+
 /// Extracts `url` from an immediate `<meta http-equiv="refresh" content="0;url=...">`.
 /// Handles both attribute orders, single/double quotes and HTML entities.
+///
+/// Lo que va dentro de `<noscript>` es para navegadores sin JavaScript: aquí se
+/// ejecuta, así que no cuenta.
 fn meta_refresh_url(html: &str) -> Option<String> {
+    let html = &without_noscript(html);
     let lower = html.to_ascii_lowercase();
     let bytes = html.as_bytes();
     let mut from = 0usize;
@@ -337,8 +352,41 @@ pub fn load(
     url: &str,
     jar: &Path,
     viewport: (f32, f32),
+    early_stage: impl FnMut(&web::Page, &str),
+) -> Result<(web::Page, String), String> {
+    load_from(&Ask { url: url.to_owned(), ..Ask::default() }, jar, viewport, early_stage)
+}
+
+/// Lo que se pide al abrir una página.
+#[derive(Debug, Clone, Default)]
+pub struct Ask {
+    pub url: String,
+    /// Tipo y contenido de un formulario enviado con POST.
+    pub body: Option<(String, Vec<u8>)>,
+    /// Página desde la que se va.
+    pub from: String,
+}
+
+/// Lo que se cuenta a la página siguiente sobre la anterior: entera si es del
+/// mismo sitio, solo el sitio si es otro, y nada si se baja de https a http.
+fn referer(from: &str, to: &str) -> Option<String> {
+    if !valid(from) || from.starts_with("https:") && !to.starts_with("https:") {
+        return None;
+    }
+    if origin_of(from) == origin_of(to) {
+        return from.split('#').next().map(str::to_owned);
+    }
+    let (scheme, authority, _) = split_url(from)?;
+    Some(format!("{scheme}://{authority}/"))
+}
+
+pub fn load_from(
+    ask: &Ask,
+    jar: &Path,
+    viewport: (f32, f32),
     mut early_stage: impl FnMut(&web::Page, &str),
 ) -> Result<(web::Page, String), String> {
+    let url = &ask.url;
     if let Some(html) = crate::chrome::local_about_html(url) {
         let final_url = url.to_owned();
         let early = web::render_viewport(html, &final_url, 1.0, false, viewport);
@@ -347,21 +395,28 @@ pub fn load(
         return Ok((page, final_url));
     }
     let mut current = url.to_owned();
+    let mut from = ask.from.clone();
+    let mut body = ask.body.as_ref();
     for _hop in 0..4 {
         let (raw, _status, final_url, mime) =
-            transfer(&current, Some(jar), None, false, true)?;
+            transfer(&current, Some(jar), body.take(), false, true, referer(&from, &current))?;
         let html = web::decode_html(&raw, &mime);
         // Standard <meta http-equiv="refresh"> redirect (e.g. Google -> ?gbv=1).
         if let Some(target) = meta_refresh_url(&html) {
             let resolved = web::resolve_url(&final_url, &target);
             if valid(&resolved) && resolved != final_url {
+                from = final_url;
                 current = resolved;
                 continue;
             }
         }
-        let early = web::render_viewport(&html, &final_url, 1.0, false, viewport);
+        let early = web::render_viewport(&without_noscript(&html), &final_url, 1.0, false, viewport);
         early_stage(&early, &final_url);
         let page = web::render_viewport(&html, &final_url, 1.0, true, viewport);
+        if std::env::var_os("TOBY_REGISTRO").is_some() {
+            eprintln!("{final_url}: {} de {} scripts, navega a {:?}, {} cookies", page.scripts.0, page.scripts.1, page.effects.navigation, page.effects.cookies.len());
+            for line in page.script_log.iter().take(40) { eprintln!("  {}", line.chars().take(300).collect::<String>()); }
+        }
         commit_cookies(&page.effects.cookies, &final_url, jar);
         let dest = page
             .effects
@@ -378,6 +433,7 @@ pub fn load(
             let same_origin = resolved.starts_with("data:")
                 || (valid(&resolved) && origin_of(&resolved) == origin_of(&final_url));
             if same_origin {
+                from = final_url;
                 current = resolved;
                 continue;
             }
@@ -391,9 +447,10 @@ pub fn load(
 pub fn transfer(
     url: &str,
     jar: Option<&Path>,
-    body: Option<&[u8]>,
+    body: Option<&(String, Vec<u8>)>,
     image: bool,
     save: bool,
+    referer: Option<String>,
 ) -> Result<(Vec<u8>, String, String, String), String> {
     if !image && url.starts_with("data:") {
         return transfer_data_url(url);
@@ -437,8 +494,11 @@ pub fn transfer(
         }
     }
     cmd.args(["-w", "\n%{http_code}\n%{url_effective}\n%{content_type}"]);
-    if body.is_some() {
-        cmd.args(["--data-binary", "@-"]);
+    if let Some((kind, _)) = body {
+        cmd.args(["-H", &format!("Content-Type: {kind}"), "--data-binary", "@-"]);
+    }
+    if let Some(r) = referer {
+        cmd.arg("-e").arg(r);
     }
     cmd.arg("--").arg(url);
     cmd.stdin(Stdio::piped())
@@ -448,7 +508,7 @@ pub fn transfer(
 
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     if let Some(mut input) = child.stdin.take() {
-        if let Some(b) = body {
+        if let Some((_, b)) = body {
             let _ = input.write_all(b);
         }
         drop(input);
@@ -953,7 +1013,7 @@ pub fn fetch_images_async(
                 };
                 scope.spawn(move || {
                     for attempt in 0..2 {
-                        match transfer(&key, jar_ref, None, true, false) {
+                        match transfer(&key, jar_ref, None, true, false, None) {
                             Ok((raw, status, _, _)) => {
                                 if status == "200" {
                                     if let Some(image) = decode_image(&raw) {
@@ -982,11 +1042,52 @@ pub fn fetch_images_async(
 mod tests {
     use super::*;
 
+    /// Un POST de verdad contra un servidor de aquí, que además redirige.
+    #[test]
+    fn a_posted_form_arrives_with_its_origin() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", server.local_addr().unwrap());
+        let seen = std::thread::spawn(move || (0..2).map(|i| {
+            let (mut s, _) = server.accept().unwrap();
+            let (mut text, mut buf) = (String::new(), [0u8; 4096]);
+            while !text.contains("\r\n\r\n") || i == 0 && !text.ends_with("q=a+b") {
+                let n = s.read(&mut buf).unwrap();
+                text.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+            }
+            s.write_all(if i == 0 { b"HTTP/1.1 303 X\r\nLocation: /fin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice() } else { b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 18\r\nConnection: close\r\n\r\n<title>Ya</title>." }).unwrap();
+            text
+        }).collect::<Vec<_>>());
+        let jar = std::env::temp_dir().join(format!("toby-post-{}.txt", std::process::id()));
+        let ask = Ask { url: format!("{at}/envia"), body: Some(("application/x-www-form-urlencoded".into(), b"q=a+b".to_vec())), from: format!("{at}/form?x=1#y") };
+        let (page, url) = load_from(&ask, &jar, (800., 600.), |_, _| {}).unwrap();
+        let _ = std::fs::remove_file(&jar);
+        assert_eq!((page.title.as_str(), url), ("Ya", format!("{at}/fin")));
+        let seen = seen.join().unwrap();
+        assert!(seen[0].starts_with("POST /envia") && seen[0].contains(&format!("Referer: {at}/form?x=1\r\n")), "{}", seen[0]);
+        assert!(seen[1].starts_with("GET /fin"), "{}", seen[1]);
+    }
+
+    #[test]
+    fn only_the_site_is_told_to_others() {
+        assert_eq!(referer("https://a.org/x?y#z", "https://a.org/b").as_deref(), Some("https://a.org/x?y"));
+        assert_eq!(referer("https://a.org/x?y", "https://b.org/").as_deref(), Some("https://a.org/"));
+        assert_eq!(referer("https://a.org/x", "http://a.org/"), None);
+        assert_eq!(referer("about:inicio", "https://a.org/"), None);
+    }
+
+    #[test]
+    fn redirects_for_browsers_without_scripts_are_ignored() {
+        let go = "<meta http-equiv=refresh content='0;url=/x'>";
+        assert_eq!(meta_refresh_url(&format!("<noscript>{go}</noscript>")), None);
+        assert_eq!(meta_refresh_url(&format!("<noscript>ñ</noscript>{go}")).as_deref(), Some("/x"));
+    }
+
     #[test]
     fn meta_refresh_parsing() {
         assert_eq!(
             meta_refresh_url(
-                r#"<noscript><meta content="0;url=/?gbv=1&amp;a=2" http-equiv="refresh"></noscript>"#
+                r#"<meta content="0;url=/?gbv=1&amp;a=2" http-equiv="refresh">"#
             )
             .as_deref(),
             Some("/?gbv=1&a=2")
@@ -1046,7 +1147,7 @@ mod tests {
     #[test]
     fn data_url_html() {
         let (raw, status, _, mime) =
-            transfer("data:text/html,%3Ch1%3EHola%3C/h1%3E", None, None, false, true).unwrap();
+            transfer("data:text/html,%3Ch1%3EHola%3C/h1%3E", None, None, false, true, None).unwrap();
         assert_eq!(status, "200");
         assert!(mime.starts_with("text/html"));
         assert_eq!(String::from_utf8(raw).unwrap(), "<h1>Hola</h1>");

@@ -4,7 +4,7 @@
 //! produced by our software renderer. No native widgets are created inside
 //! the window on any OS.
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Key {
     Up,
     Down,

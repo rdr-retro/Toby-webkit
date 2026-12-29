@@ -269,6 +269,7 @@ fn paint(page: web::Page) {
                 label,
                 kind,
                 form,
+                control: _,
                 name,
                 value,
                 view,

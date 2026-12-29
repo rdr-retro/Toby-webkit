@@ -8292,10 +8292,10 @@ pub(super) fn execute(
             }
         };
         vm.owner = number;
-        // Budgets scale with program size so real external bundles can run,
-        // while small inline scripts keep the original tight limits.
-        vm.steps = (60_000 + source.len() * 40).min(64_000_000);
-        vm.bytes = (1_048_576 + source.len() * 512).min(536_870_912);
+        // Mismo margen para todos: el largo del texto no dice cuánto trabaja un
+        // programa. El reloj sigue parando a los que se cuelgan.
+        vm.steps = 64_000_000;
+        vm.bytes = 536_870_912;
         vm.initial_bytes = vm.bytes;
         let saved = vm.state.clone();
         let saved_root = vm.root.clone();

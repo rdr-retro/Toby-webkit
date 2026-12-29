@@ -5,9 +5,9 @@
 //!   at the far right, software-drawn minimize / maximize-restore / close
 //!   buttons (window actions executed through native OS APIs by `main`).
 //! - Menu button and address pill mirror `WebActivity.java` shifted down
-//!   below the tab bar (`BTN_Y = ADDR_Y = 50`, `TOP_PAD = 118`):
-//! - `control` button: `54x54` at `(18, 12)`, white OVAL, `1px` stroke
-//!   `0x18000000`, elevation `6dp`, `ic_menu` (`26x26` centered, stroke `2.3`
+//!   below the tab bar (`BTN_Y = ADDR_Y = 44`, `TOP_PAD = 80`):
+//! - `control` button: `30x30` at `(10, 6)`, white OVAL, `1px` stroke
+//!   `0x18000000`, elevation `6dp`, `ic_menu` (`16x16` centered, stroke `2.3`
 //!   round caps, ink `#202833`).
 //! - Clicking toggles the left drawer (`menuColor` white, width `menuOffset`,
 //!   padding `(12, 22, 12, 0)`, rows `Inicio` and `Ajustes` of `58px` height and
@@ -26,15 +26,16 @@ pub const ADDRESS_HINT: &str = "Buscar o escribir una dirección";
 
 /// Height of the top pill tab bar (also the window drag strip).
 pub const TAB_BAR_H: f32 = 38.0;
-/// `document` top padding: Android `dp(80)` + `TAB_BAR_H` so page content
+/// `document` top padding: 6 + 30 + 6 + `TAB_BAR_H` so page content
 /// starts below both the tab bar and the floating button/address pill.
-pub const TOP_PAD: f32 = 80.0 + TAB_BAR_H;
+pub const TOP_PAD: f32 = 42.0 + TAB_BAR_H;
 /// `document` bottom padding in Android (`dp(86)`).
 pub const BOTTOM_PAD: f32 = 86.0;
 
-const BTN_X: f32 = 18.0;
-const BTN_Y: f32 = 12.0 + TAB_BAR_H;
-const BTN_SIZE: f32 = 54.0;
+const BTN_X: f32 = 10.0;
+const BTN_Y: f32 = 6.0 + TAB_BAR_H;
+const BTN_SIZE: f32 = 30.0;
+const BTN_ICON: f32 = 16.0;
 
 const MENU_TOP: f32 = 22.0 + TAB_BAR_H;
 const MENU_SIDE: f32 = 12.0;
@@ -58,16 +59,16 @@ const BLUE: u32 = 0xff17_62df;
 const BORDER: u32 = 0x1800_0000;
 const SCRIM: u32 = 0x1600_0000;
 const HINT_INK: u32 = 0xff61_6975;
-const SELECTION_BG: u32 = 0x3317_62df;
+pub const SELECTION_BG: u32 = 0x3317_62df;
 
-// Address pill (`EditText address` in `WebActivity.java`):
-// margins (dp(82), dp(12), dp(18), 0), height dp(54), radius dp(27), pad 18.
-const ADDR_X: f32 = 82.0;
-const ADDR_Y: f32 = 12.0 + TAB_BAR_H;
-const ADDR_H: f32 = 54.0;
-const ADDR_RIGHT: f32 = 18.0;
-const ADDR_PAD: f32 = 18.0;
-const ADDR_RADIUS: f32 = 27.0;
+// Address pill: same behavior as in `WebActivity.java`, but much smaller
+// (30 px high next to a 30 px button) to leave the room to the page.
+const ADDR_X: f32 = 48.0;
+const ADDR_Y: f32 = 6.0 + TAB_BAR_H;
+const ADDR_H: f32 = 30.0;
+const ADDR_RIGHT: f32 = 10.0;
+const ADDR_PAD: f32 = 14.0;
+const ADDR_RADIUS: f32 = 15.0;
 const MAX_ADDR_LEN: usize = 8192;
 
 const ANIM_MS: f32 = 260.0;
@@ -291,7 +292,7 @@ pub fn in_address(x: f32, y: f32, progress: f32, win_w: f32) -> bool {
 }
 
 pub fn address_font_key() -> FontKey {
-    FontKey::new(15.0, false, false, false)
+    FontKey::new(13.0, false, false, false)
 }
 
 /// Android `Uri.encode`: leaves `[a-zA-Z0-9_-!.~'()]` intact and percent-encodes
@@ -392,6 +393,7 @@ fn next_word_boundary(text: &str, pos: usize) -> usize {
     p
 }
 
+#[derive(Clone)]
 /// Software-rendered single-line address field state (mirrors `EditText address`
 /// behavior: select-all on focus, UTF-8 safe editing, caret/selection).
 pub struct AddressUi {
@@ -401,6 +403,9 @@ pub struct AddressUi {
     pub focused: bool,
     pub dragging: bool,
     pub scroll_x: f32,
+    /// Máximo de bytes, y si admite saltos de línea.
+    pub limit: usize,
+    pub multiline: bool,
     blink_at: Instant,
     blink_on: bool,
 }
@@ -414,6 +419,8 @@ impl AddressUi {
             focused: false,
             dragging: false,
             scroll_x: 0.0,
+            limit: MAX_ADDR_LEN,
+            multiline: false,
             blink_at: Instant::now(),
             blink_on: true,
         }
@@ -458,6 +465,10 @@ impl AddressUi {
         self.blink_at = Instant::now();
     }
 
+    pub fn caret_shown(&self) -> bool {
+        self.focused && self.blink_on
+    }
+
     pub fn needs_caret_tick(&self) -> bool {
         self.focused && self.blink_at.elapsed() >= Duration::from_millis(530)
     }
@@ -495,7 +506,7 @@ impl AddressUi {
     }
 
     pub fn insert_char(&mut self, c: char) -> bool {
-        if c.is_control() || (self.text.len() + c.len_utf8()) > MAX_ADDR_LEN {
+        if c.is_control() && !(self.multiline && c == '\n') || (self.text.len() + c.len_utf8()) > self.limit {
             return false;
         }
         self.delete_selection();
@@ -507,14 +518,14 @@ impl AddressUi {
     }
 
     pub fn insert_str(&mut self, s: &str) -> bool {
-        let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+        let clean: String = s.chars().filter(|c| !c.is_control() || self.multiline && *c == '\n').collect();
         if clean.is_empty() {
             return false;
         }
         self.delete_selection();
         let mut added = 0usize;
         for ch in clean.chars() {
-            if self.text.len() + ch.len_utf8() > MAX_ADDR_LEN {
+            if self.text.len() + ch.len_utf8() > self.limit {
                 break;
             }
             self.text.insert(self.caret, ch);
@@ -690,8 +701,8 @@ fn byte_offset_for_x(fonts: &FontBook, key: FontKey, text: &str, target_x: f32) 
 }
 
 /// Draws `EditText address` inside `content` (moves with `dx` like `control`):
-/// white pill radius `27`, `1px` `0x18000000` stroke, elevation `6` shadow,
-/// `18px` horizontal padding, `15px` ink `#202833`, hint `#616975`.
+/// white pill radius `15`, `1px` `0x18000000` stroke, elevation `6` shadow,
+/// `14px` horizontal padding, `13px` ink `#202833`, hint `#616975`.
 pub fn draw_address_pill(
     canvas: &mut Canvas,
     fonts: &FontBook,
@@ -1096,13 +1107,11 @@ pub fn draw_menu_button(
     let hover = inside(r, mouse.0, mouse.1);
     draw_circle_shell(canvas, r, hover, 0x2e);
 
-    // ic_menu: viewport 26x26, ScaleType.CENTER inside 54x54 -> offset 14.
-    // Two lines M3,9 H23 and M6.5,17 H19.5 with strokeWidth 2.3 round caps
-    // are exact capsules of height 2.3 and width length + 2.3.
-    let ix = bx + (BTN_SIZE - 26.0) * 0.5;
-    let iy = by + (BTN_SIZE - 26.0) * 0.5;
-    canvas.fill_round_rect(ix + 1.85, iy + 7.85, 22.3, 2.3, 1.15, INK);
-    canvas.fill_round_rect(ix + 5.35, iy + 15.85, 15.3, 2.3, 1.15, INK);
+    // ic_menu: two round-capped lines, the second one shorter and centered.
+    let ix = bx + (BTN_SIZE - BTN_ICON) * 0.5;
+    let iy = by + (BTN_SIZE - BTN_ICON) * 0.5;
+    canvas.fill_round_rect(ix + 1.0, iy + 4.5, 14.0, 1.8, 0.9, INK);
+    canvas.fill_round_rect(ix + 3.5, iy + 9.5, 9.0, 1.8, 0.9, INK);
 }
 
 fn draw_menu_rows(
@@ -1529,7 +1538,7 @@ mod tests {
 
         // Closed: click inside circle toggles; outside passes to page.
         assert_eq!(
-            action_at(45.0, 77.0, w, h, 0.0, false, false, 1),
+            action_at(25.0, 59.0, w, h, 0.0, false, false, 1),
             MenuAction::ToggleButton
         );
         assert_eq!(
@@ -1537,14 +1546,14 @@ mod tests {
             MenuAction::PassToPage
         );
         assert_eq!(
-            action_at(76.0, 77.0, w, h, 0.0, false, false, 1),
+            action_at(44.0, 59.0, w, h, 0.0, false, false, 1),
             MenuAction::PassToPage
         );
 
         // Open: button has moved right by menuOffset with the content.
-        let bx = offset + 45.0;
+        let bx = offset + 25.0;
         assert_eq!(
-            action_at(bx, 77.0, w, h, 1.0, true, false, 1),
+            action_at(bx, 59.0, w, h, 1.0, true, false, 1),
             MenuAction::ToggleButton
         );
         // Inicio and Ajustes rows (below TAB_BAR_H).
@@ -1623,25 +1632,25 @@ mod tests {
             (0.0, 0.0),
         );
         let fb_closed = closed.to_framebuffer();
-        // Button center is white, bar 1 has dark pixels near y=73 (12+38 offset).
-        let idx_center = (77 * 640 + 45) as usize;
+        // Button center is white, above the two bars.
+        let idx_center = (47 * 640 + 25) as usize;
         assert_eq!(fb_closed[idx_center], 0xffff_ffff);
         let is_ink = |c: u32| (c >> 16) & 0xff < 140 && (c >> 8) & 0xff < 140 && c & 0xff < 140;
         let bounds = |y0: usize, y1: usize| {
-            let mut xs = (28..62).filter(|&x| (y0..y1).any(|y| is_ink(fb_closed[y * 640 + x])));
+            let mut xs = (12..38).filter(|&x| (y0..y1).any(|y| is_ink(fb_closed[y * 640 + x])));
             let first = xs.next().unwrap_or(0);
             let last = xs.last().unwrap_or(0);
             (first, last)
         };
-        // Icon origin (32, 64): bar 1 at y 71.85..74.15, bar 2 at y 79.85..82.15.
-        let (b1_min, b1_max) = bounds(69, 76);
-        assert!((33..=34).contains(&b1_min), "bar1 min {b1_min}");
-        assert!((55..=56).contains(&b1_max), "bar1 max {b1_max}");
-        let (b2_min, b2_max) = bounds(78, 84);
-        assert!((37..=38).contains(&b2_min), "bar2 min {b2_min}");
-        assert!((51..=52).contains(&b2_max), "bar2 max {b2_max}");
-        // Gap between bars (y=77) is white.
-        assert!((36..56).all(|x| fb_closed[77 * 640 + x] == 0xffff_ffff));
+        // Icon origin (17, 51): bar 1 at y 55.5..57.3, bar 2 at y 60.5..62.3.
+        let (b1_min, b1_max) = bounds(54, 58);
+        assert!((18..=19).contains(&b1_min), "bar1 min {b1_min}");
+        assert!((30..=32).contains(&b1_max), "bar1 max {b1_max}");
+        let (b2_min, b2_max) = bounds(60, 64);
+        assert!((20..=21).contains(&b2_min), "bar2 min {b2_min}");
+        assert!((28..=29).contains(&b2_max), "bar2 max {b2_max}");
+        // Gap between bars (y=58) is white.
+        assert!((18..32).all(|x| fb_closed[58 * 640 + x] == 0xffff_ffff));
 
         let mut ui = MenuUi::new();
         ui.toggle();
@@ -1686,9 +1695,9 @@ mod tests {
         assert!((14..=18).contains(&r), "scrim red out of range: {r}");
         assert!((152..=160).contains(&g), "scrim green out of range: {g}");
         assert!((44..=50).contains(&b), "scrim blue out of range: {b}");
-        // Floating button rides with content at dx + 18 (still white outside icon strokes).
-        assert_eq!(fb_open[(77 * 640 + off + 45) as usize], 0xffff_ffff);
-        assert!(is_ink(fb_open[(72 * 640 + off + 36) as usize]));
+        // Floating button rides with content at dx + 10 (still white outside icon strokes).
+        assert_eq!(fb_open[(47 * 640 + off + 25) as usize], 0xffff_ffff);
+        assert!(is_ink(fb_open[(56 * 640 + off + 20) as usize]));
         // Top tab bar is above both drawer and veil (not scrimmed).
         assert_eq!(fb_open[(1 * 640 + 320) as usize], 0xfff3_f6fb);
     }
@@ -1697,29 +1706,29 @@ mod tests {
     fn address_pill_geometry_and_hit_test() {
         let (w, h) = (1120.0, 760.0);
         let r = address_rect(w, 0.0);
-        assert_eq!(r, (82.0, 50.0, 1020.0, 54.0));
-        // Right margin 18, 10px gap from menu button (18..72 -> 82..).
-        assert_eq!(r.0 + r.2, w - 18.0);
-        assert_eq!(action_at(83.0, 77.0, w, h, 0.0, false, false, 1), MenuAction::Address);
-        assert_eq!(action_at(1095.0, 77.0, w, h, 0.0, false, false, 1), MenuAction::Address);
-        assert_eq!(action_at(76.0, 77.0, w, h, 0.0, false, false, 1), MenuAction::PassToPage);
-        assert_eq!(action_at(300.0, 49.0, w, h, 0.0, false, false, 1), MenuAction::PassToPage);
+        assert_eq!(r, (48.0, 44.0, 1062.0, 30.0));
+        // Right margin 10, 8px gap from menu button (10..40 -> 48..).
+        assert_eq!(r.0 + r.2, w - 10.0);
+        assert_eq!(action_at(50.0, 59.0, w, h, 0.0, false, false, 1), MenuAction::Address);
+        assert_eq!(action_at(1095.0, 59.0, w, h, 0.0, false, false, 1), MenuAction::Address);
+        assert_eq!(action_at(44.0, 59.0, w, h, 0.0, false, false, 1), MenuAction::PassToPage);
+        assert_eq!(action_at(300.0, 42.0, w, h, 0.0, false, false, 1), MenuAction::PassToPage);
         // Above ADDR_Y but inside tab bar: handled by tab bar, never page.
         assert_ne!(action_at(300.0, 37.0, w, h, 0.0, false, false, 1), MenuAction::PassToPage);
         // Corner outside capsule rounding passes through to page.
-        assert_eq!(action_at(82.5, 50.5, w, h, 0.0, false, false, 1), MenuAction::PassToPage);
+        assert_eq!(action_at(48.5, 44.5, w, h, 0.0, false, false, 1), MenuAction::PassToPage);
         assert!(!is_pointer_action(&MenuAction::Address));
 
         // When drawer opens, address moves with content and clicks hit scrim/drawer, not the field.
         let dx = content_x_offset(1.0, w);
-        assert_eq!(address_rect(w, 1.0).0, 82.0 + dx);
+        assert_eq!(address_rect(w, 1.0).0, 48.0 + dx);
         assert_eq!(
-            action_at(dx + 120.0, 77.0, w, h, 1.0, true, false, 1),
+            action_at(dx + 120.0, 59.0, w, h, 1.0, true, false, 1),
             MenuAction::Dismiss
         );
         let mid_pill = address_rect(w, 0.5);
         assert_eq!(
-            action_at(mid_pill.0 + 30.0, 77.0, w, h, 0.5, true, false, 1),
+            action_at(mid_pill.0 + 30.0, 59.0, w, h, 0.5, true, false, 1),
             MenuAction::Dismiss
         );
     }
@@ -1807,10 +1816,10 @@ mod tests {
         draw_address_pill(&mut c, &fonts, &pill, 0.0, 400.0);
         let fb = c.to_framebuffer();
         // Outside pill corner remains green; interior is white; hint draws gray pixels (#616975).
-        assert_eq!(fb[(51 * 400 + 83) as usize], 0xff12_ab34);
-        assert_eq!(fb[(77 * 400 + 200) as usize], 0xffff_ffff);
-        let hint_ink = (60..95)
-            .flat_map(|y| (100..300).map(move |x| (y * 400 + x) as usize))
+        assert_eq!(fb[(45 * 400 + 48) as usize], 0xff12_ab34);
+        assert_eq!(fb[(47 * 400 + 200) as usize], 0xffff_ffff);
+        let hint_ink = (46..72)
+            .flat_map(|y| (60..300).map(move |x| (y * 400 + x) as usize))
             .filter(|&i| (fb[i] >> 16) & 0xff < 0x80 && (fb[i] >> 8) & 0xff < 0x90)
             .count();
         assert!(hint_ink > 40, "hint text not rendered ({hint_ink})");
@@ -1833,9 +1842,9 @@ mod tests {
             let mut c = Canvas::new(400, 130, 0xffffffff);
             draw_address_pill(&mut c, &fonts, &a, 0.0, 400.0);
             let fb = c.to_framebuffer();
-            (53..108)
+            (46..74)
                 .find(|&y| {
-                    (99..114).any(|x| (fb[y * 400 + x] >> 16) & 0xff < 100)
+                    (62..74).any(|x| (fb[y * 400 + x] >> 16) & 0xff < 100)
                 })
                 .unwrap()
         };

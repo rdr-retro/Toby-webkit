@@ -4,6 +4,8 @@
 //! a tiny-skia pixmap. No native controls are created: form widgets are painted
 //! statically (box, border, value or placeholder text).
 
+use crate::chrome::AddressUi;
+use crate::fields::{FieldRect, Fields};
 use crate::flow::Flow;
 use crate::fonts::{FontBook, FontKey};
 use crate::paint::{alpha_of, Canvas};
@@ -38,6 +40,12 @@ pub struct ElementData {
     pub moves: bool,
     /// Número que le toca en su lista.
     pub ordinal: usize,
+    /// Control del formulario que es, o al que lleva por estar en su etiqueta.
+    pub control: Option<usize>,
+    pub checked: bool,
+    pub multiline: bool,
+    /// Solo en el campo donde se está escribiendo.
+    pub edit: Option<AddressUi>,
 }
 
 impl ElementData {
@@ -85,6 +93,8 @@ pub struct Tree {
     pub elems: Vec<ElementData>,
 }
 
+fn is_control(e: &ElementData) -> bool { matches!(e.tag.as_str(), "input" | "textarea" | "button" | "select") }
+
 fn is_button(e: &ElementData) -> bool {
     e.tag == "button" || matches!(e.kind.as_str(), "button" | "submit" | "reset")
 }
@@ -113,6 +123,10 @@ impl Tree {
             link: String::new(),
             moves: false,
             ordinal: 0,
+            control: None,
+            checked: false,
+            multiline: false,
+            edit: None,
         }];
         let mut stack: Vec<usize> = vec![0];
         for v in visuals {
@@ -142,6 +156,7 @@ impl Tree {
                     value,
                     view,
                     polygons,
+                    control,
                     ..
                 } => {
                     let d = (*depth + 1).min(stack.len());
@@ -160,7 +175,12 @@ impl Tree {
                     let idx = elems.len();
                     let link = if tag == "a" && !url.is_empty() { url.clone() } else { elems[parent].link.clone() };
                     let ordinal = 1 + if style.layout.list_item { elems[parent].children.iter().filter(|c| matches!(c, Child::Elem(c) if elems[*c].style.layout.list_item)).count() } else { 0 };
+                    let control = control.or(elems[parent].control);
                     elems.push(ElementData {
+                        control,
+                        checked: false,
+                        multiline: tag == "textarea",
+                        edit: None,
                         link,
                         moves: style.layout.moves,
                         ordinal,
@@ -182,6 +202,20 @@ impl Tree {
             }
         }
         Self { elems }
+    }
+
+    /// Pone en los controles lo que se ha escrito y marcado.
+    pub fn sync(&mut self, fields: &Fields) {
+        for e in &mut self.elems {
+            if !is_control(e) { continue }
+            let Some((i, c)) = e.control.and_then(|i| fields.controls.get(i).map(|c| (i, c))) else { continue };
+            if e.value != c.value { e.value.clone_from(&c.value) }
+            if e.kind != c.kind { e.kind.clone_from(&c.kind) }
+            e.choices.clone_from(&c.choices);
+            e.checked = c.checked;
+            e.multiline = c.multiline;
+            e.edit = fields.focus.as_ref().filter(|f| f.control == i).map(|f| f.edit.clone());
+        }
     }
 
     /// Candidate image URLs (already resolved) to fetch for this page.
@@ -217,6 +251,7 @@ pub fn compute_layout(
 pub struct Rendered {
     pub canvas: Canvas,
     pub links: Vec<LinkRect>,
+    pub fields: Vec<FieldRect>,
     pub content_height: f32,
 }
 
@@ -236,6 +271,7 @@ pub fn paint_page(
     let bg = page_bg.unwrap_or(0xffff_ffff);
     let mut canvas = Canvas::new(viewport_px.0, viewport_px.1, bg);
     let mut links = Vec::new();
+    let mut fields = Vec::new();
     let mut max_doc_bottom: f32 = top_pad + frags[root].h;
     paint_box(
         &tree.elems,
@@ -249,12 +285,14 @@ pub fn paint_page(
         pixmap_cache,
         &mut canvas,
         &mut links,
+        &mut fields,
         &mut max_doc_bottom,
         0,
     );
     Rendered {
         canvas,
         links,
+        fields,
         content_height: max_doc_bottom.max(top_pad + frags[root].h),
     }
 }
@@ -272,6 +310,7 @@ fn paint_box(
     pixmap_cache: &mut HashMap<String, Pixmap>,
     canvas: &mut Canvas,
     links: &mut Vec<LinkRect>,
+    fields: &mut Vec<FieldRect>,
     max_doc_bottom: &mut f32,
     depth: usize,
 ) {
@@ -303,6 +342,10 @@ fn paint_box(
         if !e.link.is_empty() && b.w > 0.0 {
             links.push((px, py, px + b.w, py + line_h, e.link.clone()));
         }
+        if let Some(control) = e.control.filter(|_| b.w > 0.0) {
+            let area = (px, py, px + b.w, py + line_h);
+            fields.push(FieldRect { area, hit: area, control, elem: None });
+        }
         return;
     }
 
@@ -310,7 +353,7 @@ fn paint_box(
     let mut by = base_y + b.y;
     if b.anon || b.holder {
         for &child in &b.children {
-            paint_box(elems, frags, child, bx, by, scroll_y, fonts, images, pixmap_cache, canvas, links, max_doc_bottom, depth + 1);
+            paint_box(elems, frags, child, bx, by, scroll_y, fonts, images, pixmap_cache, canvas, links, fields, max_doc_bottom, depth + 1);
         }
         return;
     }
@@ -341,8 +384,20 @@ fn paint_box(
         canvas.draw_shadow(left, top, w, h, radius, sh);
     }
 
-    let control = matches!(e.tag.as_str(), "input" | "textarea" | "button" | "select");
-    canvas.draw_box_frame(left, top, w, h, radius, bg, bws, s.border_color, false);
+    let control = is_control(e);
+    let mark = matches!(e.kind.as_str(), "checkbox" | "radio") && e.tag == "input";
+    if !mark { canvas.draw_box_frame(left, top, w, h, radius, bg, bws, s.border_color, false); }
+    if let Some(i) = e.control.filter(|_| w > 0.0 && h > 0.0) {
+        // Solo cuenta lo que se ve dentro de los recortes de sus padres.
+        let (l, t, r, d) = canvas.clip_bounds();
+        let hit = (left.max(l), top.max(t), (left + w).min(r), (top + h).min(d));
+        if control || hit.2 > hit.0 && hit.3 > hit.1 {
+            fields.push(FieldRect { area: (left, top, left + w, top + h), hit, control: i, elem: control.then_some(b.node) });
+        }
+        if e.edit.is_some() && matches!(e.tag.as_str(), "button" | "select") {
+            canvas.draw_box_frame(left - 2.0, top - 2.0, w + 4.0, h + 4.0, radius + 2.0, 0, [2.0; 4], 0xff17_62df, false);
+        }
+    }
 
     if !e.bg_image.is_empty() && w > 0.0 && h > 0.0 {
         let area = (left + bws[3], top + bws[0], w - bws[1] - bws[3], h - bws[0] - bws[2]);
@@ -411,6 +466,7 @@ fn paint_box(
             pixmap_cache,
             canvas,
             links,
+            fields,
             max_doc_bottom,
             depth + 1,
         );
@@ -558,28 +614,152 @@ fn paint_static_control(
         return;
     }
 
-    let tx = left + s.padding[3] + bws[3];
-    let tw_max = (w - s.padding[1] - s.padding[3] - bws[1] - bws[3]).max(1.0);
-    let ty = top + bws[0] + 1.0;
-    let th = (h - bws[0] - bws[2] - 2.0).max(1.0);
-    let lh = fonts.linespace(key);
+    if matches!(e.kind.as_str(), "checkbox" | "radio") {
+        paint_check(e, canvas, left, top, w, h);
+        return;
+    }
+    if e.kind == "file" { return }
 
-    canvas.push_clip(tx, ty, tw_max, th, 0.0);
-    if !e.value.is_empty() {
-        if e.tag == "textarea" {
-            for (i, line) in e.value.split('\n').enumerate() {
-                canvas.draw_text(fonts, key, fg, line, tx, ty + i as f32 * lh, lh);
-            }
-        } else {
-            let shown: String = if e.kind == "password" {
-                "\u{2022}".repeat(e.value.chars().count())
-            } else {
-                e.value.clone()
-            };
-            canvas.draw_text(fonts, key, fg, &shown, tx, ty + (th - lh) * 0.5, lh);
+    let t = text_box(e, fonts, (left, top, left + w, top + h));
+    let shown = shown(e, &e.value);
+    let lines = rows(e, fonts, key, &shown, t.w);
+    let (sx, sy) = e.edit.as_ref().map_or((0.0, 0.0), |f| offset(e, fonts, key, &shown, &lines, spot(e, f.caret, &e.value), &t));
+    canvas.push_clip(t.x - 1.0, t.y, t.w + 2.0, t.h, 0.0);
+    if shown.is_empty() && !e.label.is_empty() {
+        canvas.draw_text(fonts, key, 0xff75_7575, &e.label, t.x, t.y, t.line);
+    }
+    let marked = e.edit.as_ref().and_then(|f| f.selection()).map(|(a, b)| (spot(e, a, &e.value), spot(e, b, &e.value)));
+    let caret = e.edit.as_ref().filter(|f| f.caret_shown()).map(|f| spot(e, f.caret, &e.value));
+    let row = caret.map(|c| row_of(&lines, c));
+    for (i, &(a, b)) in lines.iter().enumerate() {
+        let y = t.y + i as f32 * t.line - sy;
+        if y + t.line < t.y || y > t.y + t.h { continue }
+        let at = |p: usize| t.x - sx + fonts.measure(key, &shown[a..p]);
+        if let Some((from, to)) = marked.map(|(f, g)| (f.max(a), g.min(b))).filter(|(f, g)| f < g) {
+            canvas.fill_rect(at(from), y, at(to) - at(from), t.line, crate::chrome::SELECTION_BG);
         }
-    } else if !e.label.is_empty() {
-        canvas.draw_text(fonts, key, 0xff75_7575, &e.label, tx, ty + (th - lh) * 0.5, lh);
+        canvas.draw_text(fonts, key, fg, &shown[a..b], t.x - sx, y, t.line);
+        if row == Some(i) {
+            canvas.fill_rect(at(caret.unwrap_or(a).min(b)), y + 1.0, 1.4, t.line - 2.0, fg);
+        }
     }
     canvas.pop_clip();
+}
+
+/// Hueco del texto de un campo dentro de su caja.
+struct TextBox { x: f32, y: f32, w: f32, h: f32, line: f32 }
+
+fn text_box(e: &ElementData, fonts: &FontBook, (l, t, r, b): (f32, f32, f32, f32)) -> TextBox {
+    let (p, bw) = (e.style.padding, e.bws());
+    let own = fonts.linespace(e.font_key());
+    let line = if e.tag == "textarea" { e.style.layout.line.filter(|l| *l >= own * 0.8).unwrap_or(own) } else { own };
+    let (x, w) = (l + p[3] + bw[3], (r - l - p[1] - p[3] - bw[1] - bw[3]).max(1.0));
+    let (y, h) = if e.tag == "textarea" {
+        (t + p[0] + bw[0], (b - t - p[0] - p[2] - bw[0] - bw[2]).max(line))
+    } else {
+        // En una línea va centrado entre los bordes.
+        (t + bw[0] + ((b - t - bw[0] - bw[2]) - line) * 0.5, line)
+    };
+    TextBox { x, y, w, h, line }
+}
+
+const DOT: &str = "\u{2022}";
+
+/// Una contraseña se ve como puntos.
+fn shown(e: &ElementData, value: &str) -> String {
+    if e.kind == "password" { DOT.repeat(value.chars().count()) } else { value.to_owned() }
+}
+/// Posición del cursor en el texto que se ve.
+fn spot(e: &ElementData, caret: usize, value: &str) -> usize {
+    let caret = caret.min(value.len());
+    if e.kind == "password" { value[..caret].chars().count() * DOT.len() } else { caret }
+}
+
+/// Renglones del campo, como trozos del texto. Solo parte los de varias líneas.
+fn rows(e: &ElementData, fonts: &FontBook, key: FontKey, text: &str, width: f32) -> Vec<(usize, usize)> {
+    if !e.multiline { return vec![(0, text.len())] }
+    let mut out = Vec::new();
+    let mut from = 0;
+    for part in text.split('\n') {
+        let end = from + part.len();
+        let (mut start, mut space, mut wide, mut buf) = (from, None, 0.0, [0u8; 4]);
+        for (i, c) in part.char_indices() {
+            let i = from + i;
+            wide += fonts.measure(key, c.encode_utf8(&mut buf));
+            if wide > width && i > start && c != ' ' {
+                let cut = space.filter(|s| *s > start).unwrap_or(i);
+                out.push((start, cut));
+                start = cut;
+                space = None;
+                wide = fonts.measure(key, &text[start..i + c.len_utf8()]);
+            }
+            if c == ' ' { space = Some(i + 1) }
+        }
+        out.push((start, end));
+        from = end + 1;
+    }
+    out
+}
+fn row_of(lines: &[(usize, usize)], caret: usize) -> usize {
+    lines.iter().rposition(|l| l.0 <= caret).unwrap_or(0)
+}
+
+/// Cuánto se corre el texto para que se vea el cursor.
+fn offset(e: &ElementData, fonts: &FontBook, key: FontKey, text: &str, lines: &[(usize, usize)], caret: usize, t: &TextBox) -> (f32, f32) {
+    let row = row_of(lines, caret);
+    let x = if e.multiline { 0.0 } else { (fonts.measure(key, &text[..caret]) - t.w + 2.0).max(0.0) };
+    (x, ((row + 1) as f32 * t.line - t.h).max(0.0))
+}
+
+fn nearest(fonts: &FontBook, key: FontKey, text: &str, (a, b): (usize, usize), x: f32) -> usize {
+    let (mut at, mut buf) = (0.0, [0u8; 4]);
+    for (i, c) in text[a..b].char_indices() {
+        let w = fonts.measure(key, c.encode_utf8(&mut buf));
+        if x < at + w * 0.5 { return a + i }
+        at += w;
+    }
+    b
+}
+
+/// Letra que hay en un punto de la ventana.
+pub fn caret_at(e: &ElementData, edit: &AddressUi, fonts: &FontBook, area: (f32, f32, f32, f32), x: f32, y: f32) -> usize {
+    let (key, t) = (e.font_key(), text_box(e, fonts, area));
+    let text = shown(e, &edit.text);
+    let lines = rows(e, fonts, key, &text, t.w);
+    let caret = spot(e, edit.caret, &edit.text);
+    // Si no se estaba escribiendo aquí, el texto se ve desde el principio.
+    let (sx, sy) = if e.edit.is_some() { offset(e, fonts, key, &text, &lines, caret, &t) } else { (0.0, 0.0) };
+    let row = (((y - t.y + sy) / t.line).floor().max(0.0) as usize).min(lines.len() - 1);
+    let at = nearest(fonts, key, &text, lines[row], x - t.x + sx);
+    if e.kind == "password" { edit.text.char_indices().nth(at / DOT.len()).map_or(edit.text.len(), |c| c.0) } else { at }
+}
+
+/// Letra que queda encima o debajo del cursor.
+pub fn caret_row(e: &ElementData, edit: &AddressUi, fonts: &FontBook, area: (f32, f32, f32, f32), step: i32) -> usize {
+    let (key, t) = (e.font_key(), text_box(e, fonts, area));
+    let lines = rows(e, fonts, key, &edit.text, t.w);
+    let row = row_of(&lines, edit.caret);
+    let to = row as i32 + step;
+    if to < 0 { return 0 }
+    if to as usize >= lines.len() { return edit.text.len() }
+    let x = fonts.measure(key, &edit.text[lines[row].0..edit.caret]);
+    nearest(fonts, key, &edit.text, lines[to as usize], x)
+}
+
+/// Casilla u opción, marcada o sin marcar.
+fn paint_check(e: &ElementData, canvas: &mut Canvas, left: f32, top: f32, w: f32, h: f32) {
+    let side = w.min(h);
+    let (x, y) = (left + (w - side) * 0.5, top + (h - side) * 0.5);
+    let round = if e.kind == "radio" { side * 0.5 } else { side * 0.18 };
+    let blue = 0xff17_62df;
+    let edge = if e.checked || e.edit.is_some() { blue } else { 0xff76_7f8b };
+    let fill = if e.checked && e.kind == "checkbox" { blue } else { 0xffff_ffff };
+    canvas.draw_box_frame(x, y, side, side, round, fill, [1.0; 4], edge, false);
+    if !e.checked { return }
+    if e.kind == "radio" {
+        canvas.fill_round_rect(x + side * 0.25, y + side * 0.25, side * 0.5, side * 0.5, side * 0.25, blue);
+    } else {
+        let tick = vec![(0.20, 0.52), (0.30, 0.42), (0.43, 0.56), (0.71, 0.27), (0.81, 0.37), (0.43, 0.76)];
+        canvas.fill_svg_group(&[tick], side, x, y, 0xffff_ffff);
+    }
 }

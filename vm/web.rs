@@ -12,6 +12,8 @@ mod svg;
 use css_values::color as parse_color;
 #[path = "js.rs"]
 mod js;
+#[path = "forms.rs"]
+pub(crate) mod forms;
 #[path = "js_session.rs"]
 mod session;
 pub(crate) use session::Session;
@@ -35,6 +37,9 @@ pub(crate) struct Page {
     pub scripts: (usize, usize),
     pub script_log: Vec<String>,
     pub forms: Vec<GetForm>,
+    /// Formularios y controles de toda la página, también los ocultos.
+    pub sending: Vec<forms::Form>,
+    pub controls: Vec<forms::Control>,
     pub widgets: Vec<Widget>,
     pub centered: Vec<usize>,
     pub blocks: Vec<(usize, usize, Style)>,
@@ -822,6 +827,8 @@ pub(crate) enum Visual {
         label: String,
         kind: String,
         form: Option<usize>,
+        /// Control de `Page::controls` que es, o al que lleva si es su etiqueta.
+        control: Option<usize>,
         name: String,
         value: String,
         view: [f32; 4],
@@ -924,7 +931,7 @@ fn paths(el: &Element, inherited: u32, out: &mut Vec<(u32, Vec<Vec<(f32, f32)>>)
 }
 
 impl Visual {
-    fn element(el: &Element, depth: usize, style: &Style, base: &str, form: Option<usize>) -> Self {
+    fn element(el: &Element, depth: usize, style: &Style, base: &str, form: Option<usize>, control: Option<usize>) -> Self {
         let tag = el.tag.clone();
         let attr = |k| el.attr(k).unwrap_or("");
         let url = match tag.as_str() {
@@ -1012,6 +1019,7 @@ impl Visual {
             label,
             kind,
             form,
+            control,
             name: if is_media {
                 attr("data-blocked").into()
             } else {
@@ -1028,6 +1036,9 @@ impl Visual {
 struct Builder {
     visuals: Vec<Visual>,
     scripting: bool,
+    /// Antepasados sin caja propia.
+    boxless: usize,
+    owner: HashMap<*const Element, usize>,
     forms: Vec<GetForm>,
     current: Option<usize>,
     widgets: Vec<Widget>,
@@ -1047,6 +1058,8 @@ impl Builder {
         Self {
             visuals: vec![],
             scripting: false,
+            boxless: 0,
+            owner: HashMap::new(),
             forms: vec![],
             current: None,
             widgets: vec![],
@@ -1187,6 +1200,8 @@ impl Builder {
             runs,
             links,
             forms: self.forms,
+            sending: vec![],
+            controls: vec![],
             widgets: self.widgets,
             centered,
             blocks,
@@ -1208,7 +1223,7 @@ fn render_node<'a>(
     match node {
         Node::Text(text) => {
             let text = transform_text(text, parent.layout.text_transform);
-            builder.visuals.push(Visual::Text(path.len(), text.clone()));
+            builder.visuals.push(Visual::Text(path.len() - builder.boxless, text.clone()));
             builder.push_text(&text, parent)
         }
         Node::Element(el) => {
@@ -1246,12 +1261,24 @@ fn render_node<'a>(
                 builder.current = Some(builder.forms.len());
                 builder.forms.push(GetForm::new(el, base));
             }
+            if style.layout.contents && !matches!(el.tag.as_str(), "svg" | "img" | "input" | "button" | "select" | "textarea" | "br" | "hr" | "video" | "audio") {
+                // Sin caja: sus hijos cuelgan de su padre.
+                builder.boxless += 1;
+                for child in &el.children {
+                    render_node(child, path, builder, &style, rules, base, density);
+                }
+                builder.boxless -= 1;
+                (builder.current, builder.center) = previous;
+                path.pop();
+                return;
+            }
             builder.visuals.push(Visual::element(
                 el,
-                path.len() - 1,
+                path.len() - 1 - builder.boxless,
                 &style,
                 base,
                 builder.current,
+                builder.owner.get(&(el as *const Element)).copied(),
             ));
             builder.center |= el.tag == "center" || el.attr("align") == Some("center");
             match el.tag.as_str() {
@@ -1402,6 +1429,8 @@ fn get(url: &str) -> Option<Got> {
 thread_local! {
     /// Hojas ya pedidas de esta página, y la medida para `media`.
     static STYLE_CACHE: std::cell::RefCell<HashMap<String, Option<Got>>> = Default::default();
+    /// Con scripts, los estilos de `<noscript>` no cuentan.
+    static STYLE_SCRIPTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STYLE_VIEW: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((1100., 680.)) };
 }
 
@@ -1410,6 +1439,7 @@ thread_local! {
 fn prefetch_css(root: &Node, base: &str) {
     fn links(node: &Node, base: &str, out: &mut Vec<String>) {
         let Node::Element(el) = node else { return };
+        if el.tag == "noscript" && STYLE_SCRIPTS.get() { return }
         if el.tag == "link" && el.attr("rel").is_some_and(|r| { let r = r.to_ascii_lowercase(); r.split_whitespace().any(|r| r == "stylesheet") && !r.contains("alternate") })
             && el.attr("disabled").is_none() && el.attr("media").is_none_or(|m| css_selectors::media(m, STYLE_VIEW.get()))
         {
@@ -1445,6 +1475,7 @@ fn collect_css(
 ) {
     match root {
         Node::Text(_) => {}
+        Node::Element(el) if el.tag == "noscript" && STYLE_SCRIPTS.get() => {}
         Node::Element(el) => {
             if el.tag.eq_ignore_ascii_case("style") {
                 let text = el.text();
@@ -3788,6 +3819,7 @@ pub(crate) fn render_viewport(
     let mut sources = Vec::new();
     let mut seen = Vec::new();
     STYLE_VIEW.set(viewport);
+    STYLE_SCRIPTS.set(enabled);
     prefetch_css(&root, base);
     collect_css(&root, base, &mut sources, &mut seen, 0);
     STYLE_CACHE.with_borrow_mut(|c| c.clear());
@@ -3800,6 +3832,8 @@ pub(crate) fn render_viewport(
     let rules = css_selectors::Sheet::new(rules);
     let mut builder = Builder::new();
     builder.scripting = enabled;
+    let found = forms::collect(&root, base);
+    builder.owner = found.owner;
     render_node(
         &root,
         &mut Vec::new(),
@@ -3816,6 +3850,8 @@ pub(crate) fn render_viewport(
     );
     let mut page = builder.finish(title, scripts);
     page.density = density;
+    page.sending = found.forms;
+    page.controls = found.controls;
     page.effects = effects;
     page.script_log = log;
     page
@@ -3828,6 +3864,8 @@ pub(crate) fn empty_page(title: &str) -> Page {
         scripts: (0, 0),
         script_log: vec![],
         forms: vec![],
+        sending: vec![],
+        controls: vec![],
         widgets: vec![],
         centered: vec![],
         blocks: vec![],
@@ -4545,4 +4583,15 @@ mod tests {
         }).unwrap();
         assert_eq!(bg, "https://browserbench.org/Speedometer3.0/resources/gauge@2x.png");
     }
+
+    #[test]
+    fn noscript_styles_and_boxless_elements() {
+        let html = "<!doctype html><style>.c{display:contents}</style><noscript><style>div{display:none}</style></noscript><div><p class=c><b>1</b><i>2</i></p><u>3</u></div>";
+        let depths = |scripts| render_with_scripts(html, "", 1., scripts).visuals.iter().filter_map(|v| match v { Visual::Box { depth, tag, .. } if tag.len() == 1 => Some((tag.clone(), *depth)), _ => None }).collect::<Vec<_>>();
+        let seen = depths(true);
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert!(seen.iter().all(|s| s.1 == seen[0].1), "{seen:?}");
+        assert!(depths(false).is_empty());
+    }
+
 }

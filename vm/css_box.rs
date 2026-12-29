@@ -60,6 +60,8 @@ pub(crate) struct Geometry {
     /// 0 nada, 1 disco, 2 círculo, 3 cuadrado, 4 números, 5 letras, 6 romanos.
     pub list_style: u8,
     pub list_item: bool,
+    /// `display: contents`: no tiene caja, sus hijos son de su padre.
+    pub contents: bool,
     /// Atributo `align`: también mueve las cajas estrechas de dentro.
     pub moves: bool,
     pub pad_pct: [Option<f32>; 4],
@@ -113,7 +115,7 @@ impl Default for Geometry {
             z_index: 0, shadow: None, translate: (0., 0.),
             translate_pct: (0., 0.), rotate: 0., origin: (0.5, 0.5), wrap: false, min_pct: None, bg_image: String::new(),
             text_transform: 0,
-            mono: false, list_style: 1, list_item: false, moves: false,
+            mono: false, list_style: 1, list_item: false, contents: false, moves: false,
             pad_pct: [None; 4], margin_pct: [None; 4], row_gap: 0., reverse: false,
             basis: None, basis_pct: None, align_content: 0, justify_items: 0, justify_self: 0,
             clear: 0, break_word: false, columns: Tracks::default(), rows: Tracks::default(),
@@ -698,10 +700,11 @@ impl Style {
                     "table" | "inline-table" => Display::Table,
                     "table-row" => Display::Row,
                     "table-cell" => Display::Cell,
-                    "inline" => Display::Inline,
+                    "inline" | "contents" => Display::Inline,
                     _ => return,
                 };
                 self.layout.list_item = v == "list-item";
+                self.layout.contents = v == "contents";
                 self.display_none = self.display == Display::None;
             }
             "float" => {
