@@ -1,0 +1,1108 @@
+//! HTTP transport (curl), cookie jar and image fetching for the desktop shell.
+//!
+//! This module is compiled as `mod android` so `vm/web.rs` finds
+//! `crate::android::http_request` without modifying the engine.
+
+use crate::web;
+use image::{ImageFormat, ImageReader, RgbaImage};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::Sender;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub struct Response {
+    pub status: i32,
+    #[allow(dead_code)]
+    pub message: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+fn no_window(cmd: &mut Command) {
+    let _ = cmd;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+}
+
+fn decode_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let Some(end) = after.find(';') else {
+            out.push_str(after);
+            return out;
+        };
+        if end > 12 {
+            out.push('&');
+            rest = &rest[pos + 1..];
+            continue;
+        }
+        let ent = &after[1..end];
+        let decoded = match ent {
+            "amp" => Some('&'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            _ => {
+                if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                } else if let Some(dec) = ent.strip_prefix('#') {
+                    dec.parse::<u32>().ok().and_then(char::from_u32)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+        } else {
+            out.push_str(&after[..=end]);
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Extracts `url` from an immediate `<meta http-equiv="refresh" content="0;url=...">`.
+/// Handles both attribute orders, single/double quotes and HTML entities.
+fn meta_refresh_url(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find("<meta") {
+        let start = from + rel;
+        let after_name = start + 5;
+        let next = *bytes.get(after_name)?;
+        if !(next.is_ascii_whitespace() || next == b'>' || next == b'/') {
+            from = after_name;
+            continue;
+        }
+        // Find closing '>' outside quotes.
+        let mut quote: Option<u8> = None;
+        let mut end = after_name;
+        while end < bytes.len() {
+            let b = bytes[end];
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => break,
+                None => {}
+            }
+            end += 1;
+        }
+        if end >= bytes.len() {
+            return None;
+        }
+        let tag = &html[after_name..end];
+        from = end + 1;
+
+        let mut http_equiv = false;
+        let mut content: Option<String> = None;
+        let tb = tag.as_bytes();
+        let mut i = 0usize;
+        while i < tb.len() {
+            while i < tb.len() && (tb[i].is_ascii_whitespace() || tb[i] == b'/') {
+                i += 1;
+            }
+            let name_start = i;
+            while i < tb.len()
+                && !tb[i].is_ascii_whitespace()
+                && tb[i] != b'='
+                && tb[i] != b'/'
+            {
+                i += 1;
+            }
+            if i == name_start {
+                i += 1;
+                continue;
+            }
+            let name = tag[name_start..i].to_ascii_lowercase();
+            while i < tb.len() && tb[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let mut value = String::new();
+            if i < tb.len() && tb[i] == b'=' {
+                i += 1;
+                while i < tb.len() && tb[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < tb.len() && (tb[i] == b'"' || tb[i] == b'\'') {
+                    let q = tb[i];
+                    i += 1;
+                    let vs = i;
+                    while i < tb.len() && tb[i] != q {
+                        i += 1;
+                    }
+                    value = decode_entities(&tag[vs..i.min(tb.len())]);
+                    if i < tb.len() {
+                        i += 1;
+                    }
+                } else {
+                    let vs = i;
+                    while i < tb.len() && !tb[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    value = decode_entities(&tag[vs..i]);
+                }
+            }
+            if name == "http-equiv" {
+                http_equiv = value.trim().eq_ignore_ascii_case("refresh");
+            } else if name == "content" {
+                content = Some(value);
+            }
+        }
+
+        if !http_equiv {
+            continue;
+        }
+        let Some(content) = content else { continue };
+        let Some((delay_str, rest)) = content.split_once(';') else {
+            continue;
+        };
+        let Ok(delay) = delay_str.trim().parse::<f32>() else {
+            continue;
+        };
+        if !delay.is_finite() || !(0.0..=2.0).contains(&delay) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        if rest.len() < 3 || !rest[..3].eq_ignore_ascii_case("url") {
+            continue;
+        }
+        let mut tail = rest[3..].trim_start();
+        let Some(after_eq) = tail.strip_prefix('=') else {
+            continue;
+        };
+        tail = after_eq.trim();
+        if tail.len() >= 2 {
+            let first = tail.as_bytes()[0];
+            if (first == b'"' || first == b'\'') && tail.as_bytes()[tail.len() - 1] == first {
+                tail = &tail[1..tail.len() - 1];
+            }
+        }
+        let url = tail.trim();
+        if !url.is_empty() {
+            return Some(url.to_owned());
+        }
+    }
+    None
+}
+
+/// URL decomposed into (scheme, authority, host) lowercase pieces.
+fn split_url(url: &str) -> Option<(String, String, String)> {
+    let sep = url.find("://")?;
+    let scheme = url[..sep].to_ascii_lowercase();
+    let rest = &url[sep + 3..];
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest[..auth_end].to_ascii_lowercase();
+    if authority.is_empty() {
+        return None;
+    }
+    let host = if let Some(end) = authority.find(']') {
+        if !authority.starts_with('[') {
+            return None;
+        }
+        authority[..=end].to_owned()
+    } else {
+        authority
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_owned()
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, authority, host))
+}
+
+fn origin_of(url: &str) -> Option<(String, String)> {
+    split_url(url).map(|(s, a, _)| (s, a))
+}
+
+fn default_path_of(url: &str) -> String {
+    if let Some(sep) = url.find("://") {
+        let rest = &url[sep + 3..];
+        let after_auth = &rest[rest.find('/').unwrap_or(rest.len())..];
+        let end = after_auth.find(['?', '#']).unwrap_or(after_auth.len());
+        let path = &after_auth[..end];
+        let dir = path.rfind('/').map(|i| &path[..i]).unwrap_or("");
+        if dir.is_empty() {
+            return "/".to_owned();
+        }
+        return dir.to_owned();
+    }
+    "/".to_owned()
+}
+
+pub fn valid(url: &str) -> bool {
+    if url.chars().any(|c| (c as u32) < 0x21 || c == '\\' || c == '\u{7f}') {
+        return false;
+    }
+    let Some((scheme, authority, _host)) = split_url(url) else {
+        return false;
+    };
+    (scheme == "https" || scheme == "http") && !authority.contains('@')
+}
+
+pub fn http_request(
+    _: &str,
+    url: &str,
+    headers: &[(String, String)],
+    _: &[u8],
+    follow: bool,
+    _: i32,
+    _: i32,
+) -> Result<Response, String> {
+    if !valid(url) {
+        return Err("URL no admitida".into());
+    }
+    let mut cmd = Command::new("curl");
+    cmd.args(["-q", "-gsS"]);
+    if follow {
+        cmd.arg("-L");
+    }
+    if !headers.is_empty() {
+        cmd.args(["-H", "@-"]).stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.args([
+        "--proto",
+        "=https,http",
+        "--max-time",
+        "25",
+        "--max-filesize",
+        "8000000",
+        "-A",
+        web::UA_DESKTOP,
+        "-H",
+        "Accept-Language: es-ES,es;q=0.9",
+        "-w",
+        "\n%{http_code}\n%{content_type}\n%{redirect_url}",
+        "--",
+        url,
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    no_window(&mut cmd);
+
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    if let Some(mut input) = child.stdin.take() {
+        for (name, value) in headers {
+            if name.contains(['\r', '\n']) || value.contains(['\r', '\n']) {
+                continue;
+            }
+            let _ = writeln!(input, "{name}: {value}");
+        }
+        drop(input);
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).chars().take(200).collect());
+    }
+    let mut parts = out.stdout.rsplitn(4, |b| *b == b'\n');
+    let location = String::from_utf8_lossy(parts.next().unwrap_or_default())
+        .trim_end_matches('\r')
+        .to_owned();
+    let mime = String::from_utf8_lossy(parts.next().unwrap_or_default())
+        .trim_end_matches('\r')
+        .to_owned();
+    let status: i32 = String::from_utf8_lossy(parts.next().unwrap_or_default())
+        .trim()
+        .parse()
+        .map_err(|_| "HTTP")?;
+    Ok(Response {
+        status,
+        message: String::new(),
+        headers: vec![("Content-Type".into(), mime), ("Location".into(), location)],
+        body: parts.next().unwrap_or_default().to_vec(),
+    })
+}
+
+/// Loads a document with redirects, early static stage and cookie commit.
+/// `early_stage` receives the scripts-disabled page as soon as HTML is parsed.
+pub fn load(
+    url: &str,
+    jar: &Path,
+    viewport: (f32, f32),
+    mut early_stage: impl FnMut(&web::Page, &str),
+) -> Result<(web::Page, String), String> {
+    if let Some(html) = crate::chrome::local_about_html(url) {
+        let final_url = url.to_owned();
+        let early = web::render_viewport(html, &final_url, 1.0, false, viewport);
+        early_stage(&early, &final_url);
+        let page = web::render_viewport(html, &final_url, 1.0, true, viewport);
+        return Ok((page, final_url));
+    }
+    let mut current = url.to_owned();
+    for _hop in 0..4 {
+        let (raw, _status, final_url, mime) =
+            transfer(&current, Some(jar), None, false, true)?;
+        let html = web::decode_html(&raw, &mime);
+        // Standard <meta http-equiv="refresh"> redirect (e.g. Google -> ?gbv=1).
+        if let Some(target) = meta_refresh_url(&html) {
+            let resolved = web::resolve_url(&final_url, &target);
+            if valid(&resolved) && resolved != final_url {
+                current = resolved;
+                continue;
+            }
+        }
+        let early = web::render_viewport(&html, &final_url, 1.0, false, viewport);
+        early_stage(&early, &final_url);
+        let page = web::render_viewport(&html, &final_url, 1.0, true, viewport);
+        commit_cookies(&page.effects.cookies, &final_url, jar);
+        let dest = page
+            .effects
+            .navigation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(dest) = dest {
+            let resolved = if dest.starts_with("data:") {
+                dest.to_owned()
+            } else {
+                web::resolve_url(&final_url, dest)
+            };
+            let same_origin = resolved.starts_with("data:")
+                || (valid(&resolved) && origin_of(&resolved) == origin_of(&final_url));
+            if same_origin {
+                current = resolved;
+                continue;
+            }
+        }
+        return Ok((page, final_url));
+    }
+    Err("Demasiadas navegaciones consecutivas".into())
+}
+
+/// Downloads a document or image. Returns (body, status, effective_url, mime).
+pub fn transfer(
+    url: &str,
+    jar: Option<&Path>,
+    body: Option<&[u8]>,
+    image: bool,
+    save: bool,
+) -> Result<(Vec<u8>, String, String, String), String> {
+    if !image && url.starts_with("data:") {
+        return transfer_data_url(url);
+    }
+    if !valid(url) {
+        return Err("Solo se admiten direcciones HTTP y HTTPS".into());
+    }
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-q",
+        "-gsSL",
+        "--proto",
+        "=https,http",
+        "--max-redirs",
+        "8",
+        "--max-time",
+        if image { "6" } else { "25" },
+        "--max-filesize",
+        if image { "2000000" } else { "8000000" },
+        "-A",
+        web::UA_DESKTOP,
+        "-H",
+        "Accept-Language: es-ES,es;q=0.9",
+    ]);
+    if let Some(j) = jar {
+        cmd.arg("-b").arg(j);
+    }
+    if image {
+        cmd.args([
+            "--proto-redir",
+            if url.starts_with("https:") {
+                "=https"
+            } else {
+                "=https,http"
+            },
+        ]);
+    }
+    if save {
+        if let Some(j) = jar {
+            cmd.arg("-c").arg(j);
+        }
+    }
+    cmd.args(["-w", "\n%{http_code}\n%{url_effective}\n%{content_type}"]);
+    if body.is_some() {
+        cmd.args(["--data-binary", "@-"]);
+    }
+    cmd.arg("--").arg(url);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    no_window(&mut cmd);
+
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    if let Some(mut input) = child.stdin.take() {
+        if let Some(b) = body {
+            let _ = input.write_all(b);
+        }
+        drop(input);
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).chars().take(200).collect());
+    }
+    let mut parts = out.stdout.rsplitn(4, |b| *b == b'\n');
+    let mime = String::from_utf8_lossy(parts.next().unwrap_or_default())
+        .trim_end_matches('\r')
+        .to_owned();
+    let target = String::from_utf8_lossy(parts.next().unwrap_or_default())
+        .trim_end_matches('\r')
+        .to_owned();
+    let status = String::from_utf8_lossy(parts.next().unwrap_or_default())
+        .trim()
+        .to_owned();
+    let raw = parts.next().unwrap_or_default().to_vec();
+    if !valid(&target) {
+        return Err("Destino no valido".into());
+    }
+    Ok((raw, status, target, mime))
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn percent_decode(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() % 4 != 0 {
+        return Err("base64 longitud invalida".into());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (chunk_idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let last = chunk_idx == bytes.len() / 4 - 1;
+        let a = val(chunk[0]).ok_or("base64 char")?;
+        let b = val(chunk[1]).ok_or("base64 char")?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        if pad2 && !pad3 {
+            return Err("base64 padding".into());
+        }
+        if (pad2 || pad3) && !last {
+            return Err("base64 padding anticipado".into());
+        }
+        let c = if pad2 {
+            0
+        } else {
+            val(chunk[2]).ok_or("base64 char")?
+        };
+        let d = if pad3 {
+            0
+        } else {
+            val(chunk[3]).ok_or("base64 char")?
+        };
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push((triple >> 16) as u8);
+        if !pad2 {
+            out.push((triple >> 8) as u8);
+        }
+        if !pad3 {
+            out.push(triple as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn transfer_data_url(url: &str) -> Result<(Vec<u8>, String, String, String), String> {
+    let rest = &url[5..];
+    let comma = rest.find(',').ok_or("data URL sin coma")?;
+    let header = &rest[..comma];
+    let payload = &rest[comma + 1..];
+    let lower = header.to_ascii_lowercase();
+    let is_b64 = lower.split(';').any(|p| p.trim() == "base64");
+    let mime = if header.is_empty() || header.starts_with(';') {
+        "text/plain;charset=US-ASCII".to_owned()
+    } else {
+        header.to_owned()
+    };
+    let decoded_bytes = percent_decode(payload);
+    let raw = if is_b64 {
+        let text = String::from_utf8(decoded_bytes).map_err(|_| "data base64 utf8")?;
+        base64_decode(&text)?
+    } else {
+        decoded_bytes
+    };
+    if raw.len() > 8_000_000 {
+        return Err("data URL demasiado grande".into());
+    }
+    Ok((raw, "200".into(), url.to_owned(), mime))
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CookieRow {
+    domain: String,
+    flag: bool,
+    path: String,
+    secure: bool,
+    expires: i64,
+    name: String,
+    value: String,
+    http_only: bool,
+}
+
+fn parse_jar_text(text: &str) -> Vec<CookieRow> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let (http_only, body_line) = if line.len() > 10 && line[..10].eq_ignore_ascii_case("#httponly_") {
+            (true, &line[10..])
+        } else if line.starts_with('#') {
+            continue;
+        } else {
+            (false, line)
+        };
+        let f: Vec<&str> = body_line.split('\t').collect();
+        if f.len() < 6 {
+            continue;
+        }
+        rows.push(CookieRow {
+            domain: f[0].to_owned(),
+            flag: f[1].eq_ignore_ascii_case("TRUE"),
+            path: f[2].to_owned(),
+            secure: f[3].eq_ignore_ascii_case("TRUE"),
+            expires: f[4].trim().parse::<i64>().unwrap_or(0),
+            name: f[5].to_owned(),
+            value: f.get(6).copied().unwrap_or("").to_owned(),
+            http_only,
+        });
+    }
+    rows
+}
+
+fn serialize_jar(rows: &[CookieRow]) -> String {
+    let mut out = String::from(
+        "# Netscape HTTP Cookie File\n# Written by asteroid-desktop.\n\n",
+    );
+    for r in rows {
+        out.push_str(&format!(
+            "{}{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            if r.http_only { "#HttpOnly_" } else { "" },
+            r.domain,
+            if r.flag { "TRUE" } else { "FALSE" },
+            r.path,
+            if r.secure { "TRUE" } else { "FALSE" },
+            r.expires,
+            r.name,
+            r.value
+        ));
+    }
+    out
+}
+
+fn month_num(s: &str) -> Option<i64> {
+    match s.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+/// Days since 1970-01-01 (civil calendar conversion).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn parse_http_date(s: &str) -> Option<i64> {
+    // Supports IMF-fixdate ("Sun, 06 Nov 1994 08:49:37 GMT") and common variants.
+    let cleaned = s.trim();
+    let rest = if let Some((_, after_comma)) = cleaned.split_once(',') {
+        after_comma.trim()
+    } else {
+        cleaned
+    };
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    if month_num(tokens[0]).is_some() && tokens.len() >= 4 {
+        // asctime without weekday: "Nov 6 08:49:37 1994"
+        return civil_to_ts(tokens[1], tokens[0], tokens[3], tokens[2]);
+    }
+    if tokens.len() >= 5
+        && tokens[0].parse::<i64>().is_err()
+        && month_num(tokens[1]).is_some()
+    {
+        // asctime with weekday: "Sun Nov  6 08:49:37 1994"
+        return civil_to_ts(tokens[2], tokens[1], tokens[4], tokens[3]);
+    }
+    if tokens[0].contains('-') && tokens.len() >= 2 {
+        // RFC 850: "06-Nov-94 08:49:37 GMT"
+        let parts: Vec<&str> = tokens[0].split('-').collect();
+        if parts.len() == 3 {
+            return civil_to_ts(parts[0], parts[1], parts[2], tokens[1]);
+        }
+        return None;
+    }
+    if tokens.len() >= 4 {
+        // IMF-fixdate: "06 Nov 1994 08:49:37 GMT"
+        return civil_to_ts(tokens[0], tokens[1], tokens[2], tokens[3]);
+    }
+    None
+}
+
+fn civil_to_ts(d: &str, mon: &str, y: &str, hms: &str) -> Option<i64> {
+    let day: i64 = d.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok()?;
+    let month = month_num(mon)?;
+    let mut year: i64 = y.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok()?;
+    if year < 100 {
+        year += if year < 70 { 2000 } else { 1900 };
+    }
+    let hms_clean: String = hms.chars().filter(|c| c.is_ascii_digit() || *c == ':').collect();
+    let t: Vec<&str> = hms_clean.split(':').collect();
+    if t.len() < 2 {
+        return None;
+    }
+    let hh: i64 = t[0].parse().ok()?;
+    let mm: i64 = t[1].parse().ok()?;
+    let ss: i64 = t.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+    Some(days_from_civil(year, month, day) * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// Stores `document.cookie` assignments from an HTTPS document into the jar.
+pub fn commit_cookies(cookies: &[String], page_url: &str, path: &Path) {
+    if cookies.is_empty() {
+        return;
+    }
+    let Some((scheme, _authority, host)) = split_url(page_url) else {
+        return;
+    };
+    if scheme != "https" || host.is_empty() {
+        return;
+    }
+    let existing_text = fs::read_to_string(path).unwrap_or_default();
+    let mut rows = parse_jar_text(&existing_text);
+    let now = unix_now();
+
+    for assignment in cookies {
+        let parts: Vec<String> = assignment.split(';').map(|s| s.trim().to_owned()).collect();
+        if parts.is_empty() || parts[0].is_empty() {
+            continue;
+        }
+        let (name, value) = match parts[0].split_once('=') {
+            Some((n, v)) => (n.trim(), v.trim()),
+            None => (parts[0].as_str(), ""),
+        };
+        if name.is_empty()
+            || !name.is_ascii()
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            continue;
+        }
+        if !value
+            .chars()
+            .all(|c| (c as u32) > 32 && (c as u32) < 127 && !matches!(c, '"' | '\\' | ','))
+        {
+            continue;
+        }
+        let mut attrs: HashMap<String, String> = HashMap::new();
+        for p in &parts[1..] {
+            let (k, v) = match p.split_once('=') {
+                Some((k, v)) => (k.trim().to_ascii_lowercase(), v.trim().to_owned()),
+                None => (p.trim().to_ascii_lowercase(), String::new()),
+            };
+            attrs.entry(k).or_insert(v);
+        }
+        if attrs.contains_key("httponly") {
+            continue;
+        }
+        let domain = attrs
+            .get("domain")
+            .map(|d| d.trim_start_matches('.').to_ascii_lowercase())
+            .unwrap_or_else(|| host.clone());
+        if domain.is_empty() || (domain != host && !host.ends_with(&format!(".{domain}"))) {
+            continue;
+        }
+        if rows.iter().any(|r| r.name == name && r.http_only) {
+            continue;
+        }
+        if name.starts_with("__Host-")
+            && (attrs.contains_key("domain")
+                || attrs.get("path").map(|s| s.as_str()) != Some("/"))
+        {
+            continue;
+        }
+        let mut cookie_path = attrs.get("path").cloned().unwrap_or_default();
+        if !cookie_path.starts_with('/') {
+            cookie_path = default_path_of(page_url);
+        }
+        let mut expiry: Option<i64> = None;
+        if let Some(ma) = attrs.get("max-age") {
+            match ma.parse::<i64>().ok().and_then(|n| now.checked_add(n)) {
+                Some(t) => expiry = Some(t),
+                None => continue,
+            }
+        } else if let Some(exp) = attrs.get("expires") {
+            match parse_http_date(exp) {
+                Some(t) => expiry = Some(t),
+                None => continue,
+            }
+        }
+        if let Some(e) = expiry {
+            if e <= now {
+                rows.retain(|r| !(r.name == name && r.domain == host && r.path == cookie_path));
+                continue;
+            }
+        }
+        let row = CookieRow {
+            domain: host.clone(),
+            flag: false,
+            path: cookie_path,
+            secure: true,
+            expires: expiry.unwrap_or(0),
+            name: name.to_owned(),
+            value: value.to_owned(),
+            http_only: false,
+        };
+        if let Some(slot) = rows
+            .iter_mut()
+            .find(|r| r.name == row.name && r.domain == row.domain && r.path == row.path)
+        {
+            *slot = row;
+        } else {
+            rows.push(row);
+        }
+    }
+    let _ = fs::write(path, serialize_jar(&rows));
+}
+
+pub fn decode_image(bytes: &[u8]) -> Option<RgbaImage> {
+    if bytes.len() < 8 || bytes.len() > 2_000_000 {
+        return None;
+    }
+    let r1 = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let fmt = r1.format()?;
+    if !matches!(
+        fmt,
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
+    ) {
+        return None;
+    }
+    let (w, h) = r1.into_dimensions().ok()?;
+    if !(1..=2000).contains(&w) || !(1..=2000).contains(&h) {
+        return None;
+    }
+    let mut r2 = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2000);
+    limits.max_image_height = Some(2000);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    r2.limits(limits);
+    r2.decode().ok().map(|d| d.to_rgba8())
+}
+
+fn decode_inline_image(raw_src: &str) -> Option<RgbaImage> {
+    let (head, payload) = raw_src.split_once(";base64,")?;
+    if !head.to_ascii_lowercase().starts_with("data:image/") {
+        return None;
+    }
+    let raw = base64_decode(payload).ok()?;
+    if raw.is_empty() || raw.len() > 2_000_000 {
+        return None;
+    }
+    let magic_ok = raw.starts_with(b"\x89PNG\r\n\x1a\n")
+        || raw.starts_with(b"\xff\xd8")
+        || raw.starts_with(b"GIF8")
+        || raw.starts_with(b"RIFF");
+    if !magic_ok {
+        return None;
+    }
+    decode_image(&raw)
+}
+
+pub struct ImageLoaded {
+    pub page_id: u64,
+    pub key: String,
+    pub image: RgbaImage,
+}
+
+/// Fetches up to 10 images for a page in background threads.
+/// Never writes to the shared cookie jar: same-origin requests read a temporary
+/// copy and cross-origin requests carry no cookies at all.
+pub fn fetch_images_async(
+    candidates: Vec<String>,
+    page_url: String,
+    jar: Option<PathBuf>,
+    page_id: u64,
+    tx: Sender<ImageLoaded>,
+) {
+    std::thread::spawn(move || {
+        let page_origin = origin_of(&page_url);
+        let mut list = Vec::new();
+        for key in candidates.into_iter().take(10) {
+            if key.starts_with("data:image/") && key.contains(";base64,") {
+                if let Some(img) = decode_inline_image(&key) {
+                    let _ = tx.send(ImageLoaded {
+                        page_id,
+                        key: key.clone(),
+                        image: img,
+                    });
+                }
+                continue;
+            }
+            if !valid(&key) {
+                continue;
+            }
+            let origin = origin_of(&key);
+            let scheme_https = key.to_ascii_lowercase().starts_with("https:");
+            let same_origin = origin.is_some() && origin == page_origin;
+            if !same_origin && !scheme_https {
+                continue;
+            }
+            list.push((key, same_origin));
+        }
+
+        let tmp_jar: Option<PathBuf> = jar.filter(|p| p.exists()).and_then(|src| {
+            let dst = std::env::temp_dir().join(format!(
+                "asteroid-img-jar-{}-{}.txt",
+                std::process::id(),
+                page_id
+            ));
+            match fs::copy(&src, &dst) {
+                Ok(_) => Some(dst),
+                Err(_) => None,
+            }
+        });
+
+        std::thread::scope(|scope| {
+            for (key, same_origin) in list {
+                let tx = tx.clone();
+                let jar_ref = if same_origin {
+                    tmp_jar.as_deref()
+                } else {
+                    None
+                };
+                scope.spawn(move || {
+                    for attempt in 0..2 {
+                        match transfer(&key, jar_ref, None, true, false) {
+                            Ok((raw, status, _, _)) => {
+                                if status == "200" {
+                                    if let Some(image) = decode_image(&raw) {
+                                        let _ = tx.send(ImageLoaded { page_id, key, image });
+                                    }
+                                }
+                                break;
+                            }
+                            Err(_) => {
+                                if attempt == 0 {
+                                    std::thread::sleep(Duration::from_millis(400));
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(p) = tmp_jar {
+            let _ = fs::remove_file(p);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meta_refresh_parsing() {
+        assert_eq!(
+            meta_refresh_url(
+                r#"<noscript><meta content="0;url=/?gbv=1&amp;a=2" http-equiv="refresh"></noscript>"#
+            )
+            .as_deref(),
+            Some("/?gbv=1&a=2")
+        );
+        assert_eq!(
+            meta_refresh_url(
+                r#"<META HTTP-EQUIV='Refresh' CONTENT=' 1 ; URL = "https://example.com/a" '>"#
+            )
+            .as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            meta_refresh_url(r#"<meta http-equiv=refresh content=0;url=/ok>"#).as_deref(),
+            Some("/ok")
+        );
+        assert_eq!(
+            meta_refresh_url(r#"<meta http-equiv="refresh" content="30;url=/later">"#),
+            None
+        );
+        assert_eq!(
+            meta_refresh_url(r#"<metadata content="0;url=/x" http-equiv="refresh">"#),
+            None
+        );
+        assert_eq!(
+            meta_refresh_url(r#"<meta name="description" content="0;url=/x">"#),
+            None
+        );
+        assert_eq!(
+            decode_entities("a&amp;b&#39;c&#x2F;d&lt;"),
+            "a&b'c/d<"
+        );
+    }
+
+    #[test]
+    fn valid_urls() {
+        assert!(valid("https://www.google.com/"));
+        assert!(valid("http://example.com:8080/a?b=1#c"));
+        assert!(!valid("ftp://example.com/x"));
+        assert!(!valid("https://user:pass@example.com/"));
+        assert!(!valid("https://example.com\\@evil.com"));
+        assert!(!valid("https:///nohost"));
+        assert!(!valid("javascript:alert(1)"));
+        assert!(!valid("https://exa mple.com/"));
+        assert!(!valid("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn base64_roundtrip() {
+        assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(base64_decode("").unwrap(), b"");
+        assert_eq!(base64_decode("AA==").unwrap(), vec![0]);
+        assert!(base64_decode("abc").is_err());
+        assert!(base64_decode("a=b=").is_err());
+        assert!(base64_decode("====").is_err());
+    }
+
+    #[test]
+    fn data_url_html() {
+        let (raw, status, _, mime) =
+            transfer("data:text/html,%3Ch1%3EHola%3C/h1%3E", None, None, false, true).unwrap();
+        assert_eq!(status, "200");
+        assert!(mime.starts_with("text/html"));
+        assert_eq!(String::from_utf8(raw).unwrap(), "<h1>Hola</h1>");
+    }
+
+    #[test]
+    fn cookie_commit_rules() {
+        let dir = std::env::temp_dir().join(format!("asteroid-test-cookies-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let jar = dir.join("jar.txt");
+        let _ = fs::remove_file(&jar);
+        // Seed an HttpOnly cookie from the server.
+        fs::write(
+            &jar,
+            "# Netscape HTTP Cookie File\n#HttpOnly_www.example.com\tFALSE\t/\tTRUE\t0\tsid\tsecret\n",
+        )
+        .unwrap();
+        let cookies = vec![
+            "token=abc123; Path=/; Secure".to_string(),
+            "sid=evil; Path=/".to_string(), // must not overwrite HttpOnly sid
+            "httponly_try=x; HttpOnly".to_string(), // JS cannot set HttpOnly
+            "__Host-bad=1; Domain=example.com; Path=/".to_string(), // __Host- forbids Domain
+            "evil_domain=1; Domain=evil.com".to_string(),
+            "bad_val=\"quo;te\"".to_string(),
+        ];
+        commit_cookies(&cookies, "https://www.example.com/account/page", &jar);
+        let text = fs::read_to_string(&jar).unwrap();
+        assert!(!text.contains("\tssid\t"));
+        assert!(text.contains("#HttpOnly_www.example.com\tFALSE\t/\tTRUE\t0\tsid\tsecret"));
+        assert!(text.contains("www.example.com\tFALSE\t/\tTRUE\t0\ttoken\tabc123"));
+        assert!(!text.contains("evil.com"));
+        assert!(!text.contains("httponly_try"));
+
+        // Expiry without Path targets default directory only (RFC 6265).
+        commit_cookies(
+            &["token=gone; Max-Age=0".to_string()],
+            "https://www.example.com/account/page",
+            &jar,
+        );
+        assert!(fs::read_to_string(&jar).unwrap().contains("\ttoken\tabc123"));
+
+        // Expired cookie with matching Path deletes it; default path is dir of URL.
+        commit_cookies(
+            &["token=gone; Max-Age=0; Path=/".to_string(), "p=1".to_string()],
+            "https://www.example.com/account/page",
+            &jar,
+        );
+        let text2 = fs::read_to_string(&jar).unwrap();
+        assert!(!text2.contains("\ttoken\t"));
+        assert!(text2.contains("www.example.com\tFALSE\t/account\tTRUE\t0\tp\t1"));
+        let _ = fs::remove_file(&jar);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn http_date_parses() {
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784111777));
+    }
+}

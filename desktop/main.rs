@@ -1,0 +1,1754 @@
+//! ASTEROID desktop shell: 100 % Rust GUI in the same process as the engine.
+//!
+//! No Tk, no native widgets, no toolbars or native address bar: the top chrome
+//! (circular menu button, drawer and Android's `address` pill) is drawn in
+//! software by `chrome.rs`. The native window only presents `0xFFRRGGBB` pixels
+//! produced by `paint::Canvas`.
+//!
+//! Controls:
+//!   Mouse wheel / Up / Down / PageUp / PageDown / Home / End / Space : scroll
+//!   Click on a link / hand cursor over links                         : navigate
+//!   Top-left circular button (Android ic_menu)                       : menu
+//!   Address pill / Ctrl+L                                            : focus URL / search field
+//!   Enter (in address pill)                                          : go to URL, https:// domain or DuckDuckGo
+//!   Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V (in address pill)              : select/copy/cut/paste
+//!   Esc (in address pill)                                            : stop editing (or close menu)
+//!   Inside menu: Inicio, Ajustes, Nueva pestaña, Pestañas            : actions
+//!   Esc / click outside drawer                                       : close menu
+//!   Alt+Left / Backspace                                             : back
+//!   F5 / Ctrl+R                                                      : reload
+//!   Ctrl+Q                                                           : quit
+//!
+//! CLI:
+//!   asteroid-desktop [URL]
+//!   asteroid-desktop --screenshot out.png [--size WxH] [--wait MS] [URL]
+//!   asteroid-desktop --self-test
+
+#![allow(dead_code)]
+
+#[path = "../vm/web.rs"]
+mod web;
+
+mod gui {
+    #[derive(Debug, Clone, Default)]
+    pub struct TextRun {
+        pub start: usize,
+        pub end: usize,
+        pub color: Option<u32>,
+        pub size: Option<f32>,
+        pub bold: bool,
+        pub underline: bool,
+        pub strike: bool,
+    }
+}
+
+#[path = "net.rs"]
+mod android;
+
+mod chrome;
+mod fonts;
+mod layout;
+mod paint;
+mod window;
+
+use chrome::MenuAction;
+use fonts::FontBook;
+use layout::{compute_layout, paint_page, Fragment, LinkRect, Tree};
+use paint::Canvas;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+use tiny_skia::Pixmap;
+use window::{CursorShape, Event, Key, Window};
+
+const DEFAULT_URL: &str = "https://www.google.com/";
+const MAX_HISTORY: usize = 15;
+const WHEEL_STEP: f32 = 60.0;
+
+enum WorkerMsg {
+    Stage {
+        page_id: u64,
+        page: web::Page,
+        url: String,
+    },
+    Done {
+        page_id: u64,
+        result: Result<(web::Page, String), String>,
+    },
+}
+
+struct PageView {
+    page_title: String,
+    tree: Tree,
+}
+
+#[derive(Clone)]
+struct TabState {
+    url: String,
+    history: Vec<String>,
+    hist_index: usize,
+    title: String,
+    scroll_y: f32,
+}
+
+impl TabState {
+    fn fresh() -> Self {
+        Self {
+            url: chrome::HOME_URL.to_owned(),
+            history: vec![chrome::HOME_URL.to_owned()],
+            hist_index: 0,
+            title: String::new(),
+            scroll_y: 0.0,
+        }
+    }
+}
+
+struct Browser {
+    jar: PathBuf,
+    fonts: FontBook,
+    history: Vec<String>,
+    hist_index: usize,
+    current_url: String,
+    page_bg: Option<u32>,
+    page_id: u64,
+    latest_id: Arc<AtomicU64>,
+    view: Option<PageView>,
+    images: HashMap<String, image::RgbaImage>,
+    image_dims: HashMap<String, (u32, u32)>,
+    pending_images: HashSet<String>,
+    pixmap_cache: HashMap<String, Pixmap>,
+    frags: Vec<Fragment>,
+    root: usize,
+    links: Vec<LinkRect>,
+    content_height: f32,
+    scroll_y: f32,
+    loading: bool,
+    error: Option<String>,
+    layout_dirty: bool,
+    paint_dirty: bool,
+    win_size: (u32, u32),
+    req_tx: mpsc::Sender<(u64, String, (f32, f32))>,
+    img_tx: mpsc::Sender<android::ImageLoaded>,
+    menu: chrome::MenuUi,
+    mouse: (f32, f32),
+    tabs: Vec<TabState>,
+    current_tab: usize,
+    restore_scroll: Option<f32>,
+    addr: chrome::AddressUi,
+    mouse_down: bool,
+    maximized: bool,
+    quit_requested: bool,
+}
+
+fn link_at(links: &[LinkRect], x: f32, y: f32) -> Option<String> {
+    for (lx, ly, rx, by, url) in links.iter().rev() {
+        if x >= *lx && x <= *rx && y >= *ly && y <= *by {
+            return Some(url.clone());
+        }
+    }
+    None
+}
+
+fn prepare_jar() -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "asteroid-desktop-cookies-{}.txt",
+        std::process::id()
+    ));
+    if !path.exists() {
+        let _ = fs::write(&path, "# Netscape HTTP Cookie File\n");
+    }
+    path
+}
+
+fn spawn_worker(
+    jar: PathBuf,
+    latest_id: Arc<AtomicU64>,
+    stage_tx: mpsc::Sender<WorkerMsg>,
+) -> mpsc::Sender<(u64, String, (f32, f32))> {
+    let (req_tx, req_rx) = mpsc::channel::<(u64, String, (f32, f32))>();
+    std::thread::Builder::new()
+        .name("asteroid-loader".into())
+        .spawn(move || {
+            while let Ok((req_id, url, vp)) = req_rx.recv() {
+                if latest_id.load(Ordering::Relaxed) != req_id {
+                    continue;
+                }
+                let latest_c = Arc::clone(&latest_id);
+                let tx_c = stage_tx.clone();
+                let res = android::load(&url, &jar, vp, |page, final_url| {
+                    if latest_c.load(Ordering::Relaxed) == req_id {
+                        let _ = tx_c.send(WorkerMsg::Stage {
+                            page_id: req_id,
+                            page: page.clone(),
+                            url: final_url.to_owned(),
+                        });
+                    }
+                });
+                if latest_id.load(Ordering::Relaxed) != req_id {
+                    continue;
+                }
+                if stage_tx
+                    .send(WorkerMsg::Done {
+                        page_id: req_id,
+                        result: res,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .expect("spawn loader thread");
+    req_tx
+}
+
+impl Browser {
+    fn new(
+        jar: PathBuf,
+        fonts: FontBook,
+        latest_id: Arc<AtomicU64>,
+        req_tx: mpsc::Sender<(u64, String, (f32, f32))>,
+        img_tx: mpsc::Sender<android::ImageLoaded>,
+        size: (u32, u32),
+    ) -> Self {
+        Self {
+            jar,
+            fonts,
+            history: Vec::new(),
+            hist_index: 0,
+            current_url: String::new(),
+            page_bg: None,
+            page_id: 0,
+            latest_id,
+            view: None,
+            images: HashMap::new(),
+            image_dims: HashMap::new(),
+            pending_images: HashSet::new(),
+            pixmap_cache: HashMap::new(),
+            frags: Vec::new(),
+            root: 0,
+            links: Vec::new(),
+            content_height: 0.0,
+            scroll_y: 0.0,
+            loading: false,
+            error: None,
+            layout_dirty: true,
+            paint_dirty: true,
+            win_size: size,
+            req_tx,
+            img_tx,
+            menu: chrome::MenuUi::new(),
+            mouse: (-100.0, -100.0),
+            tabs: vec![TabState::fresh()],
+            current_tab: 0,
+            restore_scroll: None,
+            addr: chrome::AddressUi::new(),
+            mouse_down: false,
+            maximized: false,
+            quit_requested: false,
+        }
+    }
+
+    fn max_scroll(&self) -> f32 {
+        (self.content_height - self.win_size.1 as f32).max(0.0)
+    }
+
+    fn live_title(&self) -> String {
+        match &self.view {
+            Some(v) if !v.page_title.trim().is_empty() => v.page_title.trim().to_owned(),
+            _ if !self.current_url.is_empty() => self.current_url.clone(),
+            _ => "Toby nav".to_owned(),
+        }
+    }
+
+    fn remember_tab(&mut self) {
+        if self.current_url.is_empty() {
+            return;
+        }
+        let title = self.live_title();
+        if let Some(t) = self.tabs.get_mut(self.current_tab) {
+            t.url = self.current_url.clone();
+            t.history = self.history.clone();
+            t.hist_index = self.hist_index;
+            t.scroll_y = self.scroll_y;
+            t.title = title;
+        }
+    }
+
+    /// Mirrors `switchTab` in `WebActivity.java`: closes menu, restores the
+    /// tab history and URL (or opens `about:inicio` for a brand new tab).
+    /// Caller must invoke `remember_tab` beforehand if the outgoing tab is kept.
+    fn switch_tab(&mut self, index: usize, win: Option<&Window>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.menu.close();
+        self.current_tab = index;
+        let tab = self.tabs[index].clone();
+        if tab.history.is_empty() || tab.url.is_empty() {
+            self.history.clear();
+            self.hist_index = 0;
+            self.restore_scroll = Some(0.0);
+            self.navigate(chrome::HOME_URL, true, win);
+        } else {
+            self.history = tab.history;
+            self.hist_index = tab.hist_index.min(self.history.len() - 1);
+            self.restore_scroll = Some(tab.scroll_y);
+            self.navigate(&tab.url, false, win);
+        }
+    }
+
+    fn new_tab(&mut self, win: Option<&Window>) {
+        self.remember_tab();
+        self.tabs.push(TabState {
+            url: String::new(),
+            history: Vec::new(),
+            ..TabState::fresh()
+        });
+        let last = self.tabs.len() - 1;
+        self.switch_tab(last, win);
+    }
+
+    fn select_tab(&mut self, index: usize, win: Option<&Window>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if index == self.current_tab {
+            self.menu.close();
+        } else {
+            self.remember_tab();
+            self.switch_tab(index, win);
+        }
+    }
+
+    /// Mirrors the `×` listener of `showTabs` in `WebActivity.java` (drawer list:
+    /// closing a background tab opens the tabs list).
+    fn close_tab(&mut self, index: usize, win: Option<&Window>) {
+        self.close_tab_inner(index, win, true);
+    }
+
+    /// `×` of a top-bar tab pill: never opens the drawer's tabs list when
+    /// closing a background tab.
+    fn close_tab_from_bar(&mut self, index: usize, win: Option<&Window>) {
+        self.close_tab_inner(index, win, false);
+    }
+
+    fn close_tab_inner(&mut self, index: usize, win: Option<&Window>, open_list: bool) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if index != self.current_tab {
+            self.remember_tab();
+        }
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.tabs.push(TabState {
+                url: String::new(),
+                history: Vec::new(),
+                ..TabState::fresh()
+            });
+        }
+        if index == self.current_tab {
+            let target = index.min(self.tabs.len() - 1);
+            self.switch_tab(target, win);
+        } else {
+            if index < self.current_tab {
+                self.current_tab -= 1;
+            }
+            if open_list {
+                self.menu.tabs_view = true;
+            }
+            self.menu.dirty = true;
+        }
+        self.paint_dirty = true;
+    }
+
+    fn tab_labels(&self) -> Vec<(String, bool)> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let active = i == self.current_tab;
+                let label = if active {
+                    self.live_title()
+                } else if t.title.trim().is_empty() {
+                    if t.url.is_empty() {
+                        chrome::HOME_URL.to_owned()
+                    } else {
+                        t.url.clone()
+                    }
+                } else {
+                    t.title.clone()
+                };
+                (label, active)
+            })
+            .collect()
+    }
+
+    fn menu_action_at(&self, x: f32, y: f32) -> MenuAction {
+        chrome::action_at(
+            x,
+            y,
+            self.win_size.0 as f32,
+            self.win_size.1 as f32,
+            self.menu.progress,
+            self.menu.open,
+            self.menu.tabs_view,
+            self.tabs.len(),
+        )
+    }
+
+    fn handle_menu_action(&mut self, action: MenuAction, x: f32, y: f32, win: Option<&Window>) {
+        match action {
+            MenuAction::PassToPage => {
+                if self.addr.focused {
+                    self.addr.unfocus();
+                    self.paint_dirty = true;
+                }
+                if let Some(href) = link_at(&self.links, x, y) {
+                    self.navigate(&href, true, win);
+                }
+            }
+            MenuAction::Swallow => {}
+            MenuAction::ToggleButton => {
+                // WebActivity.setMenu: `if (open) stopEditing();`
+                if !self.menu.open {
+                    self.addr.unfocus();
+                }
+                self.menu.toggle();
+            }
+            // Focus/caret placement happens on MouseDown (`handle_mouse_down`)
+            // so click-and-drag selection works like a real text field.
+            MenuAction::Address => {}
+            MenuAction::Dismiss => self.menu.close(),
+            MenuAction::Home => {
+                self.menu.close();
+                self.navigate(chrome::HOME_URL, true, win);
+            }
+            MenuAction::Settings => {
+                self.menu.close();
+                self.navigate(chrome::SETTINGS_URL, true, win);
+            }
+            MenuAction::NewTab => self.new_tab(win),
+            MenuAction::ShowTabs => self.menu.toggle_tabs_view(),
+            MenuAction::CloseTabsView => self.menu.hide_tabs_view(),
+            MenuAction::SelectTab(i) => self.select_tab(i, win),
+            MenuAction::CloseTab(i) => self.close_tab(i, win),
+            MenuAction::TabBarSelect(i) => self.select_tab(i, win),
+            MenuAction::TabBarClose(i) => self.close_tab_from_bar(i, win),
+            MenuAction::TabBarNewTab => self.new_tab(win),
+            MenuAction::WinMinimize => {
+                if let Some(w) = win {
+                    w.minimize();
+                }
+            }
+            MenuAction::WinMaximizeRestore => {
+                if let Some(w) = win {
+                    w.toggle_maximize();
+                    self.maximized = w.is_maximized();
+                    self.paint_dirty = true;
+                }
+            }
+            MenuAction::WinClose => {
+                self.quit_requested = true;
+            }
+            MenuAction::DragWindow => {}
+        }
+    }
+
+    fn scroll_by(&mut self, delta: f32) {
+        let next = (self.scroll_y + delta).clamp(0.0, self.max_scroll());
+        if (next - self.scroll_y).abs() > 0.01 {
+            self.scroll_y = next;
+            self.paint_dirty = true;
+        }
+    }
+
+    fn navigate(&mut self, target: &str, push_history: bool, win: Option<&Window>) {
+        let target = target.trim();
+        if target.is_empty() {
+            return;
+        }
+        let resolved = if chrome::is_local_about(target)
+            || target.starts_with("data:")
+            || target.starts_with("about:")
+            || target.contains("://")
+        {
+            target.to_owned()
+        } else {
+            web::resolve_url(&self.current_url, target)
+        };
+        if !resolved.starts_with("data:")
+            && !chrome::is_local_about(&resolved)
+            && !android::valid(&resolved)
+        {
+            self.error = Some(format!("Direccion no admitida: {resolved}"));
+            self.paint_dirty = true;
+            return;
+        }
+
+        if push_history {
+            if self.hist_index + 1 < self.history.len() {
+                self.history.truncate(self.hist_index + 1);
+            }
+            if self.history.last().map(|s| s.as_str()) != Some(resolved.as_str()) {
+                self.history.push(resolved.clone());
+                if self.history.len() > MAX_HISTORY {
+                    self.history.remove(0);
+                }
+            }
+            self.hist_index = self.history.len().saturating_sub(1);
+        }
+
+        // WebActivity.load(): `stopEditing(); address.setText(HOME.equals(url) ? "" : url);`
+        self.addr.unfocus();
+        self.addr.set_url_display(&resolved);
+        self.current_url = resolved.clone();
+        self.page_id = self.page_id.wrapping_add(1).max(1);
+        self.latest_id.store(self.page_id, Ordering::Relaxed);
+        self.loading = true;
+        self.error = None;
+        self.images.clear();
+        self.image_dims.clear();
+        self.pending_images.clear();
+        self.pixmap_cache.clear();
+        self.links.clear();
+        self.scroll_y = 0.0;
+        self.content_height = 0.0;
+        if let Some(w) = win {
+            w.set_title(&format!("Cargando {resolved} — ASTEROID"));
+        }
+        let vp = (self.win_size.0 as f32, self.win_size.1 as f32);
+        let _ = self.req_tx.send((self.page_id, resolved, vp));
+    }
+
+    fn go_back(&mut self, win: Option<&Window>) {
+        if self.hist_index > 0 {
+            self.hist_index -= 1;
+            let url = self.history[self.hist_index].clone();
+            self.navigate(&url, false, win);
+        }
+    }
+
+    fn reload(&mut self, win: Option<&Window>) {
+        let url = self.current_url.clone();
+        self.navigate(&url, false, win);
+    }
+
+    fn update_title(&self, win: Option<&Window>) {
+        let title = match &self.view {
+            Some(v) if !v.page_title.trim().is_empty() => {
+                format!("{} — ASTEROID", v.page_title.trim())
+            }
+            _ => format!("{} — ASTEROID", self.current_url),
+        };
+        let title = if self.loading {
+            format!("{title} (cargando)")
+        } else {
+            title
+        };
+        if let Some(w) = win {
+            w.set_title(&title);
+        }
+    }
+
+    fn apply_page(&mut self, page: &web::Page, url: &str) {
+        let tree = Tree::from_visuals(&page.visuals, url);
+        let candidates = tree.image_candidates();
+        let mut to_fetch = Vec::new();
+        for key in candidates {
+            if !self.images.contains_key(&key) && self.pending_images.insert(key.clone()) {
+                to_fetch.push(key);
+            }
+        }
+        if !to_fetch.is_empty() {
+            android::fetch_images_async(
+                to_fetch,
+                url.to_owned(),
+                Some(self.jar.clone()),
+                self.page_id,
+                self.img_tx.clone(),
+            );
+        }
+        self.page_bg = page.background;
+        self.view = Some(PageView {
+            page_title: page.title.clone(),
+            tree,
+        });
+        self.layout_dirty = true;
+        self.paint_dirty = true;
+    }
+
+    fn handle_worker(&mut self, msg: WorkerMsg, win: &Window) {
+        match msg {
+            WorkerMsg::Stage {
+                page_id,
+                page,
+                url,
+            } => {
+                if page_id != self.page_id {
+                    return;
+                }
+                self.apply_page(&page, &url);
+                self.update_title(Some(win));
+            }
+            WorkerMsg::Done { page_id, result } => {
+                if page_id != self.page_id {
+                    return;
+                }
+                self.loading = false;
+                match result {
+                    Ok((page, final_url)) => {
+                        self.current_url = final_url.clone();
+                        if let Some(slot) = self.history.get_mut(self.hist_index) {
+                            *slot = final_url.clone();
+                        }
+                        // WebActivity.java line 610: only update if field is not focused.
+                        self.sync_address_loaded(&final_url);
+                        self.apply_page(&page, &final_url);
+                    }
+                    Err(err) => {
+                        if self.view.is_none() {
+                            self.error = Some(err);
+                        }
+                    }
+                }
+                self.update_title(Some(win));
+                self.paint_dirty = true;
+            }
+        }
+    }
+
+    fn handle_image(&mut self, msg: android::ImageLoaded) {
+        if msg.page_id != self.page_id {
+            return;
+        }
+        self.pending_images.remove(&msg.key);
+        let dims = (msg.image.width(), msg.image.height());
+        if dims.0 > 0 && dims.1 > 0 {
+            if self.image_dims.get(&msg.key).copied() != Some(dims) {
+                self.image_dims.insert(msg.key.clone(), dims);
+                self.layout_dirty = true;
+            }
+            self.images.insert(msg.key, msg.image);
+            self.paint_dirty = true;
+        }
+    }
+
+    fn sync_address_loaded(&mut self, url: &str) {
+        if !self.addr.focused {
+            self.addr.set_url_display(url);
+            self.paint_dirty = true;
+        }
+    }
+
+    fn cursor_shape_at(&self, x: f32, y: f32) -> CursorShape {
+        let act = self.menu_action_at(x, y);
+        if act == MenuAction::Address {
+            return CursorShape::IBeam;
+        }
+        if chrome::is_pointer_action(&act)
+            || (act == MenuAction::PassToPage
+                && !self.menu.is_active()
+                && link_at(&self.links, x, y).is_some())
+        {
+            return CursorShape::Hand;
+        }
+        CursorShape::Arrow
+    }
+
+    fn submit_address(&mut self, win: Option<&Window>) {
+        if let Some(target) = chrome::address_submit_target(&self.addr.text) {
+            self.addr.unfocus();
+            self.menu.close();
+            self.navigate(&target, true, win);
+        }
+    }
+
+    fn handle_mouse_down(&mut self, x: f32, y: f32) {
+        self.mouse = (x, y);
+        self.mouse_down = true;
+        let w = self.win_size.0 as f32;
+        if !self.menu.is_active() && chrome::in_address(x, y, self.menu.progress, w) {
+            if !self.addr.focused {
+                self.addr.focus_select_all();
+            } else {
+                self.addr
+                    .click_to_caret(&self.fonts, x, w, self.menu.progress, false);
+            }
+            self.paint_dirty = true;
+        } else if self.addr.focused {
+            self.addr.unfocus();
+            self.paint_dirty = true;
+        }
+    }
+
+    fn handle_mouse_move(&mut self, x: f32, y: f32) {
+        self.mouse = (x, y);
+        if self.addr.dragging && self.mouse_down && self.addr.focused {
+            self.addr.caret = self
+                .addr
+                .byte_index_at(&self.fonts, x, self.win_size.0 as f32, self.menu.progress);
+            self.addr.reset_blink();
+            self.paint_dirty = true;
+        }
+    }
+
+    fn handle_mouse_up(&mut self, x: f32, y: f32, win: Option<&Window>) {
+        self.mouse = (x, y);
+        self.mouse_down = false;
+        self.addr.dragging = false;
+        let action = self.menu_action_at(x, y);
+        self.handle_menu_action(action, x, y, win);
+        self.paint_dirty = true;
+    }
+
+    fn handle_address_key(
+        &mut self,
+        key: Key,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: Option<&Window>,
+    ) {
+        match key {
+            Key::Escape => {
+                let url = self.current_url.clone();
+                self.addr.set_url_display(&url);
+                self.addr.unfocus();
+            }
+            Key::Return => self.submit_address(win),
+            Key::Backspace => {
+                self.addr.backspace(ctrl);
+            }
+            Key::Delete => {
+                self.addr.delete_forward(ctrl);
+            }
+            Key::Left => self.addr.move_left(shift),
+            Key::Right => self.addr.move_right(shift),
+            Key::Home => self.addr.move_home(shift),
+            Key::End => self.addr.move_end(shift),
+            Key::Space => {
+                self.addr.insert_char(' ');
+            }
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Tab => {}
+            Key::F5 => self.reload(win),
+            Key::Char(c) if ctrl => match c.to_ascii_lowercase() {
+                'a' => self.addr.select_all(),
+                'c' => {
+                    if let (Some(s), Some(w)) = (self.addr.selected_text(), win) {
+                        w.set_clipboard(&s);
+                    }
+                }
+                'x' => {
+                    if let Some(s) = self.addr.selected_text() {
+                        self.addr.delete_selection();
+                        self.addr.reset_blink();
+                        if let Some(w) = win {
+                            w.set_clipboard(&s);
+                        }
+                    }
+                }
+                'v' => {
+                    if let Some(w) = win {
+                        if let Some(s) = w.get_clipboard() {
+                            self.addr.insert_str(&s);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Key::Char(_) if alt => {}
+            Key::Char(c) => {
+                self.addr.insert_char(c);
+            }
+        }
+        self.paint_dirty = true;
+    }
+
+    fn render_frame(&mut self) -> Canvas {
+        self.menu.tick();
+        if !self.menu.animating() {
+            self.menu.dirty = false;
+        }
+        self.addr.tick_caret();
+
+        let (w, h) = self.win_size;
+        let page_canvas = if self.view.is_some() {
+            if self.layout_dirty {
+                if let Some(view) = &self.view {
+                    let (frags, root, _) = compute_layout(
+                        &view.tree,
+                        &self.fonts,
+                        &self.image_dims,
+                        (w as f32, h as f32),
+                    );
+                    self.frags = frags;
+                    self.root = root;
+                }
+                self.layout_dirty = false;
+            }
+            if let Some(view) = &self.view {
+                if let Some(sy) = self.restore_scroll.take() {
+                    self.scroll_y = sy;
+                }
+                let mut rendered = paint_page(
+                    &view.tree,
+                    &self.frags,
+                    self.root,
+                    &self.fonts,
+                    &self.images,
+                    &mut self.pixmap_cache,
+                    (w, h),
+                    self.page_bg,
+                    self.scroll_y,
+                    chrome::TOP_PAD,
+                );
+                self.content_height = rendered
+                    .content_height
+                    .max(view_height(&self.frags, self.root) + chrome::TOP_PAD)
+                    + chrome::BOTTOM_PAD;
+                let clamped = self.scroll_y.clamp(0.0, self.max_scroll());
+                if (clamped - self.scroll_y).abs() > 0.01 {
+                    self.scroll_y = clamped;
+                    rendered = paint_page(
+                        &view.tree,
+                        &self.frags,
+                        self.root,
+                        &self.fonts,
+                        &self.images,
+                        &mut self.pixmap_cache,
+                        (w, h),
+                        self.page_bg,
+                        self.scroll_y,
+                        chrome::TOP_PAD,
+                    );
+                }
+                self.links = rendered.links;
+                Some(rendered.canvas)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let page = match page_canvas {
+            Some(c) => c,
+            None => {
+                // Status / error screen painted with our own fonts (no OS widgets).
+                let bg = self.page_bg.unwrap_or(0xffff_ffff);
+                let mut canvas = Canvas::new(w, h, bg);
+                let key = FontBook::key_for_status();
+                let mut lines = Vec::new();
+                if self.loading {
+                    lines.push(format!("Cargando {}", self.current_url));
+                } else if let Some(err) = &self.error {
+                    lines.push("No se pudo cargar la pagina".to_owned());
+                    lines.push(self.current_url.clone());
+                    lines.push(err.clone());
+                } else {
+                    lines.push("ASTEROID".to_owned());
+                }
+                let max_w = (w as f32 - 80.0).max(80.0);
+                let mut y = chrome::TOP_PAD + 20.0;
+                let lh = 28.0f32;
+                for line in lines {
+                    let mut cur = String::new();
+                    for word in line.split_whitespace() {
+                        let cand = if cur.is_empty() {
+                            word.to_owned()
+                        } else {
+                            format!("{cur} {word}")
+                        };
+                        if self.fonts.measure(key, &cand) > max_w && !cur.is_empty() {
+                            canvas.draw_text(&self.fonts, key, 0xff20_2732, &cur, 40.0, y, lh);
+                            y += lh + 6.0;
+                            cur = word.to_owned();
+                        } else {
+                            cur = cand;
+                        }
+                    }
+                    if !cur.is_empty() {
+                        canvas.draw_text(&self.fonts, key, 0xff20_2732, &cur, 40.0, y, lh);
+                        y += lh + 6.0;
+                    }
+                }
+                canvas
+            }
+        };
+
+        let ar = chrome::address_rect(w as f32, self.menu.progress);
+        self.addr
+            .ensure_caret_visible(&self.fonts, (ar.2 - 36.0).max(1.0));
+
+        self.paint_dirty = false;
+        let tabs = self.tab_labels();
+        if self.menu.progress <= 0.0 && !self.menu.open {
+            let mut out = page;
+            chrome::draw_menu_button(&mut out, 0.0, w as f32, self.mouse);
+            chrome::draw_address_pill(&mut out, &self.fonts, &self.addr, 0.0, w as f32);
+            chrome::draw_tab_bar(&mut out, &self.fonts, w as f32, &tabs, self.maximized, self.mouse);
+            return out;
+        }
+        chrome::compose_frame(
+            &page,
+            &self.fonts,
+            &self.addr,
+            self.menu.progress,
+            self.menu.open,
+            self.menu.tabs_view,
+            &tabs,
+            self.maximized,
+            self.mouse,
+        )
+    }
+}
+
+fn view_height(frags: &[Fragment], root: usize) -> f32 {
+    frags.get(root).map(|f| f.h).unwrap_or(0.0)
+}
+
+trait StatusFont {
+    fn key_for_status() -> fonts::FontKey;
+}
+
+impl StatusFont for FontBook {
+    fn key_for_status() -> fonts::FontKey {
+        fonts::FontKey::new(18.0, false, false, false)
+    }
+}
+
+struct Cli {
+    screenshot: Option<PathBuf>,
+    size: (u32, u32),
+    wait_ms: u64,
+    self_test: bool,
+    url: String,
+}
+
+fn parse_cli() -> Result<Cli, String> {
+    let mut cli = Cli {
+        screenshot: None,
+        size: (1120, 760),
+        wait_ms: 3500,
+        self_test: false,
+        url: DEFAULT_URL.to_owned(),
+    };
+    let mut args = std::env::args().skip(1).peekable();
+    let mut url_set = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--screenshot" => {
+                let p = args.next().ok_or("--screenshot requiere una ruta PNG")?;
+                cli.screenshot = Some(PathBuf::from(p));
+            }
+            "--size" => {
+                let s = args.next().ok_or("--size requiere WxH")?;
+                cli.size = parse_size(&s)?;
+            }
+            "--wait" => {
+                let w = args.next().ok_or("--wait requiere milisegundos")?;
+                cli.wait_ms = w.parse::<u64>().map_err(|_| "--wait invalido")?;
+            }
+            "--self-test" => cli.self_test = true,
+            "-h" | "--help" => {
+                println!(
+                    "asteroid-desktop [URL]\n  --screenshot out.png [--size WxH] [--wait MS] [URL]\n  --self-test"
+                );
+                std::process::exit(0);
+            }
+            other => {
+                if other.starts_with("--") {
+                    return Err(format!("Opcion desconocida: {other}"));
+                }
+                if url_set {
+                    return Err(format!("Argumento extra inesperado: {other}"));
+                }
+                cli.url = other.to_owned();
+                url_set = true;
+            }
+        }
+    }
+    Ok(cli)
+}
+
+fn parse_size(s: &str) -> Result<(u32, u32), String> {
+    let (w, h) = s.split_once(['x', 'X']).ok_or("--size debe ser WxH")?;
+    let w = w.parse::<u32>().map_err(|_| "ancho invalido")?;
+    let h = h.parse::<u32>().map_err(|_| "alto invalido")?;
+    if w < 64 || h < 64 || w > 8192 || h > 8192 {
+        return Err("tamano fuera de rango (64..8192)".into());
+    }
+    Ok((w, h))
+}
+
+fn run_headless_screenshot(
+    url: &str,
+    out: &Path,
+    size: (u32, u32),
+    wait_ms: u64,
+) -> Result<(), String> {
+    let jar = prepare_jar();
+    let fonts = FontBook::new();
+    let vp = (size.0 as f32, size.1 as f32);
+    let (page, final_url) = android::load(url, &jar, vp, |_, _| {})?;
+    let tree = Tree::from_visuals(&page.visuals, &final_url);
+    let candidates = tree.image_candidates();
+    let expected = candidates.len().min(10);
+    let mut images: HashMap<String, image::RgbaImage> = HashMap::new();
+    let mut image_dims: HashMap<String, (u32, u32)> = HashMap::new();
+
+    if !candidates.is_empty() {
+        let (tx, rx) = mpsc::channel();
+        android::fetch_images_async(
+            candidates,
+            final_url.clone(),
+            Some(jar.clone()),
+            1,
+            tx,
+        );
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        while images.len() < expected {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match rx.recv_timeout(deadline - now) {
+                Ok(loaded) => {
+                    let dims = (loaded.image.width(), loaded.image.height());
+                    if dims.0 > 0 && dims.1 > 0 {
+                        image_dims.insert(loaded.key.clone(), dims);
+                        images.insert(loaded.key, loaded.image);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    let mut pixmap_cache = HashMap::new();
+    let (frags, root, _) = compute_layout(&tree, &fonts, &image_dims, vp);
+    let rendered = paint_page(
+        &tree,
+        &frags,
+        root,
+        &fonts,
+        &images,
+        &mut pixmap_cache,
+        size,
+        page.background,
+        0.0,
+        chrome::TOP_PAD,
+    );
+    let mut addr = chrome::AddressUi::new();
+    addr.set_url_display(&final_url);
+    let composed = chrome::compose_frame(
+        &rendered.canvas,
+        &fonts,
+        &addr,
+        0.0,
+        false,
+        false,
+        &[(page.title.clone(), true)],
+        false,
+        (-100.0, -100.0),
+    );
+    composed.save_png(out)?;
+    let _ = fs::remove_file(&jar);
+    println!(
+        "Screenshot guardado en {} ({}x{}, {} imagenes, titulo: {})",
+        out.display(),
+        size.0,
+        size.1,
+        images.len(),
+        page.title
+    );
+    Ok(())
+}
+
+fn run_self_test() -> Result<(), String> {
+    assert!(android::valid("https://example.com/a?b=1"));
+    assert!(!android::valid("javascript:alert(1)"));
+    assert!(!android::valid("https://user@example.com/"));
+
+    let html = concat!(
+        "<!doctype html><html><head><title>Prueba ÁÉ</title>",
+        "<style>",
+        ".row{display:flex;flex-direction:row;gap:10px}",
+        ".grow{flex:1;background:#e8f0fe;padding:8px;border:1px solid #90caf9}",
+        ".box{width:50%;margin:4px auto;float:left}",
+        ".abs{position:absolute;right:10px;top:20px}",
+        "</style></head><body style='margin:8px'>",
+        "<h1>Encabezado ñandú 日本語</h1>",
+        "<div class='row'><div class='grow'>Uno dos tres</div>",
+        "<div class='grow'>Cuatro cinco seis</div></div>",
+        "<p><a href='/ruta'>Enlace relativo</a> y texto con ",
+        "supercalifragilisticoespialidosounapalabralarguissimaparacortar</p>",
+        "<form><input type='text' placeholder='Escribe aqui' value=''>",
+        "<input type='password' value='secreto'><button type='submit'>Enviar</button>",
+        "<select><option value='a'>Primero</option><option value='b' selected>Segundo</option></select>",
+        "<textarea placeholder='mensaje'></textarea></form>",
+        "<svg viewBox='0 0 24 24' width='48' height='48'><path fill='#e53935' d='M12 2L2 22h20z'/></svg>",
+        "<div class='box'>Flotante</div><div class='abs'>Abs</div>",
+        "</body></html>"
+    );
+    let base = "https://example.com/dir/index.html";
+    let page = web::render_viewport(html, base, 1.0, false, (900.0, 700.0));
+    assert_eq!(page.title, "Prueba ÁÉ");
+    let tree = Tree::from_visuals(&page.visuals, base);
+    let fonts = FontBook::new();
+    let dims = HashMap::new();
+    let mut cache = HashMap::new();
+
+    assert!(chrome::local_about_html(chrome::HOME_URL).is_some());
+    assert!(chrome::local_about_html(chrome::SETTINGS_URL).is_some());
+    assert!(chrome::local_about_html("about:otro").is_none());
+
+    let (frags1, root1, _) = compute_layout(&tree, &fonts, &dims, (900.0, 700.0));
+    let r1 = paint_page(
+        &tree,
+        &frags1,
+        root1,
+        &fonts,
+        &HashMap::new(),
+        &mut cache,
+        (900, 700),
+        page.background,
+        0.0,
+        chrome::TOP_PAD,
+    );
+    assert!(r1.content_height > 100.0, "content height too small");
+    assert!(!r1.links.is_empty(), "expected clickable links");
+
+    let fb_a = r1.canvas.to_framebuffer();
+    let r1b = paint_page(
+        &tree,
+        &frags1,
+        root1,
+        &fonts,
+        &HashMap::new(),
+        &mut HashMap::new(),
+        (900, 700),
+        page.background,
+        0.0,
+        chrome::TOP_PAD,
+    );
+    assert_eq!(fb_a, r1b.canvas.to_framebuffer(), "non deterministic frame");
+
+    let (frags2, root2, _) = compute_layout(&tree, &fonts, &dims, (480.0, 700.0));
+    let r2 = paint_page(
+        &tree,
+        &frags2,
+        root2,
+        &fonts,
+        &HashMap::new(),
+        &mut cache,
+        (480, 700),
+        page.background,
+        40.0,
+        chrome::TOP_PAD,
+    );
+    assert!(r2.content_height > 0.0);
+
+    for f in &frags2 {
+        assert!(f.w.is_finite() && f.h.is_finite() && f.x.is_finite() && f.y.is_finite());
+        assert!(f.w >= 0.0 && f.h >= 0.0);
+    }
+
+    // Relative hrefs resolved by engine; verify at least one absolute link.
+    let has_abs = r1.links.iter().any(|l| l.4.starts_with("https://example.com/"));
+    assert!(has_abs, "expected resolved link URL");
+
+    // Hit test on a link rect center.
+    let (lx, ly, rx, by, _) = &r1.links[0];
+    let found = link_at(&r1.links, (lx + rx) * 0.5, (ly + by) * 0.5);
+    assert!(found.is_some(), "link hit test failed");
+
+    println!("--self-test OK");
+    Ok(())
+}
+
+fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
+    let jar = prepare_jar();
+    let fonts = FontBook::new();
+    let mut win = Window::new("ASTEROID", size.0, size.1)?;
+    let actual_size = win.size();
+    let actual_size = if actual_size.0 > 0 && actual_size.1 > 0 {
+        actual_size
+    } else {
+        size
+    };
+
+    let latest_id = Arc::new(AtomicU64::new(0));
+    let (stage_tx, stage_rx) = mpsc::channel::<WorkerMsg>();
+    let (img_tx, img_rx) = mpsc::channel::<android::ImageLoaded>();
+    let req_tx = spawn_worker(jar.clone(), Arc::clone(&latest_id), stage_tx);
+
+    let mut browser = Browser::new(
+        jar.clone(),
+        fonts,
+        latest_id,
+        req_tx,
+        img_tx,
+        actual_size,
+    );
+    browser.navigate(&start_url, true, Some(&win));
+
+    let mut last_drag_click: Option<(Instant, f32, f32)> = None;
+    let mut suppress_up_after_drag = false;
+    loop {
+        for event in win.poll() {
+            match event {
+                Event::Close => {
+                    break;
+                }
+                Event::Resize(w, h) => {
+                    if w > 0 && h > 0 && (w, h) != browser.win_size {
+                        browser.win_size = (w, h);
+                        browser.layout_dirty = true;
+                        browser.paint_dirty = true;
+                        browser.scroll_y = browser.scroll_y.min(browser.max_scroll());
+                    }
+                }
+                Event::MouseWheel(_, dy) => {
+                    if !browser.menu.is_active() {
+                        browser.scroll_by(-dy * WHEEL_STEP);
+                    }
+                }
+                Event::MouseMove(x, y) => {
+                    browser.handle_mouse_move(x, y);
+                    win.set_cursor(browser.cursor_shape_at(x, y));
+                    let act = browser.menu_action_at(x, y);
+                    // Repaint for hover feedback on button / tab bar / drawer controls.
+                    if browser.menu.is_active()
+                        || chrome::is_pointer_action(&act)
+                        || y < chrome::TAB_BAR_H
+                    {
+                        browser.paint_dirty = true;
+                    }
+                }
+                Event::MouseDown(x, y) => {
+                    let act = browser.menu_action_at(x, y);
+                    browser.handle_mouse_down(x, y);
+                    if act == MenuAction::DragWindow {
+                        suppress_up_after_drag = true;
+                        // Native modal move (Windows handles Aero Snap inside).
+                        // Double-click on the empty strip maximizes/restores.
+                        let now = Instant::now();
+                        let dbl = last_drag_click
+                            .map(|(t, lx, ly)| {
+                                now.duration_since(t) < Duration::from_millis(450)
+                                    && (x - lx).abs() < 8.0
+                                    && (y - ly).abs() < 8.0
+                            })
+                            .unwrap_or(false);
+                        if dbl {
+                            last_drag_click = None;
+                            win.toggle_maximize();
+                            browser.maximized = win.is_maximized();
+                        } else {
+                            last_drag_click = Some((now, x, y));
+                            win.start_drag();
+                        }
+                        browser.win_size = win.size();
+                        browser.layout_dirty = true;
+                        browser.paint_dirty = true;
+                        win.set_cursor(CursorShape::Arrow);
+                        continue;
+                    }
+                    win.set_cursor(browser.cursor_shape_at(x, y));
+                }
+                Event::MouseUp(x, y) => {
+                    if suppress_up_after_drag {
+                        suppress_up_after_drag = false;
+                        browser.handle_mouse_move(x, y);
+                        continue;
+                    }
+                    browser.handle_mouse_up(x, y, Some(&win));
+                    browser.maximized = win.is_maximized();
+                    if browser.quit_requested {
+                        break;
+                    }
+                    win.set_cursor(browser.cursor_shape_at(x, y));
+                }
+                Event::Key { key, ctrl, alt, shift } => {
+                    // Global shortcuts that stay active while editing the address.
+                    if ctrl && matches!(key, Key::Char(c) if c.eq_ignore_ascii_case(&'q')) {
+                        break;
+                    }
+                    if ctrl && matches!(key, Key::Char(c) if c.eq_ignore_ascii_case(&'t')) {
+                        browser.new_tab(Some(&win));
+                        continue;
+                    }
+                    if ctrl && matches!(key, Key::Char(c) if c.eq_ignore_ascii_case(&'w')) {
+                        let cur = browser.current_tab;
+                        browser.close_tab_from_bar(cur, Some(&win));
+                        continue;
+                    }
+                    if ctrl && key == Key::Tab {
+                        let n = browser.tabs.len();
+                        if n > 1 {
+                            let next = if shift {
+                                (browser.current_tab + n - 1) % n
+                            } else {
+                                (browser.current_tab + 1) % n
+                            };
+                            browser.select_tab(next, Some(&win));
+                        }
+                        continue;
+                    }
+                    if ctrl && matches!(key, Key::Char(c) if c.eq_ignore_ascii_case(&'l')) {
+                        browser.menu.close();
+                        browser.addr.focus_select_all();
+                        browser.paint_dirty = true;
+                        win.set_cursor(CursorShape::IBeam);
+                        continue;
+                    }
+                    if Key::Left == key && alt {
+                        browser.go_back(Some(&win));
+                        continue;
+                    }
+                    if matches!(key, Key::F5) || (ctrl && matches!(key, Key::Char(c) if c.eq_ignore_ascii_case(&'r'))) {
+                        browser.reload(Some(&win));
+                        continue;
+                    }
+
+                    if browser.addr.focused {
+                        browser.handle_address_key(key, ctrl, alt, shift, Some(&win));
+                        continue;
+                    }
+
+                    match key {
+                        Key::Escape => {
+                            if browser.menu.tabs_view {
+                                browser.menu.hide_tabs_view();
+                            } else if browser.menu.is_active() {
+                                browser.menu.close();
+                            }
+                            browser.paint_dirty = true;
+                        }
+                        Key::PageDown if !browser.menu.is_active() => {
+                            let step = 0.85 * browser.win_size.1 as f32;
+                            browser.scroll_by(step);
+                        }
+                        Key::PageUp if !browser.menu.is_active() => {
+                            let step = -0.85 * browser.win_size.1 as f32;
+                            browser.scroll_by(step);
+                        }
+                        Key::Down if !browser.menu.is_active() => browser.scroll_by(40.0),
+                        Key::Up if !browser.menu.is_active() => browser.scroll_by(-40.0),
+                        Key::Home if !browser.menu.is_active() => browser.scroll_by(-f32::MAX / 4.0),
+                        Key::End if !browser.menu.is_active() => browser.scroll_by(f32::MAX / 4.0),
+                        Key::Space if !browser.menu.is_active() => {
+                            let step = 0.85 * browser.win_size.1 as f32;
+                            browser.scroll_by(if shift { -step } else { step });
+                        }
+                        Key::Backspace if !ctrl => browser.go_back(Some(&win)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if browser.quit_requested {
+            break;
+        }
+
+        for msg in stage_rx.try_iter() {
+            browser.handle_worker(msg, &mut win);
+        }
+        for msg in img_rx.try_iter() {
+            browser.handle_image(msg);
+        }
+
+        if browser.paint_dirty
+            || browser.layout_dirty
+            || browser.menu.dirty
+            || browser.menu.animating()
+            || browser.addr.needs_caret_tick()
+        {
+            browser.maximized = win.is_maximized();
+            let canvas = browser.render_frame();
+            let fb = canvas.to_framebuffer();
+            win.update(&fb, browser.win_size.0, browser.win_size.1);
+        }
+
+        win.wait(25);
+    }
+
+    browser.latest_id.store(0, Ordering::Relaxed);
+    let _ = fs::remove_file(&jar);
+    Ok(())
+}
+
+fn main() {
+    let cli = match parse_cli() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(2);
+        }
+    };
+    if cli.self_test {
+        if let Err(e) = run_self_test() {
+            eprintln!("Self-test fallo: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(out) = cli.screenshot {
+        if let Err(e) = run_headless_screenshot(&cli.url, &out, cli.size, cli.wait_ms) {
+            eprintln!("Screenshot fallo: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Err(e) = run_window(cli.url, cli.size) {
+        eprintln!("Error de ventana: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_html_layout_and_utf8_wrap() {
+        let uri = "data:text/html;charset=utf-8,%3Cmeta%20charset%3D%22utf-8%22%3E%3Ctitle%3ET%C3%ADtulo%3C%2Ftitle%3E%3Ca%20href%3D%22https%3A%2F%2Fexample.com%2Fx%22%3E%C3%A1%C3%A9%C3%AD%F0%9F%9A%80%E6%97%A5%E6%9C%AC%E8%AA%9E%3C%2Fa%3E";
+        let dir = std::env::temp_dir().join(format!("asteroid-test-jar-{}.txt", std::process::id()));
+        let (page, final_url) = android::load(uri, &dir, (600.0, 500.0), |_, _| {}).unwrap();
+        assert_eq!(final_url, uri);
+        assert_eq!(page.title, "Título");
+        let tree = Tree::from_visuals(&page.visuals, &final_url);
+        let fonts = FontBook::new();
+        let (frags, root, _) = compute_layout(&tree, &fonts, &HashMap::new(), (320.0, 500.0));
+        let r = paint_page(
+            &tree,
+            &frags,
+            root,
+            &fonts,
+            &HashMap::new(),
+            &mut HashMap::new(),
+            (320, 500),
+            page.background,
+            0.0,
+            chrome::TOP_PAD,
+        );
+        assert!(r.links.iter().any(|l| l.4 == "https://example.com/x"));
+        assert!(r.links.iter().all(|l| l.1 >= chrome::TOP_PAD));
+        assert!(r.content_height >= chrome::TOP_PAD);
+    }
+
+    fn test_browser() -> Browser {
+        let jar = std::env::temp_dir().join(format!(
+            "asteroid-tab-test-{}.txt",
+            std::process::id()
+        ));
+        let (req_tx, _req_rx) = mpsc::channel();
+        let (img_tx, _img_rx) = mpsc::channel();
+        Browser::new(
+            jar,
+            FontBook::new(),
+            Arc::new(AtomicU64::new(0)),
+            req_tx,
+            img_tx,
+            (1000, 700),
+        )
+    }
+
+    #[test]
+    fn local_about_loads_without_network() {
+        let dir = std::env::temp_dir().join(format!("asteroid-about-jar-{}.txt", std::process::id()));
+        let (page, final_url) =
+            android::load(chrome::HOME_URL, &dir, (800.0, 600.0), |_, _| {}).unwrap();
+        assert_eq!(final_url, chrome::HOME_URL);
+        assert_eq!(page.title, "Toby nav");
+        let has_wiki = page.visuals.iter().any(
+            |v| matches!(v, web::Visual::Box { url, .. } if url.starts_with("https://es.wikipedia.org")),
+        );
+        assert!(has_wiki, "inicio.html Wikipedia link missing in visuals");
+
+        let (settings, _) =
+            android::load(chrome::SETTINGS_URL, &dir, (800.0, 600.0), |_, _| {}).unwrap();
+        assert_eq!(settings.title, "Ajustes");
+    }
+
+    #[test]
+    fn tabs_switch_new_and_close_like_android() {
+        let mut b = test_browser();
+        b.navigate("https://example.com/", true, None);
+        b.current_url = "https://example.com/".to_owned();
+        b.history = vec!["https://example.com/".to_owned()];
+        b.hist_index = 0;
+        b.view = Some(PageView {
+            page_title: "Example".to_owned(),
+            tree: Tree::from_visuals(&[], "https://example.com/"),
+        });
+        b.scroll_y = 42.0;
+
+        // Nueva pestaña opens about:inicio and switches active tab to index 1.
+        b.handle_menu_action(MenuAction::NewTab, 0.0, 0.0, None);
+        assert_eq!(b.tabs.len(), 2);
+        assert_eq!(b.current_tab, 1);
+        assert_eq!(b.current_url, chrome::HOME_URL);
+        assert_eq!(b.tabs[0].url, "https://example.com/");
+        assert_eq!(b.tabs[0].scroll_y, 42.0);
+        assert_eq!(b.tabs[0].title, "Example");
+
+        // Navigate tab 1 to a second page.
+        b.navigate("https://www.rust-lang.org/es/", true, None);
+        assert_eq!(b.history.len(), 2);
+        assert_eq!(b.hist_index, 1);
+
+        // Switching back to tab 0 restores its history and scroll (not tab 1's).
+        b.select_tab(0, None);
+        assert_eq!(b.current_tab, 0);
+        assert_eq!(b.current_url, "https://example.com/");
+        assert_eq!(b.history, vec!["https://example.com/".to_owned()]);
+        assert_eq!(b.restore_scroll, Some(42.0));
+        assert_eq!(b.tabs[1].url, "https://www.rust-lang.org/es/");
+
+        // Tabs list view: closing a non-active tab before current adjusts index.
+        b.new_tab(None); // opens tab index 2 (about:inicio)
+        b.select_tab(1, None); // active = 1
+        b.close_tab(0, None);
+        assert_eq!(b.tabs.len(), 2);
+        assert_eq!(b.current_tab, 0); // shifted from 1 to 0
+        assert_eq!(b.current_url, "https://www.rust-lang.org/es/"); // active tab kept its own page
+
+        // Closing the active tab switches to neighbor without polluting it.
+        b.close_tab(0, None);
+        assert_eq!(b.tabs.len(), 1);
+        assert_eq!(b.current_tab, 0);
+        assert_eq!(b.current_url, chrome::HOME_URL);
+
+        // Closing the last remaining tab replaces it with a fresh home tab.
+        b.close_tab(0, None);
+        assert_eq!(b.tabs.len(), 1);
+        assert_eq!(b.current_tab, 0);
+        assert_eq!(b.current_url, chrome::HOME_URL);
+    }
+
+    #[test]
+    fn link_hit_test_reverse_order() {
+        let links = vec![
+            (10.0, 10.0, 100.0, 30.0, "outer".to_owned()),
+            (20.0, 12.0, 50.0, 25.0, "inner".to_owned()),
+        ];
+        assert_eq!(link_at(&links, 30.0, 15.0).as_deref(), Some("inner"));
+        assert_eq!(link_at(&links, 80.0, 15.0).as_deref(), Some("outer"));
+        assert_eq!(link_at(&links, 5.0, 15.0), None);
+    }
+
+    #[test]
+    fn address_pill_focus_submit_and_menu_layering() {
+        let mut b = test_browser();
+        let (req_tx, req_rx) = mpsc::channel::<(u64, String, (f32, f32))>();
+        b.req_tx = req_tx;
+        b.addr.set_url_display("https://example.com/start");
+        b.history = vec![
+            "https://example.com/".to_owned(),
+            "https://example.com/start".to_owned(),
+        ];
+        b.hist_index = 1;
+        b.current_url = "https://example.com/start".to_owned();
+
+        // Cursor shapes: I-beam on pill, hand on circular menu button, arrow on page.
+        assert_eq!(b.cursor_shape_at(300.0, 77.0), CursorShape::IBeam);
+        assert_eq!(b.cursor_shape_at(40.0, 77.0), CursorShape::Hand);
+        assert_eq!(b.cursor_shape_at(400.0, 400.0), CursorShape::Arrow);
+
+        // First click focuses and selects all (Android setSelectAllOnFocus(true)).
+        b.handle_mouse_down(300.0, 77.0);
+        b.handle_mouse_up(300.0, 77.0, None);
+        assert!(b.addr.focused);
+        assert_eq!(b.addr.selected_text().as_deref(), Some("https://example.com/start"));
+
+        // Typing replaces the selected URL instead of appending to it.
+        b.handle_address_key(Key::Char('w'), false, false, false, None);
+        assert_eq!(b.addr.text, "w");
+        for ch in "ikipedia.org".chars() {
+            b.handle_address_key(Key::Char(ch), false, false, false, None);
+        }
+        assert_eq!(b.addr.text, "wikipedia.org");
+
+        // Enter submits `https://wikipedia.org` to the worker, unfocuses and closes menu.
+        b.handle_address_key(Key::Return, false, false, false, None);
+        let (_, url, _) = req_rx.try_recv().expect("navigation request sent");
+        assert_eq!(url, "https://wikipedia.org");
+        assert!(!b.addr.focused);
+        assert_eq!(b.addr.text, "https://wikipedia.org");
+
+        // Worker `Done` updates pill when unfocused, never while focused.
+        b.current_url = "https://es.wikipedia.org/wiki/Rust".to_owned();
+        b.sync_address_loaded("https://es.wikipedia.org/wiki/Rust");
+        assert_eq!(b.addr.text, "https://es.wikipedia.org/wiki/Rust");
+        b.handle_mouse_down(200.0, 77.0);
+        b.handle_mouse_up(200.0, 77.0, None);
+        assert!(b.addr.focused);
+        // Simulate `Done` of a redirect: current_url advances, field untouched while focused.
+        b.current_url = "https://redirected.example/".to_owned();
+        b.sync_address_loaded("https://redirected.example/");
+        assert_eq!(b.addr.text, "https://es.wikipedia.org/wiki/Rust");
+
+        // Escape restores current URL and unfocuses; Backspace while focused edits, never goes back.
+        b.handle_address_key(Key::Char('Z'), false, false, false, None);
+        b.handle_address_key(Key::Escape, false, false, false, None);
+        assert!(!b.addr.focused);
+        assert_eq!(b.addr.text, "https://redirected.example/");
+        b.history.push("https://redirected.example/".to_owned());
+        b.hist_index = b.history.len() - 1;
+        let idx_before = b.hist_index;
+
+        b.handle_mouse_down(200.0, 77.0);
+        b.handle_mouse_up(200.0, 77.0, None);
+        b.handle_address_key(Key::End, false, false, false, None);
+        b.handle_address_key(Key::Backspace, false, false, false, None);
+        assert_eq!(b.addr.text, "https://redirected.example");
+        assert_eq!(b.hist_index, idx_before);
+        assert!(req_rx.try_recv().is_err(), "Backspace must not navigate back");
+
+        // Opening the drawer unfocuses the pill; clicking its shifted location hits the veil.
+        b.handle_address_key(Key::Escape, false, false, false, None);
+        b.handle_mouse_down(200.0, 77.0);
+        assert!(b.addr.focused);
+        // Click on circular menu button unfocuses the pill and opens the drawer.
+        b.handle_mouse_down(40.0, 77.0);
+        assert!(!b.addr.focused, "MouseDown outside pill unfocuses it");
+        b.handle_mouse_up(40.0, 77.0, None);
+        assert!(b.menu.open, "menu button opened drawer");
+        assert!(!b.addr.focused);
+
+        b.menu.progress = 1.0;
+        let dx = chrome::content_x_offset(1.0, b.win_size.0 as f32);
+        let px = 82.0 + dx + 60.0;
+        assert_eq!(b.menu_action_at(px, 77.0), MenuAction::Dismiss);
+        assert_eq!(b.cursor_shape_at(px, 77.0), CursorShape::Arrow);
+        b.handle_mouse_down(px, 77.0);
+        assert!(!b.addr.focused, "click on scrim must not focus pill");
+        b.handle_mouse_up(px, 77.0, None);
+        assert!(!b.menu.open, "clicking scrim dismissed the menu");
+    }
+
+    #[test]
+    fn top_tab_bar_actions_switch_close_new_and_window_buttons() {
+        let mut b = test_browser();
+        b.win_size = (1120, 760);
+        // Local about pages load without network via worker channel mock? Navigate pushes to req_tx
+        // (test_browser's req_rx is dropped, navigate handles send failure gracefully).
+        b.navigate(chrome::HOME_URL, true, None);
+        let l = chrome::tab_bar_layout(1120.0, b.tabs.len());
+        assert_eq!(b.tabs.len(), 1);
+
+        // Click `+` pill in top bar creates a second tab and switches to it.
+        let px = l.plus.0 + 10.0;
+        let py = l.plus.1 + 14.0;
+        assert_eq!(b.menu_action_at(px, py), MenuAction::TabBarNewTab);
+        assert_eq!(b.cursor_shape_at(px, py), CursorShape::Hand);
+        b.handle_mouse_down(px, py);
+        b.handle_mouse_up(px, py, None);
+        assert_eq!(b.tabs.len(), 2);
+        assert_eq!(b.current_tab, 1);
+
+        // Layout widened for 2 tabs: click tab 0 pill switches back.
+        let l2 = chrome::tab_bar_layout(1120.0, 2);
+        let t0x = l2.tabs[0].pill.0 + 30.0;
+        assert_eq!(b.menu_action_at(t0x, 19.0), MenuAction::TabBarSelect(0));
+        b.handle_mouse_down(t0x, 19.0);
+        b.handle_mouse_up(t0x, 19.0, None);
+        assert_eq!(b.current_tab, 0);
+
+        // Add a third tab so we can close a *background* tab from its pill `×`.
+        b.new_tab(None);
+        b.select_tab(2, None);
+        assert_eq!(b.current_tab, 2);
+        assert_eq!(b.tabs.len(), 3);
+        let l3 = chrome::tab_bar_layout(1120.0, 3);
+        let c0 = l3.tabs[0].close.unwrap();
+        let (cx, cy) = (c0.0 + 10.0, c0.1 + 10.0);
+        assert_eq!(b.menu_action_at(cx, cy), MenuAction::TabBarClose(0));
+        b.handle_mouse_down(cx, cy);
+        b.handle_mouse_up(cx, cy, None);
+        assert_eq!(b.tabs.len(), 2, "closed background tab");
+        assert_eq!(b.current_tab, 1, "current_tab index shifted down");
+        assert!(!b.menu.tabs_view, "closing from pill bar must NOT open drawer tabs view");
+        assert!(!b.menu.open, "closing from pill bar must NOT open drawer");
+
+        // Contrast: closing background tab from drawer list keeps opening tabs_view.
+        b.menu.open = true;
+        b.menu.progress = 1.0;
+        b.close_tab(0, None);
+        assert!(b.menu.tabs_view, "drawer list close keeps tabs_view open");
+        b.menu.tabs_view = false;
+        b.menu.close();
+        b.menu.progress = 0.0;
+
+        // Empty area of tab bar drags window; cursor is Arrow, never follows page links underneath.
+        b.links = vec![(0.0, 0.0, 800.0, 38.0, "https://should-not-click.example".to_owned())];
+        let lx = (l3.plus.0 + l3.plus.2 + l3.min_btn.0) * 0.5;
+        assert_eq!(b.menu_action_at(lx, 19.0), MenuAction::DragWindow);
+        assert_eq!(b.cursor_shape_at(lx, 19.0), CursorShape::Arrow);
+
+        // Window buttons at far right execute OS actions with a real window (no-op without window),
+        // and WinClose sets quit_requested (which run_window checks to exit cleanly).
+        let w = 1120.0;
+        assert_eq!(b.menu_action_at(w - 23.0, 19.0), MenuAction::WinClose);
+        assert_eq!(b.menu_action_at(w - 69.0, 19.0), MenuAction::WinMaximizeRestore);
+        assert_eq!(b.menu_action_at(w - 115.0, 19.0), MenuAction::WinMinimize);
+        assert_eq!(b.cursor_shape_at(w - 23.0, 19.0), CursorShape::Hand);
+        b.handle_mouse_up(w - 115.0, 19.0, None); // WinMinimize with win=None must not panic
+        b.handle_mouse_up(w - 69.0, 19.0, None); // WinMaximizeRestore with win=None
+        assert!(!b.quit_requested);
+        b.handle_mouse_down(w - 23.0, 19.0);
+        b.handle_mouse_up(w - 23.0, 19.0, None);
+        assert!(b.quit_requested, "top-right close button requests clean app exit");
+    }
+
+    #[test]
+    fn address_pill_home_hint_and_search_target() {
+        let mut b = test_browser();
+        let (req_tx, req_rx) = mpsc::channel::<(u64, String, (f32, f32))>();
+        b.req_tx = req_tx;
+
+        // Navigating to about:inicio clears text so the hint is shown.
+        b.navigate(chrome::HOME_URL, true, None);
+        let _ = req_rx.try_recv(); // drain the about:inicio worker request
+        assert!(b.addr.text.is_empty());
+        b.sync_address_loaded(chrome::HOME_URL);
+        assert!(b.addr.text.is_empty());
+
+        // Free-text query with accents -> DuckDuckGo HTML endpoint percent-encoded.
+        b.addr.focus_select_all();
+        for ch in "café con leche".chars() {
+            b.handle_address_key(Key::Char(ch), false, false, false, None);
+        }
+        b.handle_address_key(Key::Return, false, false, false, None);
+        let (_, url, _) = req_rx.try_recv().unwrap();
+        assert_eq!(
+            url,
+            "https://html.duckduckgo.com/html/?q=caf%C3%A9%20con%20leche"
+        );
+
+        // about:ajustes typed directly navigates locally.
+        b.addr.focus_select_all();
+        b.handle_address_key(Key::Char('a'), false, false, false, None);
+        b.addr.select_all();
+        b.addr.insert_str("about:ajustes");
+        b.handle_address_key(Key::Return, false, false, false, None);
+        let (_, url2, _) = req_rx.try_recv().unwrap();
+        assert_eq!(url2, chrome::SETTINGS_URL);
+        assert_eq!(b.addr.text, chrome::SETTINGS_URL);
+    }
+
+    #[test]
+    fn parse_size_validates() {
+        assert_eq!(parse_size("1024x768").unwrap(), (1024, 768));
+        assert!(parse_size("10x10").is_err());
+        assert!(parse_size("abc").is_err());
+    }
+}

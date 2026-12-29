@@ -3,12 +3,22 @@ name = "asteroid-web"
 version = "0.1.0"
 edition = "2021"
 publish = false
+default-run = "asteroid-desktop"
 
 [workspace]
 
 [[bin]]
 name = "asteroid-web"
 path = "test/engine.rs"
+
+[[bin]]
+name = "asteroid-desktop"
+path = "desktop/main.rs"
+
+[dependencies]
+ab_glyph = "0.2.33"
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 # Run the interpreter with basic optimization even in the desktop debug build.
 [profile.dev]
