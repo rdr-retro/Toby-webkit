@@ -12,18 +12,35 @@ pub type Res<T = Val> = Result<T, Err>;
 
 pub struct Handler { pc: u32, height: usize, scope: Option<Id>, last: bool }
 
-pub struct Frame {
-    pub code: Rc<Code>, pub pc: usize, pub base: usize, pub scope: Option<Id>, pub this: Val, pub me: Id, pub newt: Val,
-    pub args: Option<Vec<Val>>, pub handlers: Vec<Handler>, pub ctor: bool, pub stop: bool, pub paused: Option<Id>, pub home: Option<Id>, pub realm: u16,
+/// El código de un marco. Lo tiene la función que se ejecuta (`me`), que no se
+/// puede soltar mientras el marco exista: no hace falta contarlo otra vez.
+#[derive(Clone, Copy)]
+pub struct CodeRef(*const Code);
+impl std::ops::Deref for CodeRef {
+    type Target = Code;
+    // Seguro: `me` está entre las raíces del marco y su código no cambia.
+    #[inline(always)]
+    fn deref(&self) -> &Code { unsafe { &*self.0 } }
 }
+impl CodeRef { fn shared(self) -> Rc<Code> { unsafe { Rc::increment_strong_count(self.0); Rc::from_raw(self.0) } } }
+
+pub struct Frame {
+    /// Abierto por el camino corto: se cierra igual.
+    pub plain: bool,
+    pub code: CodeRef, pub pc: usize, pub base: usize, pub scope: Option<Id>, pub this: Val, pub me: Id, pub newt: Val,
+    pub extra: Option<Box<Extra>>, pub ctor: bool, pub stop: bool, pub paused: Option<Id>, pub home: Option<Id>, pub realm: u16,
+}
+/// Lo que casi ninguna llamada necesita: todos sus argumentos y sus `try`.
+#[derive(Default)]
+pub struct Extra { pub args: Option<Vec<Val>>, pub handlers: Vec<Handler> }
 impl Frame {
+    fn extra(&mut self) -> &mut Extra { self.extra.get_or_insert_default() }
     pub fn roots(&self, add: &mut dyn FnMut(&Val), scopes: &mut Vec<Id>) {
         add(&self.this); add(&self.newt); add(&Obj(self.me));
         if let Some(h) = self.home { add(&Obj(h)) }
         if let Some(p) = self.paused { add(&Obj(p)) }
-        self.args.iter().flatten().for_each(add);
+        if let Some(x) = &self.extra { x.args.iter().flatten().for_each(add); scopes.extend(x.handlers.iter().filter_map(|h| h.scope)) }
         scopes.extend(self.scope);
-        scopes.extend(self.handlers.iter().filter_map(|h| h.scope));
     }
 }
 
@@ -79,7 +96,7 @@ impl Vm {
     pub fn new_bare() -> Self {
         let mut heap = Heap::default();
         heap.limit = 60_000;
-        Vm { heap, names: Names::new(), stack: Vec::with_capacity(4096), frames: vec![], realms: vec![], vacant: vec![], kind_names: ["undefined", "object", "boolean", "number", "string", "symbol", "bigint", "function"].map(|k| (k, js(k))).to_vec(), realm: 0, jobs: VecDeque::new(), steps: u64::MAX, until: Instant::now() + Duration::from_secs(3600), held: vec![], nest: 0, data: Box::new(()), extra_roots: None, lost: vec![], files: Default::default(), importer: None, named: None, empty: Str::latin(b""), raw: false, zone: super::lib::madrid, zone_name: "Europe/Madrid", missing: MISSING.get_or_init(|| std::env::var_os("TOBY_REGISTRO").is_some_and(|v| v == "faltas")).then(Default::default), seed: 0 }
+        Vm { heap, names: Names::new(), stack: Vec::with_capacity(4096), frames: Vec::with_capacity(1024), realms: vec![], vacant: vec![], kind_names: ["undefined", "object", "boolean", "number", "string", "symbol", "bigint", "function"].map(|k| (k, js(k))).to_vec(), realm: 0, jobs: VecDeque::new(), steps: u64::MAX, until: Instant::now() + Duration::from_secs(3600), held: vec![], nest: 0, data: Box::new(()), extra_roots: None, lost: vec![], files: Default::default(), importer: None, named: None, empty: Str::latin(b""), raw: false, zone: super::lib::madrid, zone_name: "Europe/Madrid", missing: MISSING.get_or_init(|| std::env::var_os("TOBY_REGISTRO").is_some_and(|v| v == "faltas")).then(Default::default), seed: 0 }
     }
 
     /// Número al azar entre 0 y 1.
@@ -141,7 +158,7 @@ impl Vm {
         let name = self.get(&Obj(i), k::name).ok().map(|n| self.quick_text(&n)).unwrap_or_default();
         let msg = self.r(i).props.get(k::message).map(|p| p.val.clone()).map(|m| self.quick_text(&m)).unwrap_or_default();
         let mut out = if msg.is_empty() { name } else { format!("{name}: {msg}") };
-        let list: Vec<(Rc<Code>, usize)> = self.frames.iter().rev().filter(|f| !f.code.hidden).take(10).map(|f| (f.code.clone(), f.pc)).collect();
+        let list: Vec<(Rc<Code>, usize)> = self.frames.iter().rev().filter(|f| !f.code.hidden).take(10).map(|f| (f.code.shared(), f.pc)).collect();
         for (code, pc) in list {
             let at = match code.at.partition_point(|(p, _)| (*p as usize) < pc.max(1)) { 0 => code.span.0, n => code.at[n - 1].1 };
             let file = self.files.entry(code.src.as_ptr() as usize).or_insert_with(|| (String::from("<anonymous>"), vec![]));
@@ -695,7 +712,7 @@ impl Vm {
         let Obj(me) = self.stack[bottom] else { let t = self.quick_text(&self.stack[bottom].clone()); return self.type_error(&format!("{t} is not a function")) };
         match &self.heap.objs[me as usize].class {
             Class::Closure(c) => {
-                let code = c.code.clone();
+                let code = CodeRef(Rc::as_ptr(&c.code));
                 if code.ctor.is_some() && newt.is_none() { let t = self.names.text(code.name); return self.type_error(&format!("Class constructor {t} cannot be invoked without 'new'")) }
                 if self.frames.len() > 9000 { return self.range_error("Maximum call stack size exceeded") }
                 let (scope, home, realm) = (c.scope, c.home, c.realm);
@@ -710,10 +727,10 @@ impl Vm {
                 }
                 let newt = if code.arrow { cnewt } else { newt.unwrap_or(Undef) };
                 let base = bottom + 2;
-                let args = code.keep_args.then(|| self.stack[base..].to_vec());
+                let extra = code.keep_args.then(|| Box::new(Extra { args: Some(self.stack[base..].to_vec()), handlers: vec![] }));
                 self.stack.truncate(base + code.params as usize);
                 self.stack.resize(base + code.locals as usize, Undef);
-                self.frames.push(Frame { pc: 0, base, scope, this, me, newt, args, handlers: vec![], ctor, stop, paused: None, home, realm, code });
+                self.frames.push(Frame { plain: false, pc: 0, base, scope, this, me, newt, extra, ctor, stop, paused: None, home, realm, code });
                 self.realm = realm;
                 Ok(true)
             }
@@ -936,6 +953,7 @@ impl Vm {
             Seq => Ok(Bool(a.strict(b))), Sne => Ok(Bool(!a.strict(b))),
             Eq => Ok(Bool(self.loose(a, b)?)), Ne => Ok(Bool(!self.loose(a, b)?)),
             Lt | Le | Gt | Ge => Ok(Bool(self.less(op, a, b)?)),
+            In if matches!((a, b), (Num(x), Obj(o)) if *x >= 0.0 && matches!(&self.r(*o).class, Class::Array(l) if l.get(*x as usize).is_some_and(|v| x.fract() == 0.0 && !matches!(v, Empty)))) => Ok(Bool(true)),
             In => { let Obj(o) = b else { return self.type_error("Cannot use 'in' operator to search for a key in a non-object") }; let key = self.to_key(a)?; Ok(Bool(self.has(*o, key)?)) }
             InstanceOf => Ok(Bool(self.instance_of(a, b)?)),
             _ => self.arith(op, a, b),
@@ -1155,7 +1173,7 @@ impl Vm {
         loop {
             let Some(f) = self.frames.last_mut() else { return Err(e) };
             let base = f.base;
-            while let Some(h) = f.handlers.pop() {
+            while let Some(h) = f.extra.as_mut().and_then(|x| x.handlers.pop()) {
                 if matches!(e, Err::Stop(_)) || !h.last && matches!(e, Err::Return(_)) { continue }
                 f.scope = h.scope;
                 f.pc = h.pc as usize;
@@ -1195,7 +1213,8 @@ impl Vm {
         self.stack.push(v);
         Ok(None)
     }
-    fn tick(&mut self) -> Res<()> {
+    fn tick(&mut self, floor: usize) -> Res<()> {
+        self.held.truncate(floor);
         self.steps = self.steps.saturating_sub(1024);
         if self.steps == 0 { return Err(Err::Stop("step budget")) }
         if Instant::now() > self.until { return Err(Err::Stop("time budget")) }
@@ -1244,23 +1263,88 @@ impl Vm {
         }
     }
 
+    /// Llama a una función corriente sin pasar por `begin`. Falso, sin haber
+    /// tocado nada, si no lo es.
+    #[inline(always)]
+    fn dash(&mut self, n: usize, pc: usize) -> bool {
+        let bottom = self.stack.len() - n - 2;
+        let Obj(me) = self.stack[bottom] else { return false };
+        let Class::Closure(c) = &self.heap.objs[me as usize].class else { return false };
+        let code = CodeRef(Rc::as_ptr(&c.code));
+        let depth = self.frames.len();
+        if !code.simple || depth > 8999 { return false }
+        let (scope, home, realm) = (c.scope, c.home, c.realm);
+        let (this, newt) = if code.arrow { (c.this.clone(), c.newt.clone()) } else {
+            let t = &mut self.stack[bottom + 1];
+            (match t { Obj(_) => Val::clone(t), _ if code.strict => std::mem::take(t), Undef | Null | Empty => Obj(self.realms[realm as usize].global), _ => return false }, Undef)
+        };
+        let base = bottom + 2;
+        let (params, end) = (code.params as usize, base + code.locals as usize);
+        if n > params { self.cut(base + params) }
+        if end > self.stack.capacity() { let more = end - self.stack.len() + 4096; self.stack.reserve(more) }
+        // Seguro: cabe, y de `len` a `end` no hay nada que soltar.
+        unsafe {
+            let p = self.stack.as_mut_ptr();
+            for i in self.stack.len()..end { Undef.write_to(p.add(i)) }
+            if end > self.stack.len() { self.stack.set_len(end) }
+        }
+        if let Some(f) = self.frames.last_mut() { f.pc = pc }
+        self.frames.push(Frame { plain: true, code, pc: 0, base, scope, this, me, newt, extra: None, ctor: false, stop: false, paused: None, home, realm });
+        self.realm = realm;
+        true
+    }
+    /// Acorta la pila hasta `to`.
+    #[inline(always)]
+    fn cut(&mut self, to: usize) {
+        let n = self.stack.len();
+        if to >= n { return }
+        // Seguro: primero dejan de ser de la pila y luego se suelta cada uno.
+        unsafe { self.stack.set_len(to); let p = self.stack.as_mut_ptr(); for i in to..n { drop(Val::read_from(p.add(i))) } }
+    }
+
+    /// Dos números con una cuenta que no falla.
+    #[inline(always)]
+    fn sum(b: Bin, x: f64, y: f64) -> Val {
+        match b {
+            Bin::Add => Num(x + y), Bin::Sub => Num(x - y), Bin::Mul => Num(x * y), Bin::Div => Num(x / y), Bin::Lt => Bool(x < y), Bin::Gt => Bool(x > y), Bin::Le => Bool(x <= y), Bin::Ge => Bool(x >= y), Bin::Seq | Bin::Eq => Bool(x == y), Bin::Sne | Bin::Ne => Bool(x != y),
+            Bin::And => Num((to_i32(x) & to_i32(y)) as f64), Bin::Or => Num((to_i32(x) | to_i32(y)) as f64), Bin::Xor => Num((to_i32(x) ^ to_i32(y)) as f64),
+            Bin::Shl => Num((to_i32(x) << (to_i32(y) & 31)) as f64), Bin::Shr => Num((to_i32(x) >> (to_i32(y) & 31)) as f64), Bin::Ushr => Num((to_i32(x) as u32 >> (to_i32(y) & 31)) as f64), Bin::Mod => Num(x % y),
+            _ => Undef,
+        }
+    }
+    #[inline(always)]
+    fn cmp(b: Bin, x: f64, y: f64) -> bool { match b { Bin::Lt => x < y, Bin::Gt => x > y, Bin::Le => x <= y, Bin::Ge => x >= y, Bin::Seq | Bin::Eq => x == y, _ => x != y } }
+    /// `o[n]` con una lista o unos números, si no hay nada raro.
+    #[inline(always)]
+    fn pick(&mut self, o: &Val, k: &Val) -> Option<Val> {
+        let (Obj(i), Num(x)) = (o, k) else { return None };
+        let at = *x as usize;
+        if at as f64 != *x { return None }
+        match &self.heap.objs[*i as usize].class { Class::Array(a) => a.get(at).filter(|v| !matches!(v, Empty)).cloned(), Class::Typed(..) => self.typed_get(*i, at), _ => None }
+    }
+
     fn run(&mut self) -> Res {
         let mut fuel = 1024u32;
+        // Lo que sujetan quienes han llamado aquí. Lo que se sujete después es de
+        // instrucciones ya acabadas: en la próxima pausa se puede soltar.
+        let floor = self.held.len();
         'frame: loop {
             let f = self.frames.last().expect("marco");
             // Seguro: el marco tiene su código, y mientras se ejecuta nadie lo suelta:
             // al quitarlo o al parar se vuelve a empezar por aquí.
-            let code: &Code = unsafe { &*Rc::as_ptr(&f.code) };
+            let code: &Code = unsafe { &*f.code.0 };
             let mut here = f.scope;
             let ops = &code.ops[..];
             let (mut pc, base) = (f.pc, f.base);
             macro_rules! save { () => { if let Some(f) = self.frames.last_mut() { f.pc = pc } } }
             macro_rules! fail { ($e:expr) => {{ save!(); match self.unwind($e) { Ok(None) => continue 'frame, Ok(Some(v)) => return Ok(v), Err(e) => return Err(e) } }} }
+            // El marco nuevo ya está puesto y el viejo, guardado.
+            macro_rules! fail_new { ($e:expr) => {{ match self.unwind($e) { Ok(None) => continue 'frame, Ok(Some(v)) => return Ok(v), Err(e) => return Err(e) } }} }
             macro_rules! ok { ($e:expr) => { match $e { Ok(v) => v, Err(e) => fail!(e) } } }
             macro_rules! pop { () => { self.take() } }
             macro_rules! push { ($v:expr) => {{ let v = $v; self.drop_in(v) }} }
             macro_rules! scope { ($h:expr) => {{ let mut s = here.unwrap_or(0); for _ in 0..$h { s = self.heap.scopes[s as usize].up.unwrap_or(0) } s as usize }} }
-            macro_rules! call { ($n:expr, $newt:expr) => {{ save!(); match self.begin($n, $newt, false) { Ok(true) => { fuel = fuel.saturating_sub(4); if fuel == 0 { fuel = 1024; if let Err(e) = self.tick() { fail!(e) } } continue 'frame } Ok(false) => {} Err(e) => fail!(e) } }} }
+            macro_rules! call { ($n:expr, $newt:expr) => {{ save!(); match self.begin($n, $newt, false) { Ok(true) => { fuel = fuel.saturating_sub(4); if fuel == 0 { fuel = 1024; if let Err(e) = self.tick(floor) { fail!(e) } } continue 'frame } Ok(false) => {} Err(e) => fail!(e) } }} }
             loop {
                 let op = &ops[pc];
                 pc += 1;
@@ -1276,6 +1360,44 @@ impl Vm {
                     Op::RotL => { let n = self.stack.len(); self.stack[n - 3..].rotate_left(1) }
                     Op::RotR => { let n = self.stack.len(); self.stack[n - 3..].rotate_right(1) }
                     Op::GetLoc(i) => { let v = self.stack[base + *i as usize].clone(); push!(v) }
+                    Op::LocLoc(a, b) => { let v = self.stack[base + *a as usize].clone(); push!(v); let v = self.stack[base + *b as usize].clone(); push!(v); pc += 1 }
+                    Op::LocProp(_) | Op::ThisProp => {
+                        let v = if let Op::LocProp(i) = op { &self.stack[base + *i as usize] } else { &self.frames[self.frames.len() - 1].this };
+                        if let (Obj(o), Op::GetProp(n, hint)) = (v, &ops[pc]) { if let Some(v) = self.quick(*o, *n, hint) { push!(v); pc += 1; continue } }
+                        let v = v.clone();
+                        push!(v)
+                    }
+                    Op::LocIdx(i) => {
+                        let (top, k) = (self.stack.len() - 1, base + *i as usize);
+                        let (o, n) = (self.stack[top].clone(), self.stack[k].clone());
+                        if let Some(v) = self.pick(&o, &n) { self.fit(top, v); pc += 1; continue }
+                        push!(n)
+                    }
+                    Op::LocLocIdx(a, b) => {
+                        let (o, n) = (self.stack[base + *a as usize].clone(), self.stack[base + *b as usize].clone());
+                        if let Some(v) = self.pick(&o, &n) { push!(v); pc += 2; continue }
+                        push!(o)
+                    }
+                    Op::LocBin(i) => {
+                        let top = self.stack.len() - 1;
+                        if let (Num(x), Num(y), Op::Bin(b)) = (&self.stack[top], &self.stack[base + *i as usize], &ops[pc]) { let v = Self::sum(*b, *x, *y); self.fit(top, v); pc += 1; continue }
+                        let v = self.stack[base + *i as usize].clone();
+                        push!(v)
+                    }
+                    Op::IntBin(n) => {
+                        let top = self.stack.len() - 1;
+                        if let (Num(x), Op::Bin(b)) = (&self.stack[top], &ops[pc]) { let v = Self::sum(*b, *x, *n as f64); self.fit(top, v); pc += 1; continue }
+                        push!(Num(*n as f64))
+                    }
+                    Op::LocCmp(i) => {
+                        let top = self.stack.len() - 1;
+                        if let (Num(x), Num(y), Op::CmpJmpF(b, to)) = (&self.stack[top], &self.stack[base + *i as usize], &ops[pc]) { let r = Self::cmp(*b, *x, *y); let _ = pop!(); if r { pc += 1 } else { pc = *to as usize } continue }
+                        let v = self.stack[base + *i as usize].clone();
+                        push!(v)
+                    }
+                    Op::Tee(i) => { let v = self.stack[self.stack.len() - 1].clone(); self.fit(base + *i as usize, v); pc += 1 }
+                    Op::KeepPopT(t) => if self.stack[self.stack.len() - 1].truth() { pc = *t as usize } else { let _ = pop!(); pc += 1 },
+                    Op::KeepPopF(t) => if !self.stack[self.stack.len() - 1].truth() { pc = *t as usize } else { let _ = pop!(); pc += 1 },
                     Op::SetLoc(i) => { let v = pop!(); self.fit(base + *i as usize, v) }
                     Op::EmptyLoc(i) => self.stack[base + *i as usize] = Empty,
                     Op::GetLocT(i, n) => { let v = self.stack[base + *i as usize].clone(); if let Empty = v { save!(); let e = self.early(*n); fail!(e) } push!(v) }
@@ -1337,7 +1459,7 @@ impl Vm {
                     Op::Callee => { let v = Obj(self.frames[self.frames.len() - 1].me); push!(v) }
                     Op::ImportMeta => { let o = self.object(); push!(Obj(o)) }
                     Op::Arguments => { let v = self.arguments(); push!(v) }
-                    Op::Rest(n) => { let a = self.frames.last().and_then(|f| f.args.as_ref()).map(|a| a.iter().skip(*n as usize).cloned().collect()).unwrap_or_default(); let v = self.array(a); push!(v) }
+                    Op::Rest(n) => { let a = self.frames.last().and_then(|f| f.extra.as_ref()?.args.as_ref()).map(|a| a.iter().skip(*n as usize).cloned().collect()).unwrap_or_default(); let v = self.array(a); push!(v) }
                     Op::HomeCtor => {
                         save!();
                         let h = self.frames.last().and_then(|f| f.home);
@@ -1369,7 +1491,7 @@ impl Vm {
                         self.fit(top, v);
                         push!(o);
                     }
-                    Op::SetProp(n, hint) => {
+                    Op::SetProp(n, hint) | Op::SetPropPop(n, hint) => {
                         let v = pop!();
                         let top = self.stack.len() - 1;
                         if let Obj(i) = self.stack[top] {
@@ -1377,7 +1499,7 @@ impl Vm {
                             if !o.lazy && matches!(o.class, Class::Plain) {
                                 let h = hint.get() as usize;
                                 let x = if o.props.hint(h, *n) { Some(h) } else { let x = o.props.find(*n); if let Some(x) = x { hint.set(x as u16) } x };
-                                if let Some(x) = x { let p = o.props.at_mut(x); if p.flags & W != 0 && !matches!(p.val, Pair(_)) { p.val = v.clone(); self.fit(top, v); continue } }
+                                if let Some(x) = x { let p = o.props.at_mut(x); if p.flags & W != 0 && !matches!(p.val, Pair(_)) { if let Op::SetPropPop(..) = op { p.val = v; let _ = pop!(); pc += 1; continue } p.val = v.clone(); self.fit(top, v); continue } }
                             }
                         }
                         save!();
@@ -1448,20 +1570,18 @@ impl Vm {
                     Op::AddPriv => { let v = pop!(); if let Str(s) = v { let key = self.names.symbol(s); push!(Sym(key)) } }
                     Op::ToKey => { if !matches!(self.stack[self.stack.len() - 1], Num(_) | Str(_) | Sym(_)) { save!(); let v = pop!(); let key = ok!(self.to_key(&v)); let v = match key.index() { Some(i) => Num(i as f64), None => self.names.val(key) }; push!(v) } }
                     Op::RequireObj => if self.stack[self.stack.len() - 1].nullish() { save!(); let v = pop!(); let t = self.quick_text(&v); let e = self.error(p::TypeError, &format!("Cannot destructure '{t}' as it is {t}.")); fail!(Err::Throw(e)) },
-                    Op::Bin(b) => {
+                    Op::Bin(b) | Op::BinJmpF(b) => {
                         let n = self.stack.len();
                         if let (Num(x), Num(y)) = (&self.stack[n - 2], &self.stack[n - 1]) {
                             let (x, y) = (*x, *y);
-                            let v = match b {
-                                Bin::Add => Num(x + y), Bin::Sub => Num(x - y), Bin::Mul => Num(x * y), Bin::Div => Num(x / y), Bin::Lt => Bool(x < y), Bin::Gt => Bool(x > y), Bin::Le => Bool(x <= y), Bin::Ge => Bool(x >= y), Bin::Seq | Bin::Eq => Bool(x == y), Bin::Sne | Bin::Ne => Bool(x != y),
-                                Bin::And => Num((to_i32(x) & to_i32(y)) as f64), Bin::Or => Num((to_i32(x) | to_i32(y)) as f64), Bin::Xor => Num((to_i32(x) ^ to_i32(y)) as f64),
-                                Bin::Shl => Num((to_i32(x) << (to_i32(y) & 31)) as f64), Bin::Shr => Num((to_i32(x) >> (to_i32(y) & 31)) as f64), Bin::Ushr => Num((to_i32(x) as u32 >> (to_i32(y) & 31)) as f64), Bin::Mod => Num(x % y),
-                                _ => { save!(); let (a, c) = (Num(x), Num(y)); self.stack.truncate(n - 2); let v = ok!(self.binary(*b, &a, &c)); push!(v); continue }
-                            };
+                            if let (Op::BinJmpF(_), Op::JmpF(t)) = (op, &ops[pc]) { let v = Self::sum(*b, x, y).truth(); let _ = pop!(); let _ = pop!(); if v { pc += 1 } else { pc = *t as usize } continue }
+                            if let Bin::Exp | Bin::In | Bin::InstanceOf = b { save!(); let (a, c) = (Num(x), Num(y)); self.stack.truncate(n - 2); let v = ok!(self.binary(*b, &a, &c)); push!(v); continue }
+                            let v = Self::sum(*b, x, y);
                             let _ = pop!();
                             self.fit(n - 2, v);
                             continue;
                         }
+                        if let Bin::Seq | Bin::Sne = b { let r = self.stack[n - 2].strict(&self.stack[n - 1]) == matches!(b, Bin::Seq); let _ = pop!(); self.fit(n - 2, Bool(r)); continue }
                         save!();
                         let y = pop!();
                         let x = pop!();
@@ -1509,8 +1629,8 @@ impl Vm {
                     Op::JmpNotUndef(t) => if !matches!(self.stack[self.stack.len() - 1], Undef) { pc = *t as usize },
                     Op::JmpNull(t) => { let top = self.stack.len() - 1; if self.stack[top].nullish() { self.fit(top, Undef); pc = *t as usize } }
                     Op::JmpNullPop(t) => if self.stack[self.stack.len() - 1].nullish() { self.stack.pop(); pc = *t as usize },
-                    Op::Loop(t) => { pc = *t as usize; fuel -= 1; if fuel == 0 { fuel = 1024; save!(); if let Err(e) = self.tick() { fail!(e) } } }
-                    Op::Call(n) => call!(*n as usize, None),
+                    Op::Loop(t) => { pc = *t as usize; fuel -= 1; if fuel == 0 { fuel = 1024; save!(); if let Err(e) = self.tick(floor) { fail!(e) } } }
+                    Op::Call(n) => { if self.dash(*n as usize, pc) { fuel = fuel.saturating_sub(4); if fuel == 0 { fuel = 1024; if let Err(e) = self.tick(floor) { fail_new!(e) } } continue 'frame } call!(*n as usize, None) }
                     Op::CallArr => { let v = pop!(); let n = self.spill(v); call!(n, None) }
                     Op::New(n) => { let n = *n as usize; let at = self.stack.len() - n; self.stack.insert(at, Empty); let f = self.stack[at - 1].clone(); if !self.is_ctor(&f) { save!(); let t = self.quick_text(&f); let e = self.error(p::TypeError, &format!("{t} is not a constructor")); fail!(Err::Throw(e)) } call!(n, Some(f)) }
                     Op::NewArr => { let v = pop!(); let f = self.stack[self.stack.len() - 1].clone(); if !self.is_ctor(&f) { save!(); let t = self.quick_text(&f); let e = self.error(p::TypeError, &format!("{t} is not a constructor")); fail!(Err::Throw(e)) } push!(Empty); let n = self.spill(v); call!(n, Some(f)) }
@@ -1528,7 +1648,7 @@ impl Vm {
                         } else { call!(n, None) }
                     }
                     Op::Concat(n) => { let at = self.stack.len() - *n as usize; let parts = self.stack.split_off(at); let mut s = self.empty.clone(); for p in parts { if let Str(p) = p { s = s.concat(&p) } } push!(Str(s)) }
-                    Op::TagObj(i) => { let v = self.tag_object(&{ let c = self.frames[self.frames.len() - 1].code.clone(); c }, *i); push!(v) }
+                    Op::TagObj(i) => { let v = self.tag_object(&self.frames[self.frames.len() - 1].code.shared(), *i); push!(v) }
                     Op::Regex(a, b) => { save!(); let (a, b) = (code.consts[*a as usize].clone(), code.consts[*b as usize].clone()); let v = ok!(super::lib::regexp(self, &a, &b)); push!(v) }
                     Op::Array(n) => { let at = self.stack.len() - *n as usize; let items = self.stack.split_off(at); let v = self.array(items); push!(v) }
                     Op::ArrPush => { let v = pop!(); if let Some(Obj(i)) = self.stack.last() { if let Class::Array(a) = &mut self.heap.objs[*i as usize].class { a.push(v) } } }
@@ -1669,8 +1789,8 @@ impl Vm {
                         }
                         match got { Some(key) => { let v = Str(self.names.str(key)); push!(v) } None => pc = *out as usize }
                     }
-                    Op::Try(t) | Op::TryFinally(t) => { let height = self.stack.len() - base; if let Some(f) = self.frames.last_mut() { f.handlers.push(Handler { pc: *t, height, scope: f.scope, last: matches!(op, Op::TryFinally(_)) }) } }
-                    Op::EndTry => { if let Some(f) = self.frames.last_mut() { f.handlers.pop(); } }
+                    Op::Try(t) | Op::TryFinally(t) => { let height = self.stack.len() - base; if let Some(f) = self.frames.last_mut() { let scope = f.scope; f.extra().handlers.push(Handler { pc: *t, height, scope, last: matches!(op, Op::TryFinally(_)) }) } }
+                    Op::EndTry => { if let Some(f) = self.frames.last_mut() { f.extra().handlers.pop(); } }
                     Op::Throw => { let v = pop!(); fail!(Err::Throw(v)) }
                     Op::Rethrow => { let r = pop!(); let v = pop!(); fail!(if r.truth() { Err::Return(v) } else { Err::Throw(v) }) }
                     Op::Await => {
@@ -1710,7 +1830,7 @@ impl Vm {
                         if ok!(self.get(&r, k::done)).truth() { let v = ok!(self.get(&r, k::value)); self.stack.pop(); push!(v); pc = *out as usize }
                     }
                     Op::StarReturn => { let v = pop!(); let m = pop!(); if matches!(m, Num(m) if m == 2.0) { fail!(Err::Return(v)) } push!(v) }
-                    Op::Ret | Op::RetUndef => { let v = if let Op::Ret = op { pop!() } else { Undef }; match self.leave(v) { Ok(Some(v)) => return Ok(v), Ok(None) => continue 'frame, Err(e) => return Err(e) } }
+                    Op::Ret | Op::RetUndef => { let v = if let Op::Ret = op { pop!() } else { Undef }; if self.frames[self.frames.len() - 1].plain { self.cut(base - 2); self.frames.pop(); let f = &self.frames[self.frames.len() - 1]; self.realm = f.realm; push!(v); continue 'frame } match self.leave(v) { Ok(Some(v)) => return Ok(v), Ok(None) => continue 'frame, Err(e) => return Err(e) } }
                     Op::RetCtor => {
                         let this = pop!();
                         let v = pop!();

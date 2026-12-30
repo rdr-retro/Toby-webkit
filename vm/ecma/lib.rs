@@ -71,6 +71,14 @@ pub fn realm(vm: &mut Vm) -> u16 {
     let h = vm.object();
     vm.method(h, "walk", 2, |vm, c| { let (v, kind) = (c.a(vm, 0), vm.to_num(&c.a(vm, 1))? as u8); let pr = vm.proto(p::Walk); Ok(Obj(vm.alloc(Some(pr), Class::Walk(v, 0, kind)))) });
     vm.method(h, "isPromise", 1, |vm, c| Ok(Bool(matches!(c.a(vm, 0), Obj(i) if matches!(vm.r(i).class, Class::Promise(_))))));
+    // Una propiedad normal, nueva o encima de la que hubiera.
+    vm.method(h, "put", 3, |vm, c| {
+        let (Obj(o), k, v) = (c.a(vm, 0), c.a(vm, 1), c.a(vm, 2)) else { return Ok(Undef) };
+        if let Num(n) = &k { let n = *n as usize; if !vm.r(o).frozen && !vm.r(o).fixed { if let Class::Array(a) = &mut vm.o(o).class { if n < a.len() { a[n] = v; return Ok(Undef) } if n == a.len() { a.push(v); return Ok(Undef) } } } }
+        let key = vm.to_key(&k)?;
+        if !vm.define(o, Prop { key, flags: WEC, val: v }, 15)? { return vm.type_error("Cannot define property") }
+        Ok(Undef)
+    });
     vm.method(h, "isCtor", 1, |vm, c| { let v = c.a(vm, 0); Ok(Bool(vm.is_ctor(&v))) });
     vm.method(h, "class", 1, |vm, c| { let Obj(i) = c.a(vm, 0) else { return Ok(js("")) }; Ok(js(match &vm.r(i).class { Class::Array(_) => "Array", Class::Closure(_) | Class::Native(..) | Class::Bound(_) | Class::Settle(..) => "Function", Class::Error => "Error", Class::Date(_) => "Date", Class::RegExp(_) => "RegExp", Class::Map(t) => if t.weak { "WeakMap" } else { "Map" }, Class::Set(t) => if t.weak { "WeakSet" } else { "Set" }, Class::Promise(_) => "Promise", Class::Proxy(..) => "Proxy", Class::Buffer(_) => "ArrayBuffer", Class::Typed(_, kind, ..) => kind.name(), Class::View(..) => "DataView", Class::Prim(_) => "Prim", Class::Host(..) => "Host", _ => "Object" })) });
     vm.method(h, "zone", 1, |vm, c| { let t = vm.to_num(&c.a(vm, 0))?; Ok(Num((vm.zone)(t) as f64)) });

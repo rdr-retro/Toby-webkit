@@ -13,7 +13,7 @@
     if (c !== null && typeof c === 'object' || typeof c === 'function') { c = c[Symbol.species]; if (c === null || c === undefined) return new Array(n); }
     return new c(n);
   }
-  function put(o, i, v){ Object.defineProperty(o, i, { value: v, writable: true, enumerable: true, configurable: true }); }
+  var put = H.put;
 
   // Lo mismo sirve para listas y para listas de números.
   var shared = {

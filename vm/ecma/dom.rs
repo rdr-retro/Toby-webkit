@@ -115,6 +115,12 @@ impl Dom {
     /// Deja libres los nodos de estos grupos muertos.
     pub fn bury(&mut self, top: &[N], dead: impl Fn(N) -> bool) -> Vec<N> {
         self.free.append(&mut self.resting);
+        // Los del final se devuelven; los demás, de abajo arriba.
+        self.free.sort_unstable_by(|a, b| b.cmp(a));
+        let mut cut = 0;
+        while self.free.get(cut).is_some_and(|i| *i as usize + 1 == self.nodes.len()) { self.nodes.pop(); cut += 1 }
+        self.free.drain(..cut);
+        let top = &top[..self.nodes.len()];
         let idle: std::collections::HashSet<N> = self.free.iter().copied().collect();
         let name = self.atom("");
         let gone: Vec<N> = (0..top.len() as N).filter(|i| dead(top[*i as usize]) && !idle.contains(i)).collect();

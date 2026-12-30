@@ -46,7 +46,37 @@ pub enum Op {
     Await, Yield, YieldStar(u16), StarDone(u32), YieldRaw, StarReturn, Start,
     Ret, RetUndef, RetCtor,
     BadConst(Key), HasWith(Key), Import,
+    // Dos o tres seguidas en una. Las otras siguen en su sitio: si no se puede
+    // ir por el camino corto, esta hace lo de la primera y nada más.
+    LocLoc(u16, u16), LocProp(u16), LocIdx(u16), LocLocIdx(u16, u16), LocBin(u16), LocCmp(u16), IntBin(i32), ThisProp, SetPropPop(Key, Cell<u16>), Tee(u16), BinJmpF(Bin), KeepPopT(u32), KeepPopF(u32),
 }
+/// Junta las parejas más corrientes.
+fn fuse(ops: &mut [Op]) {
+    let mut i = 0;
+    while i + 1 < ops.len() {
+        let (new, n) = match (&ops[i], &ops[i + 1], ops.get(i + 2)) {
+            (Op::GetLoc(a), Op::GetLoc(b), Some(Op::GetIdx)) => (Op::LocLocIdx(*a, *b), 3),
+            (Op::GetLoc(_), Op::GetLoc(b), Some(Op::GetProp(..) | Op::Bin(_) | Op::CmpJmpF(..))) => { let _ = b; i += 1; continue }
+            (Op::GetLoc(a), Op::GetLoc(b), _) => (Op::LocLoc(*a, *b), 2),
+            (Op::GetLoc(a), Op::GetProp(..), _) => (Op::LocProp(*a), 2),
+            (Op::GetLoc(a), Op::GetIdx, _) => (Op::LocIdx(*a), 2),
+            (Op::GetLoc(a), Op::Bin(b), _) if quick(*b) => (Op::LocBin(*a), 2),
+            (Op::GetLoc(a), Op::CmpJmpF(..), _) => (Op::LocCmp(*a), 2),
+            (Op::Int(a), Op::Bin(b), _) if quick(*b) => (Op::IntBin(*a), 2),
+            (Op::This, Op::GetProp(..), _) => (Op::ThisProp, 2),
+            (Op::SetProp(k, h), Op::Pop, _) => (Op::SetPropPop(*k, h.clone()), 2),
+            (Op::Dup, Op::SetLoc(a), _) => (Op::Tee(*a), 2),
+            (Op::Bin(b), Op::JmpF(_), _) if quick(*b) => (Op::BinJmpF(*b), 2),
+            (Op::JmpTKeep(t), Op::Pop, _) => (Op::KeepPopT(*t), 2),
+            (Op::JmpFKeep(t), Op::Pop, _) => (Op::KeepPopF(*t), 2),
+            _ => { i += 1; continue }
+        };
+        ops[i] = new;
+        i += n;
+    }
+}
+/// Las cuentas que con dos números no pueden fallar.
+fn quick(b: Bin) -> bool { !matches!(b, Bin::Exp | Bin::In | Bin::InstanceOf) }
 
 pub struct Code {
     pub ops: Vec<Op>,
@@ -69,6 +99,9 @@ pub struct Code {
     pub at: Vec<(u32, u32)>,
     /// Función del propio motor: su texto no se enseña.
     pub hidden: bool,
+    /// Se puede llamar por el camino corto: ni se para, ni es de una clase, ni
+    /// pregunta por sus argumentos.
+    pub simple: bool,
 }
 
 /// Un bloque con variables fuera de la pila, visto desde un `eval`.
@@ -144,8 +177,9 @@ impl<'a> Compiler<'a> {
         self.fcs.push(Fc { ops: vec![], consts: vec![], fns: vec![], tags: vec![], views: vec![], at: vec![], free: 0, most: 0, ctl: vec![], labels: vec![], is_async, gen, derived, done: None, nums: Default::default() });
     }
     fn finish(&mut self) -> Code {
-        let f = self.fcs.pop().expect("función abierta");
-        Code { ops: f.ops, consts: f.consts, fns: f.fns, tags: f.tags, views: f.views, locals: f.most, params: 0, length: 0, name: k::empty, strict: false, arrow: false, is_async: false, gen: false, method: false, ctor: None, keep_args: false, src: self.src.clone(), span: (0, 0), at: f.at, hidden: self.hidden }
+        let mut f = self.fcs.pop().expect("función abierta");
+        fuse(&mut f.ops);
+        Code { ops: f.ops, consts: f.consts, fns: f.fns, tags: f.tags, views: f.views, locals: f.most, params: 0, length: 0, name: k::empty, strict: false, arrow: false, is_async: false, gen: false, method: false, ctor: None, keep_args: false, src: self.src.clone(), span: (0, 0), at: f.at, hidden: self.hidden, simple: false }
     }
     fn fc(&mut self) -> &mut Fc<'a> { self.fcs.last_mut().expect("función abierta") }
     fn op(&mut self, o: Op) { self.fc().ops.push(o) }
@@ -339,7 +373,7 @@ impl<'a> Compiler<'a> {
         self.scopes.pop();
         let code = self.finish();
         let length = f.params.iter().take_while(|p| p.1.is_none()).count() as u16;
-        Rc::new(Code { name: f.name, params: n, length, strict: f.strict, arrow: f.arrow, is_async: f.is_async, gen: f.gen, method: f.method, ctor: f.ctor, keep_args: f.uses_args || f.rest.is_some() || f.scope.eval, span: f.span, ..code })
+        Rc::new(Code { name: f.name, params: n, length, strict: f.strict, arrow: f.arrow, is_async: f.is_async, gen: f.gen, method: f.method, ctor: f.ctor, keep_args: f.uses_args || f.rest.is_some() || f.scope.eval, simple: !(f.uses_args || f.rest.is_some() || f.scope.eval || f.is_async || f.gen || f.ctor.is_some()), span: f.span, ..code })
     }
     fn finish_return(&mut self, ctor: Option<bool>) {
         if ctor == Some(true) { self.op(Op::Undef); self.this(); self.op(Op::RetCtor) } else { self.op(Op::RetUndef) }

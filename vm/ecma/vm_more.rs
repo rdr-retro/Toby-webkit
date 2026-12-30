@@ -40,7 +40,7 @@ impl Vm {
     }
     fn arguments(&mut self) -> Val {
         let f = &self.frames[self.frames.len() - 1];
-        let (args, me, strict) = (f.args.clone().unwrap_or_default(), f.me, f.code.strict);
+        let (args, me, strict) = (f.extra.as_ref().and_then(|x| x.args.clone()).unwrap_or_default(), f.me, f.code.strict);
         let i = self.object();
         self.o(i).class = Class::Arguments;
         self.hide(i, k::length, Num(args.len() as f64));

@@ -246,17 +246,28 @@ impl Heap {
         }
         self.count = 0;
         self.free.clear();
-        for i in 0..self.objs.len() {
+        // Lo que sobra por el final se devuelve: tras una página enorme, las
+        // siguientes no recorren su sitio vacío. Y los huecos se dan de abajo
+        // arriba, para que lo nuevo quede junto.
+        let last = self.marks.iter().rposition(|m| *m).map_or(0, |i| i + 1);
+        self.objs.truncate(last);
+        self.marks.truncate(last);
+        if self.objs.capacity() > last * 4 + 100_000 { self.objs.shrink_to(last * 2); self.marks.shrink_to(last * 2) }
+        for i in (0..last).rev() {
             let live = self.marks[i];
             let o = &mut self.objs[i];
             if live {
                 self.count += 1;
-                if let Class::WeakRef(Obj(t)) = &o.class { if !self.marks[*t as usize] { o.class = Class::WeakRef(Undef) } }
+                if let Class::WeakRef(Obj(t)) = &o.class { if !self.marks.get(*t as usize).is_some_and(|m| *m) { o.class = Class::WeakRef(Undef) } }
             } else { *o = Object { proto: None, class: Class::Plain, props: Props::default(), fixed: false, lazy: false, frozen: false }; self.free.push(i as Id) }
         }
         self.sfree.clear();
-        for i in 0..self.scopes.len() { if !self.smarks[i] { self.scopes[i].vars.clear(); self.scopes[i].up = None; self.sfree.push(i as Id) } }
+        let last = self.smarks.iter().rposition(|m| *m).map_or(0, |i| i + 1);
+        self.scopes.truncate(last);
+        self.smarks.truncate(last);
+        if self.scopes.capacity() > last * 4 + 100_000 { self.scopes.shrink_to(last * 2); self.smarks.shrink_to(last * 2) }
+        for i in (0..last).rev() { if !self.smarks[i] { self.scopes[i].vars.clear(); self.scopes[i].up = None; self.sfree.push(i as Id) } }
         self.fresh = 0;
-        self.limit = (self.count * 2).max(60_000);
+        self.limit = (self.count * 2).max(200_000);
     }
 }
