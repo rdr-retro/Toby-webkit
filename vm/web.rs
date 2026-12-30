@@ -1001,7 +1001,7 @@ pub(crate) enum Visual {
         name: String,
         value: String,
         view: [f32; 4],
-        polygons: Vec<(u32, Vec<Vec<(f32, f32)>>)>,
+        polygons: std::sync::Arc<Vec<(u32, Vec<Vec<(f32, f32)>>)>>,
         /// Media source for <video>/<audio>: the resolved `src`
         /// attribute or first <source src> child. Empty when the
         /// element has no playable source (e.g. a MediaSource blob:
@@ -1131,6 +1131,30 @@ pub(crate) fn picture(text: &str) -> Option<((f32, f32), [f32; 4], Shapes)> {
     Some((size, view, out))
 }
 
+/// Las formas de un `<svg>`. El mismo dibujo con los mismos colores, que en una
+/// página se repite mucho, solo se calcula una vez.
+fn drawing(el: &Element, fill: Option<u32>, text: u32) -> std::sync::Arc<Shapes> {
+    fn sum(e: &Element, key: &mut Twin) {
+        key.text(&e.tag);
+        for (k, v) in &e.attrs { if k != "class" && !k.starts_with('\0') { key.text(k); key.text(v) } }
+        for c in &e.children { if let Node::Element(c) = c { sum(c, key) } }
+        key.word(3);
+    }
+    thread_local! { static DRAWN_ONCE: std::cell::RefCell<HashMap<(u64, u64), std::sync::Arc<Shapes>>> = Default::default(); }
+    let mut key = Twin::new();
+    key.word(fill.map_or(1 << 40, u64::from));
+    key.word(text.into());
+    sum(el, &mut key);
+    let key = key.done();
+    if let Some(s) = DRAWN_ONCE.with_borrow(|d| d.get(&key).cloned()) { return s }
+    let (mut tones, mut out) = (HashMap::new(), Vec::new());
+    shades(el, &mut tones);
+    paths(el, Ink { fill, stroke: None, wide: 1., alpha: 1., text, m: [1., 0., 0., 1., 0., 0.] }, &tones, &mut out);
+    let out = std::sync::Arc::new(out);
+    DRAWN_ONCE.with_borrow_mut(|d| { if d.len() > 1500 { d.clear() } d.insert(key, out.clone()); });
+    out
+}
+
 /// Un dibujo con lo que las hojas de estilo dicen de sus partes, escrito en
 /// ellas; nada si no dicen nada.
 fn dress<'a>(el: &'a Element, path: &mut Vec<&'a Element>, vars: &Vars, rules: &css_selectors::Sheet, depth: usize) -> Option<Element> {
@@ -1141,7 +1165,7 @@ fn dress<'a>(el: &'a Element, path: &mut Vec<&'a Element>, vars: &Vars, rules: &
         path.push(c);
         let mut own = String::new();
         // La última escrita manda, y lo escrito en el elemento, más.
-        for r in rules.matching(path).iter().rev() { for (k, v, _) in r.declarations.iter().rev() {
+        for r in rules.inked(path).iter().rev() { for (k, v, _) in r.declarations.iter().rev() {
             if matches!(k.as_str(), "fill" | "stroke" | "stroke-width" | "opacity" | "display" | "fill-opacity" | "stroke-opacity") {
                 let v = if v.contains("var(") { resolve_with(v, &|n| vars.get(n).map(String::as_str)) } else { v.clone() };
                 if !v.trim().is_empty() { own += &format!("{k}:{};", v.trim()) }
@@ -1277,7 +1301,7 @@ impl Visual {
             String::new()
         };
         let mut view = [0., 0., 24., 24.];
-        let mut polygons = vec![];
+        let mut polygons = Default::default();
         let label = match tag.as_str() {
             "button" => transform_text(
                 collapse_text(&visible_text(el)).trim(),
@@ -1316,9 +1340,7 @@ impl Visual {
                 }
                 // Sin `fill`, la inicial es negra; `currentColor` es la de la letra.
                 let fill = if el.attr("fill") == Some("none") { None } else { Some(style.layout.fill.unwrap_or(style.color)) };
-                let mut tones = HashMap::new();
-                shades(el, &mut tones);
-                paths(el, Ink { fill, stroke: None, wide: 1., alpha: 1., text: style.color, m: [1., 0., 0., 1., 0., 0.] }, &tones, &mut polygons);
+                polygons = drawing(el, fill, style.color);
                 String::new()
             }
             _ => attr("placeholder").into(),

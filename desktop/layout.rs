@@ -32,7 +32,7 @@ pub struct ElementData {
     pub kind: String,
     pub value: String,
     pub view: [f32; 4],
-    pub polygons: Vec<(u32, Vec<Vec<(f32, f32)>>)>,
+    pub polygons: std::sync::Arc<Vec<(u32, Vec<Vec<(f32, f32)>>)>>,
     pub bg_image: String,
     pub choices: Vec<(String, String, bool)>,
     pub children: Vec<Child>,
@@ -126,7 +126,7 @@ impl Tree {
             kind: String::new(),
             value: String::new(),
             view: [0.0; 4],
-            polygons: Vec::new(),
+            polygons: Default::default(),
             bg_image: String::new(),
             choices: Vec::new(),
             children: Vec::new(),
@@ -602,7 +602,7 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
             let scale = (b.cw / vw.max(0.001)).min(b.ch / vh.max(0.001));
             let tx = cx + (b.cw - vw * scale) * 0.5 - vx * scale;
             let ty = cy + (b.ch - vh * scale) * 0.5 - vy * scale;
-            for (fill, group) in &e.polygons {
+            for (fill, group) in e.polygons.iter() {
                 self.canvas.fill_svg_group(group, scale, tx, ty, *fill);
             }
         }

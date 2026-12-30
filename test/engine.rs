@@ -358,7 +358,7 @@ fn paint(page: web::Page) {
                 .map(|b| if b { '1' } else { '0' })
                 .iter()
                 .collect::<String>();
-                let paths = polygons
+                let paths = std::sync::Arc::unwrap_or_clone(polygons)
                     .into_iter()
                     .map(|(fill, group)| {
                         format!(

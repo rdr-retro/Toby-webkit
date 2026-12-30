@@ -317,8 +317,8 @@ pub(super) struct Part {
     sides: Vec<Part>,
     /// A algún selector le importa quién va al lado.
     ordered: bool,
-    /// Alguna regla dice con qué se pinta un dibujo.
-    inks: bool,
+    /// Las reglas que dicen con qué se pinta un dibujo, aparte: son pocas.
+    inks: Option<Box<Part>>,
     /// Número único: la dirección de una hoja que se va la puede tener otra.
     id: u64,
 }
@@ -327,7 +327,8 @@ impl Part {
     /// `rules`, ya en orden de prioridad.
     pub(super) fn new(rules: Vec<Rule>) -> Part {
         let ordered = rules.iter().any(|r| r.code.ordered());
-        let inks = rules.iter().any(|r| r.declarations.iter().any(|d| matches!(d.0.as_str(), "fill" | "stroke" | "stroke-width" | "fill-opacity" | "stroke-opacity")));
+        let ink: Vec<Rule> = rules.iter().filter(|r| r.side == 0 && r.declarations.iter().any(|d| matches!(d.0.as_str(), "fill" | "stroke" | "stroke-width" | "fill-opacity" | "stroke-opacity") || d.0 == "display" && d.1 == "none")).cloned().collect();
+        let inks = (!ink.is_empty()).then(|| Box::new(Part::indexed(ink)));
         let (own, rest): (Vec<Rule>, Vec<Rule>) = rules.into_iter().partition(|r| r.side == 0);
         let mut sides: [Vec<Rule>; 3] = Default::default();
         for r in rest { sides[r.side as usize - 1].push(r) }
@@ -335,7 +336,7 @@ impl Part {
     }
     fn indexed(mut rules: Vec<Rule>) -> Part {
         for r in &mut rules { r.id = number() }
-        let mut part = Part { rules: Vec::new(), by: Default::default(), any: Vec::new(), sides: Vec::new(), ordered: false, inks: false, id: number() };
+        let mut part = Part { rules: Vec::new(), by: Default::default(), any: Vec::new(), sides: Vec::new(), ordered: false, inks: None, id: number() };
         for (i, rule) in rules.iter().enumerate() {
             match rule.selector.last().and_then(|part| key(part)) {
                 Some(k) => part.by.entry(k).or_default().push(i as u32),
@@ -348,7 +349,7 @@ impl Part {
     /// Las que valen. `aim`: 0, para un elemento suyo; 1, para quien tiene la
     /// sombra; 2, para lo que se reparte en ella.
     fn find<'a>(&'a self, side: usize, path: &[&Element], aim: u8, out: &mut Vec<&'a Rule>) {
-        let part = if side == 0 { self } else { &self.sides[side - 1] };
+        let part = match side { 0 => self, 9 => match &self.inks { Some(p) => p, None => return }, n => &self.sides[n - 1] };
         if part.rules.is_empty() { return }
         let Some(el) = path.last() else { return };
         let mut found = part.any.clone();
@@ -389,7 +390,9 @@ impl Sheet {
         let of = |k: &str| el.attr(k).and_then(|s| self.scopes.get(s)).map_or(0, |p| p.id);
         of(super::SCOPE).wrapping_mul(31).wrapping_add(of(super::SCOPE_HOST))
     }
-    pub(super) fn inks(&self) -> bool { self.page.inks || self.scopes.values().any(|p| p.inks) }
+    pub(super) fn inks(&self) -> bool { self.page.inks.is_some() || self.scopes.values().any(|p| p.inks.is_some()) }
+    /// Solo las que dicen con qué se pinta un dibujo.
+    pub(super) fn inked(&self, path: &[&Element]) -> Vec<&Rule> { self.all(path, 9) }
     pub(super) fn matching(&self, path: &[&Element]) -> Vec<&Rule> { self.all(path, 0) }
     /// 1: `::before`, 2: `::after`, 3: `::placeholder`.
     pub(super) fn beside(&self, path: &[&Element], side: usize) -> Vec<&Rule> { self.all(path, side) }
