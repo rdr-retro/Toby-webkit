@@ -63,9 +63,11 @@ mod vault;
 mod view;
 mod window;
 mod woff;
-#[cfg(target_os = "android")]
-mod phone;
+#[cfg(any(target_os = "android", feature = "embed"))]
+pub mod phone;
 
+// Dentro de otro programa, el reparto de memoria es cosa suya.
+#[cfg(not(feature = "embed"))]
 #[global_allocator]
 static HEAP: heap::Own = heap::Own;
 
@@ -1503,6 +1505,8 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
 
     let mut last_drag_click: Option<(Instant, f32, f32)> = None;
     let mut suppress_up_after_drag = false;
+    // La ventana ha encogido: hay que enseñar el campo donde se escribe.
+    let mut squeezed = false;
     loop {
         for event in win.poll() {
             match event {
@@ -1511,6 +1515,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
                 }
                 Event::Resize(w, h) => {
                     if w > 0 && h > 0 && (w, h) != browser.win_size {
+                        squeezed = h < browser.win_size.1;
                         browser.win_size = (w, h);
                         browser.layout_dirty = true;
                         browser.paint_dirty = true;
@@ -1699,6 +1704,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
                 Ok(canvas) => win.update(&canvas.to_framebuffer(), browser.win_size.0, browser.win_size.1),
                 Err(_) => { eprintln!("Esta página no se puede pintar"); browser.v.give_up() }
             }
+            if std::mem::take(&mut squeezed) { browser.v.reveal_focus() }
         }
 
         win.tell(browser.addr.focused || browser.fields.focus.as_ref().is_some_and(|f| browser.fields.controls.get(f.control).is_some_and(|c| c.writable())), browser.menu.is_active() || browser.hist_index > 0);
@@ -2192,6 +2198,21 @@ mod tests {
             let want = match y { ..=548 => (255, 0, 0), 552..=598 => (0, 0, 255), 602..=618 => (0, 255, 0), 623.. => (255, 255, 255), _ => continue };
             assert_eq!(at(20, y), want, "fila {y}");
         }
+    }
+
+    #[test]
+    fn the_field_being_written_stays_above_the_keyboard() {
+        let mut b = alive("<body style='margin:0'><div style='height:420px'></div><input id=q style='height:40px'><p style='height:50px'></p></body>").0;
+        press(&mut b, "q");
+        let low = |b: &Browser| b.seen.iter().map(|r| r.area.3).fold(0.0, f32::max);
+        assert!(low(&b) > 450.0);
+        b.win_size.1 = 380;
+        b.sync();
+        (b.layout_dirty, b.paint_dirty) = (true, true);
+        b.render_frame();
+        b.v.reveal_focus();
+        b.render_frame();
+        assert!((300.0..=366.0).contains(&low(&b)), "{}", low(&b));
     }
 
     #[test]

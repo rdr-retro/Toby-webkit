@@ -1,0 +1,23 @@
+# Toby nav entero, para ponerlo dentro de otro programa (ASTEROID): el mismo
+# código que el escritorio, con `phone.rs` de ventana.
+[package]
+name = "toby-nav"
+version = "2.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "../desktop/main.rs"
+
+[features]
+default = ["embed"]
+embed = []
+
+[dependencies]
+ab_glyph = "0.2.33"
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+brotli-decompressor = "5"
+ttf-parser = "0.25.1"

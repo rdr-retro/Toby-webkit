@@ -388,7 +388,16 @@ impl<'a> Flow<'a> {
         let plan = self.plan(n, Some(width));
         if plan.cells.is_empty() { return 0.0; }
         let mut need = Vec::with_capacity(plan.cells.len());
-        for (i, c) in &plan.cells { let s = self.item_sizes(n, *i); need.push((c[0], c[1], s.0, s.1)) }
+        for (i, c) in &plan.cells {
+            let mut s = self.item_sizes(n, *i);
+            // Con `min-width` escrito, o si lo de dentro se desplaza, la columna
+            // puede ser más estrecha que su contenido.
+            if let Some(k) = i.node {
+                let (e, own) = (self.edges(k, 0.0), &elems[k].style);
+                if (own.layout.min_set || own.layout.overflow_hidden) && own.layout.by[1] == 0 && own.width.is_none() { s.0 = s.0.min(e.m[1] + e.m[3] + own.layout.min_width.max(e.across())) }
+            }
+            need.push((c[0], c[1], s.0, s.1))
+        }
         let columns = resolve(&plan.columns, Some(width), g.gap, &need, matches!(g.justify, 0 | 7));
         let area = |t: &[f32], from: usize, count: usize, gap: f32| t[from..from + count].iter().sum::<f32>() + gap * (count - 1) as f32;
         let mut frags = Vec::with_capacity(plan.cells.len());

@@ -313,6 +313,17 @@ impl View {
         }
     }
 
+    /// Sube la página si el campo donde se escribe ha quedado fuera, como cuando
+    /// sale el teclado de un teléfono. Con lo último pintado.
+    pub fn reveal_focus(&mut self) {
+        let Some(c) = self.fields.focus.as_ref().map(|f| f.control) else { return };
+        let Some(a) = self.seen.iter().find(|r| r.control == c).map(|r| r.area) else { return };
+        let (up, low) = (self.top + 8.0, self.size.1 as f32 - 16.0);
+        // Uno más alto que el hueco se enseña desde arriba.
+        let by = if a.3 > low { (a.3 - low).min(a.1 - up) } else if a.1 < up { a.1 - up } else { 0.0 };
+        if by.abs() > 1.0 { self.scroll_by(by) }
+    }
+
     /// Control bajo el ratón; mientras carga otra página ya no valen.
     pub fn live_field(&self, x: f32, y: f32) -> Option<&FieldRect> {
         if self.fields_page != self.page_id { return None }

@@ -23,7 +23,6 @@ Sustituir el WebView de Android en ASTEROID por este motor. Antes tiene que most
 
 Páginas para comparar antes y después, a 1000 y a 412 de ancho (Google no, ver `agent.md`): Wikipedia, Hacker News, rust-lang.org, un repositorio de GitHub, la búsqueda HTML de DuckDuckGo, BBC Mundo y example.com.
 
-Los archivos `vm/web.rs`, `vm/ecma/`, `vm/js.rs`, `vm/css_*.rs` y `vm/svg.rs` están también en `asteroid-rust/crates/vm/src`. Lo que cambie aquí hay que llevarlo allí.
 
 ## Qué falta, por orden
 
@@ -95,6 +94,12 @@ Lo que cambia la persona en un campo (`put` en `dom.js`) usa la propiedad de ser
 Webs reales (Wikipedia, BBC, GitHub, MDN, El País, Rust, Debian, Hacker News, Python): se abren en Firefox y en Toby con la misma medida y se ponen lado a lado. De ahí salió lo que más se notaba: `css_paint.rs` (fondos en capas, degradados, máscaras, esquinas y bordes por lado), reglas anidadas, `@layer`, `@property`, `@supports`, `:has`, `:hover` y `:focus` (ver `moods` en `dom.rs`), `<base href>`, `line-height` sin unidad y altos mínimos en cajas flexibles. `@container` mira aún la ventana y no la caja.
 
 Lo invisible (`visibility: hidden`, `opacity: 0`) ocupa su sitio y se mide; solo `display: none` no tiene caja. GitHub mide así sus pestañas antes de enseñarlas.
+
+## Dentro de ASTEROID
+
+`embed/` hace de Toby una pieza de Rust (`toby-nav`, función `embed`): el mismo código, con `desktop/phone.rs` de ventana. ASTEROID la toma de este repositorio por su commit (`crates/vm/Cargo.toml`) y sus puertas están allí, en `crates/vm/src/toby.rs`. Al subir algo aquí que deba llegar a ASTEROID, hay que cambiar allí el `rev`. Ya no hay que llevar copias de `vm/`.
+
+El teclado de la pantalla solo sale si la persona ha tocado (`tapped`), y al salir se enseña el campo donde se escribe (`reveal_focus`).
 
 ## Con qué nombre se presenta
 

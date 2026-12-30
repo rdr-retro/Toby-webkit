@@ -61,7 +61,7 @@ const TAB_PILL_MIN_W: f32 = 28.0;
 const TAB_GAP: f32 = 6.0;
 const PLUS_PILL_W: f32 = 34.0;
 /// En un teléfono no hay ventana que mover ni que cerrar.
-const WIN_BTN_W: f32 = if cfg!(target_os = "android") { 0.0 } else { 46.0 };
+const WIN_BTN_W: f32 = if cfg!(any(target_os = "android", feature = "embed")) { 0.0 } else { 46.0 };
 
 const INK: u32 = 0xff20_2833;
 const BLUE: u32 = 0xff17_62df;

@@ -102,7 +102,7 @@ impl Window {
     /// pantalla) y si se puede ir atrás.
     #[allow(unused_variables)]
     pub fn tell(&self, typing: bool, back: bool) {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", feature = "embed"))]
         self.inner.tell(typing, back);
     }
 
@@ -118,7 +118,7 @@ impl Window {
 // ============================================================================
 // Windows: Win32 + GDI StretchDIBits
 // ============================================================================
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "embed")))]
 mod imp {
     use super::{CursorShape, Event, Key, FALLBACK_CLIP};
     use std::ffi::c_void;
@@ -995,10 +995,10 @@ mod imp {
 // ============================================================================
 // Linux / FreeBSD / other Unix (except macOS): X11 via libX11
 // ============================================================================
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", feature = "embed"))]
 use crate::phone as imp;
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+#[cfg(all(unix, not(target_os = "macos"), not(any(target_os = "android", feature = "embed"))))]
 mod imp {
     use super::{CursorShape, Event, Key, FALLBACK_CLIP};
     use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
@@ -1875,7 +1875,7 @@ mod imp {
 // ============================================================================
 // macOS: Cocoa + CoreGraphics via Objective-C runtime FFI
 // ============================================================================
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "embed")))]
 mod imp {
     use super::{CursorShape, Event, Key, FALLBACK_CLIP};
     use std::collections::VecDeque;

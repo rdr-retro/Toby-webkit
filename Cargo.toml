@@ -15,6 +15,10 @@ path = "test/engine.rs"
 name = "asteroid-desktop"
 path = "desktop/main.rs"
 
+[features]
+# Dentro de otro programa: ver `embed/`.
+embed = []
+
 [dependencies]
 ab_glyph = "0.2.33"
 tiny-skia = { version = "0.11.4", default-features = false, features = ["std"] }

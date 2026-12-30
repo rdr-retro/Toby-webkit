@@ -111,8 +111,13 @@ fn unpack(mut d: &[u8]) -> Option<Kept> {
 }
 
 fn folder() -> Option<PathBuf> {
+    #[cfg(feature = "embed")]
+    return crate::phone::place().map(|d| d.join("toby-nav"));
+    #[cfg(not(feature = "embed"))]
     let dir = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty()).map(PathBuf::from);
+    #[cfg(not(feature = "embed"))]
     let base = if cfg!(windows) { dir("LOCALAPPDATA") } else if cfg!(target_os = "macos") { dir("HOME").map(|h| h.join("Library/Application Support")) } else { dir("XDG_DATA_HOME").or_else(|| dir("HOME").map(|h| h.join(".local/share"))) };
+    #[cfg(not(feature = "embed"))]
     Some(base?.join("toby-nav"))
 }
 /// Escribe a la vez todo o nada, y solo para esta persona.

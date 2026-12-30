@@ -1118,6 +1118,11 @@ mod tests {
         at(&b, 3, (0.0, 80.0, 400.0, 10.0));
         at(&b, 2, (0.0, 80.0, 400.0, 10.0));
         at(&b, 4, (100.0, 130.0, 200.0, 5.0));
+        // Una columna encoge hasta el `min-width` de lo que lleva, o si se desplaza.
+        let long = "a".repeat(200);
+        let b = boxes(&format!("<style>.g{{display:grid;grid-template-columns:1fr}}</style><div class=g><p style='z-index:1;margin:0;min-width:0'>{long}</p></div><div class=g><p style='z-index:2;margin:0;overflow-x:auto'>{long}</p></div><div class=g><p style='z-index:3;margin:0'>{long}</p></div>"), 400.0);
+        assert_eq!((b["1"].2, b["2"].2), (400.0, 400.0));
+        assert!(b["3"].2 > 700.0);
         // Lo vacío que va delante no corta la unión, sea etiqueta en línea o bloque.
         let b = boxes("<div style='height:10px'></div><main style='z-index:1'><x-a><i style='display:none'>a</i></x-a> <div></div><p style='z-index:2;margin:24px 0 0;height:5px'></p></main><section style='z-index:3'><b>&nbsp;</b><p style='z-index:4;margin:24px 0 0;height:5px'></p></section>", 400.0);
         at(&b, 1, (0.0, 34.0, 400.0, 5.0));
