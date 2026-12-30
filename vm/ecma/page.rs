@@ -210,6 +210,24 @@ pub fn helper(vm: &mut Vm, realm: u16, name: &str) -> Res { let h = vm.realms[re
 fn with<T>(vm: &mut Vm, realm: u16, f: impl FnOnce(&mut Vm) -> T) -> T { let old = std::mem::replace(&mut vm.realm, realm); let r = f(vm); vm.realm = old; r }
 
 fn clock(vm: &mut Vm) -> f64 { let p = page(vm); p.start.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0) + p.skip }
+/// `TOBY_ACCESO=1`: qué ocurre al iniciar sesión, sin nada de lo que se escribe.
+/// No apunta teclas, campos, cuerpos de peticiones ni cookies, y de las
+/// direcciones quita todo lo que pueda ser una clave.
+pub fn watching() -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var_os("TOBY_ACCESO").is_some()) }
+pub fn diary(kind: &str, text: &str) { if watching() { eprintln!("[{kind}] {}", discreet(text)) } }
+fn discreet(text: &str) -> String {
+    let word = |w: &str| {
+        let w = w.split(['?', '#', ';']).next().unwrap_or("");
+        if w.contains('@') || w.contains("%40") { return "‹oculto›".to_owned() }
+        w.split_inclusive(['/', '=', ':', ',', '"', '\'', '(', ')']).map(|p| {
+            let n = p.chars().filter(|c| c.is_ascii_digit()).count();
+            // Un nombre de sitio puede ser largo; lo demás, si lo es, no se enseña.
+            let site = p.contains('.') && !p.contains('=') && n < 5;
+            if p.chars().count() > 24 && !site || n > 4 { format!("…{}", p.chars().last().filter(|c| "/=:,\"'()".contains(*c)).map_or(String::new(), String::from)) } else { p.to_owned() }
+        }).collect()
+    };
+    text.lines().next().unwrap_or("").split(' ').map(word).collect::<Vec<String>>().join(" ").chars().take(260).collect()
+}
 fn note(vm: &mut Vm, line: String) { let p = page(vm); if p.log.len() < 500 { p.log.push(line.chars().take(6000).collect()) } }
 
 // --- Lo que dom.js espera de aquí -----------------------------------------
@@ -1408,6 +1426,7 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
             if live.updates.send(Update { page: page_now, effects, live: true, seq, allowed: allowed.take(), wishes }).is_err() { return }
         }
         let lines = std::mem::take(&mut page(vm).log);
+        if watching() { for l in lines.iter().filter(|l| ["error", "red:", "ventana", "mensaje", "script sin"].iter().any(|k| l.starts_with(k))) { diary("aviso", l) } }
         if trace { for l in lines { eprintln!("  [viva] {}", l.chars().take(6000).collect::<String>()) } }
         // Red pedida por los scripts.
         while page(vm).flying < MOST_FLYING {
@@ -1415,7 +1434,8 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
             page(vm).flying += 1;
             let post = live.post.clone();
             let what = trace.then(|| format!("{} {}", ask.method, ask.url.chars().take(200).collect::<String>()));
-            std::thread::spawn(move || { let r = net::guarded(ask, creds, blind); if let Some(w) = what { eprintln!("  [red] {w}: {}", match &r { Ok(r) => format!("{} ({} bytes)", r.status, r.body.len()), Err(e) => e.clone() }) } let _ = post.send(Msg::Net(id, r)); });
+            let seen = watching().then(|| format!("{} {}", ask.method, ask.url));
+            std::thread::spawn(move || { let r = net::guarded(ask, creds, blind); if let Some(w) = seen { let w = w.split(['?', '#']).next().unwrap_or("").to_owned(); diary("red", &format!("{} {w}", match &r { Ok(r) => r.status.to_string(), Err(e) => format!("FALLO ({e})") })) } if let Some(w) = what { eprintln!("  [red] {w}: {}", match &r { Ok(r) => format!("{} ({} bytes)", r.status, r.body.len()), Err(e) => e.clone() }) } let _ = post.send(Msg::Net(id, r)); });
         }
         let now = clock(vm);
         let mut wait = page(vm).timers.iter().map(|t| (t.at - now).max(0.0)).fold(3_600_000.0f64, f64::min).ceil() as u64;
@@ -1425,6 +1445,7 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
         budget(vm);
         match msg {
             Some(Msg::Act(n, a)) => {
+                if watching() { match &a { Act::Click { form, .. } => diary("persona", if form.is_some() { "pulsa un botón de enviar" } else { "pulsa" }), Act::Enter { .. } => diary("persona", "pulsa Intro"), Act::Window(_) => diary("ventana", "llega un mensaje de otra ventana"), Act::Other(_, _, u) => diary("ventana", if u.is_some() { "la otra ventana ha cambiado de página" } else { "la otra ventana se ha cerrado" }), _ => {} } }
                 if trace && !matches!(a, Act::Layout(_)) { eprintln!("  [suceso] {}", format!("{a:?}").chars().take(200).collect::<String>()) }
                 let quiet = matches!(a, Act::Layout(_) | Act::Images(_) | Act::Scroll(_) | Act::Hover { .. } | Act::Down { .. } | Act::Up { .. });
                 if let Act::Resize(s) = &a { size = Some(*s); shown = None }
@@ -1700,6 +1721,18 @@ mod tests {
         let page = crate::web::render_with_scripts(&format!("<!doctype html><title>x</title><body><div id=zona></div><script>{code}\ndocument.title=total+'/'+malas</script>"), "https://e.org/dir/p?q=1#h", 1., true);
         let bad: Vec<&String> = page.script_log.iter().filter(|l| !l.ends_with("completed") && !l.contains("todo bien")).collect();
         assert!(bad.is_empty() && page.title.ends_with("/0") && page.script_log.iter().any(|l| l.contains("todo bien")), "{} {bad:#?}", page.title);
+    }
+    #[test]
+    fn the_diary_keeps_secrets() {
+        for (a, b) in [
+            ("200 https://github.com/session?user=ana&pass=x", "200 https://github.com/session"),
+            ("302 https://a.org/reset/9f8e7d6c5b4a39281706f5e4d3c2b1a0/ok", "302 https://a.org/reset/…/ok"),
+            ("error: mal usuario ana@correo.es", "error: mal usuario ‹oculto›"),
+            ("https://a.org/#access_token=abc", "https://a.org/"),
+            ("codigo 482913 no vale", "codigo … no vale"),
+            ("https://login.microsoftonline-tenant.example.com/common", "https://login.microsoftonline-tenant.example.com/common"),
+        ] { assert_eq!(discreet(a), b) }
+        assert!(!discreet("token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9").contains("eyJ"));
     }
     #[test]
     fn styles_are_the_ones_the_sheets_say() {

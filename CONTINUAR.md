@@ -105,6 +105,7 @@ Webs reales (Wikipedia, BBC, GitHub, MDN, El País, Rust, Debian, Hacker News, P
 - **`crypto.subtle`** (`crypt.rs` y `cripto.js`): Facebook e Instagram cifran la contraseña en la página. Se comprueba con claves hechas por otra biblioteca (`pruebas/claves.js`). Faltan generar claves RSA y la curva P-521.
 - Cada petición dice de dónde sale (`Sec-Fetch-*`): sin eso Facebook contesta con un error.
 - **Estado a 30 de diciembre** (sin escribir nada en ellos): se ve el formulario en GitHub, Steam, Microsoft, Spotify, LinkedIn, Netflix y Facebook (tras su aviso de cookies). Instagram enseña su aviso. No salen: Discord (pide WebAssembly), Dropbox (decodifica mal unos datos suyos) y Apple. GitLab y Wikipedia piden verificar que no se es un robot, y Reddit bloquea la conexión: eso no se esquiva.
+- **Para mirar un inicio de sesión de verdad**: `TOBY_ACCESO=1 ./run.sh`. No apunta lo que se escribe. `TOBY_REGISTRO` sí, contraseñas incluidas: nunca al iniciar sesión.
 - **No abrir en pruebas automáticas páginas que incrustan a Google** (LinkedIn, Netflix, Spotify con reCAPTCHA…): también es llamar a Google.
 - **Recordar la sesión**: `vault.rs`. Se borra todo desde Ajustes.
 - Pruebas: `cargo test -- --ignored acceso --test-threads=1` (un sitio y un proveedor de verdad en este equipo) y `--ignored almacen` (almacén de claves real).

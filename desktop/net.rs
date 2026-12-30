@@ -658,8 +658,9 @@ pub fn load_with(
         let got = transfer(&current, Some(jar), body.take().as_ref(), false, true, referer(&from, &current));
         // Lo que no se puede abrir también tiene su página: dice qué ha pasado.
         let told = |html: String, url: String| Ok((web::render_viewport(&html, &url, 1.0, false, viewport), url, None));
-        let (raw, status, final_url, mime) = match got { Ok(g) => g, Err(e) => return told(crate::notice::unreachable(&current, &e), current) };
+        let (raw, status, final_url, mime) = match got { Ok(g) => g, Err(e) => { web::live::diary("página", &format!("NO SE ABRE {current} : {e}")); return told(crate::notice::unreachable(&current, &e), current) } };
         if status.starts_with(['4', '5']) && raw.iter().all(u8::is_ascii_whitespace) { return told(crate::notice::refused(&final_url, &status), final_url) }
+        web::live::diary("página", &format!("{status} {final_url}"));
         let html = web::decode_html(&raw, &mime);
         // Standard <meta http-equiv="refresh"> redirect (e.g. Google -> ?gbv=1).
         if let Some(target) = meta_refresh_url(&html) {
@@ -677,6 +678,7 @@ pub fn load_with(
             eprintln!("{final_url}: {} de {} scripts, navega a {:?}, {} cookies", page.scripts.0, page.scripts.1, page.effects.navigation, page.effects.cookies.len());
             for line in page.script_log.iter().take(40) { eprintln!("  {}", line.chars().take(300).collect::<String>()); }
         }
+        if web::live::watching() { web::live::diary("página", &format!("lista: {} de {} scripts", page.scripts.0, page.scripts.1)); for l in page.script_log.iter().filter(|l| l.starts_with("error") || l.starts_with("script sin")) { web::live::diary("aviso", l) } }
         commit_cookies(&page.effects.cookies, &final_url, jar);
         let dest = page
             .effects

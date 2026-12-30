@@ -277,6 +277,7 @@ impl Browser {
         match word {
             Word::Open { to, url, name, from, base } => {
                 if self.tabs.len() >= 60 || url != "about:blank" && !android::valid(&url) { return }
+                web::live::diary("ventana", &format!("la página abre otra: {url}"));
                 self.remember_tab();
                 let seat = Seat { window: to, opener: from.map(|f| (f, base.clone())), name, from: String::new() };
                 // Al lado de la que la abre.
