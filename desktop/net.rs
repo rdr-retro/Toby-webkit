@@ -307,6 +307,47 @@ static NARROW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 pub fn agent(_: (f32, f32)) -> &'static str { agent_now() }
 fn agent_now() -> &'static str { web::user_agent((if NARROW.load(std::sync::atomic::Ordering::Relaxed) { 400.0 } else { 1000.0 }, 0.0)) }
 
+/// Carpeta de esta sesión, solo para esta persona: cookies y lo que está de
+/// paso. Donde el sistema la ofrece, vive en memoria y no llega al disco.
+pub fn private_dir() -> &'static Path {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| cfg!(unix) && d.is_dir()).unwrap_or_else(std::env::temp_dir);
+        let pid = std::process::id();
+        for n in 0..100 {
+            let dir = base.join(if n == 0 { format!("toby-nav-{pid}") } else { format!("toby-nav-{pid}-{n}") });
+            // Tiene que ser nueva: si ya está, puede haberla puesto otro.
+            if make_private(&dir).is_ok() { return dir }
+        }
+        panic!("no se puede crear una carpeta privada en {}", base.display())
+    })
+}
+fn make_private(dir: &Path) -> std::io::Result<()> {
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
+}
+/// Al salir no queda nada de la sesión.
+pub fn leave_nothing() { let _ = fs::remove_dir_all(private_dir()); }
+/// Restos de otras veces que acabaron mal: solo los de programas que ya no están.
+pub fn sweep() {
+    let mut places = vec![std::env::temp_dir()];
+    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR") { places.push(d.into()) }
+    for e in places.iter().filter_map(|p| fs::read_dir(p).ok()).flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix("asteroid-desktop-cookies-").and_then(|r| r.strip_suffix(".txt")).or(name.strip_prefix("toby-nav-")) else { continue };
+        let Ok(pid) = rest.split('-').next().unwrap_or("").parse::<u32>() else { continue };
+        if pid == std::process::id() || !gone(pid, &e) { continue }
+        let _ = if e.file_type().is_ok_and(|t| t.is_dir()) { fs::remove_dir_all(e.path()) } else { fs::remove_file(e.path()) };
+    }
+}
+fn gone(pid: u32, e: &fs::DirEntry) -> bool {
+    if cfg!(target_os = "linux") { return !Path::new(&format!("/proc/{pid}")).exists() }
+    // Sin forma sencilla de preguntarlo, se espera un par de días.
+    e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > Duration::from_secs(2 * 86400)))
+}
+
 /// Fichero de cookies de esta sesión. Se cambia de uno en uno.
 static JAR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
@@ -342,7 +383,7 @@ pub fn exchange(ask: &NetAsk) -> Result<NetReply, String> {
     if !valid(&ask.url) { return Err("URL no admitida".into()) }
     let jar = if ask.cookies { JAR.lock().unwrap().clone() } else { None };
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let own = |what: &str| std::env::temp_dir().join(format!("toby-{}-{n}-{what}", std::process::id()));
+    let own = |what: &str| private_dir().join(format!("{n}-{what}"));
     let (heads, sent, mine) = (own("cabeceras"), own("cuerpo"), own("cookies"));
     let before = jar.as_ref().map(|p| fs::read_to_string(p).unwrap_or_default());
     let mut cmd = Command::new("curl");
@@ -1227,7 +1268,7 @@ pub fn fetch_images_async(
         }
 
         let tmp_jar: Option<PathBuf> = jar.filter(|p| p.exists()).and_then(|src| {
-            let dst = std::env::temp_dir().join(format!(
+            let dst = private_dir().join(format!(
                 "asteroid-img-jar-{}-{}.txt",
                 std::process::id(),
                 page_id
@@ -1276,6 +1317,23 @@ pub fn fetch_images_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_session_is_kept_where_nobody_else_can_read() {
+        let dir = private_dir();
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(dir).unwrap().permissions()) & 0o777, 0o700);
+        assert!(make_private(dir).is_err(), "no se usa una que ya estaba");
+        // El 4 000 000 000 no puede ser de nadie; el nuestro sí.
+        let (old, live) = (std::env::temp_dir().join("asteroid-desktop-cookies-4000000000.txt"), std::env::temp_dir().join(format!("asteroid-desktop-cookies-{}.txt", std::process::id())));
+        fs::write(&old, "x").unwrap();
+        fs::write(&live, "x").unwrap();
+        sweep();
+        if cfg!(target_os = "linux") { assert!(!old.exists()) }
+        assert!(live.exists());
+        let _ = (fs::remove_file(&old), fs::remove_file(&live));
+    }
 
     #[test]
     fn cookies_of_parallel_requests_are_joined() {

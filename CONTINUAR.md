@@ -29,7 +29,7 @@ Los archivos `vm/web.rs`, `vm/ecma/`, `vm/js.rs`, `vm/css_*.rs` y `vm/svg.rs` es
 
 1. Máscaras, degradados de verdad (hoy, la media de sus colores), `<use>` en SVG y fuentes WOFF antiguas.
 2. `z-index` negativo y transiciones.
-3. Tiempo de carga de GitHub y BBC.
+3. Tiempo de carga de GitHub: unos 6 s son cálculo nuestro.
 4. Comprobar a mano el captcha de Google y vídeos y formularios incrustados.
 5. Llevar `desktop/flow.rs` y la pintura a ASTEROID y servir con ellos `android.webkit.WebView`.
 
@@ -48,7 +48,7 @@ Está en `vm/ecma/`, escrito desde cero: `lex` y `parse` leen, `compile` traduce
 
 Lo que hizo un script antes de fallar se queda hecho, como en cualquier navegador.
 
-Pendiente: un módulo no ve las funciones de otro que lo pide a él hasta que ese se ejecuta; «atrás» tras `history.pushState` sale de la página en vez de volver un paso; `getComputedStyle` da valores por defecto, no los de las hojas de estilo.
+Pendiente: un módulo no ve las funciones de otro que lo pide a él hasta que ese se ejecuta.
 
 ## Páginas vivas
 

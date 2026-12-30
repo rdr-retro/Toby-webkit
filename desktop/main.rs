@@ -211,10 +211,7 @@ fn link_at(links: &[LinkRect], x: f32, y: f32) -> Option<String> {
 }
 
 fn prepare_jar() -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "asteroid-desktop-cookies-{}.txt",
-        std::process::id()
-    ));
+    let path = android::private_dir().join("cookies.txt");
     if !path.exists() {
         let _ = fs::write(&path, "# Netscape HTTP Cookie File\n");
     }
@@ -2197,45 +2194,53 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
 }
 
 fn main() {
+    android::sweep();
+    let code = start();
+    android::leave_nothing();
+    if code != 0 { std::process::exit(code) }
+}
+
+fn start() -> i32 {
     let cli = match parse_cli() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Error: {e}");
-            std::process::exit(2);
+            return 2;
         }
     };
     if cli.self_test {
         if let Err(e) = run_self_test() {
             eprintln!("Self-test fallo: {e}");
-            std::process::exit(1);
+            return 1;
         }
-        return;
+        return 0;
     }
     if cli.bench {
         if let Err(e) = run_bench(&cli.url, cli.size) {
             eprintln!("Banco fallo: {e}");
-            std::process::exit(1);
+            return 1;
         }
-        return;
+        return 0;
     }
     if let (Some(out), false) = (&cli.screenshot, cli.presses.is_empty() && std::env::var_os("TOBY_MENU").is_none()) {
         if let Err(e) = run_presses(&cli.url, out, cli.size, cli.wait_ms, &cli.presses, cli.typed.as_deref()) {
             eprintln!("Fallo: {e}");
-            std::process::exit(1);
+            return 1;
         }
-        return;
+        return 0;
     }
     if let Some(out) = cli.screenshot {
         if let Err(e) = run_headless_screenshot(&cli.url, &out, cli.size, cli.wait_ms, cli.typed.as_deref()) {
             eprintln!("Screenshot fallo: {e}");
-            std::process::exit(1);
+            return 1;
         }
-        return;
+        return 0;
     }
     if let Err(e) = run_window(cli.url, cli.size) {
         eprintln!("Error de ventana: {e}");
-        std::process::exit(1);
+        return 1;
     }
+    0
 }
 
 #[cfg(test)]

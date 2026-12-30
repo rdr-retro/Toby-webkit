@@ -57,7 +57,7 @@ Atajos de teclado y ratón:
 | Recargar | `F5` o `Ctrl+R` |
 | Salir | `Ctrl+Q` o cerrar la ventana |
 
-El historial en memoria conserva hasta 15 páginas de la sesión. Las cookies se guardan en un archivo temporal (`asteroid-desktop-cookies-<pid>.txt` en la carpeta temporal del sistema) y se borran al cerrar limpiamente.
+El historial en memoria conserva hasta 15 páginas de la sesión. Las cookies duran lo que la sesión: van en una carpeta que solo puede leer tu usuario (en memoria, donde el sistema lo permite) y se borran al salir.
 
 Es un prototipo para pruebas con páginas públicas. No tiene el aislamiento de un navegador de producción. Evita introducir credenciales o información privada.
 
@@ -84,7 +84,7 @@ cargo test --locked --offline google_ -- --ignored --nocapture --test-threads=1
 ## Componentes y límites
 
 - `vm/css_grid.rs` lee las pistas de `display: grid`. `vm/web.rs` construye el árbol HTML, carga hojas de estilo internas y externas y genera una vista de texto y un árbol visual. Los módulos `vm/css_*.rs` resuelven selectores, colores, unidades y propiedades de caja. El soporte para CSS y SVG es parcial: faltan máscaras y degradados de verdad. Las consultas de medios se evalúan al cargar la página.
-- `vm/ecma/` es el motor de JavaScript, escrito desde cero: lectura, compilador, máquina virtual, recolector de memoria, expresiones regulares, biblioteca del lenguaje, módulos (`import`, `export`, `importmap`) y las API de la página. Las clases de caracteres de `unicode.txt` salen de los datos públicos de Unicode. También los `iframe`, aislados por sitio, y los `Worker`. `getComputedStyle` aún da valores por defecto.
+- `vm/ecma/` es el motor de JavaScript, escrito desde cero: lectura, compilador, máquina virtual, recolector de memoria, expresiones regulares, biblioteca del lenguaje, módulos (`import`, `export`, `importmap`) y las API de la página. Las clases de caracteres de `unicode.txt` salen de los datos públicos de Unicode. También los `iframe`, aislados por sitio, y los `Worker`.
 - `desktop/main.rs` gestiona la ventana, el bucle de eventos, el historial en memoria, las pestañas en memoria, los workers de carga (descartando resultados antiguos), las imágenes asíncronas y la CLI (`--screenshot`, `--size`, `--wait`, `--self-test`).
 - `desktop/chrome.rs` dibuja por software el botón circular `ic_menu` y el menú lateral deslizante (geometría, colores y animación de `WebActivity.java`: filas `Inicio` y `Ajustes`, pie `Nueva pestaña` + `ic_tabs`, lista de pestañas y composición con esquinas `48px` y velo `0x16000000`), y define las páginas locales `about:inicio` y `about:ajustes` que sirve `desktop/net.rs` sin curl.
 - `desktop/flow.rs` (con `flow_flex.rs` y `flow_table.rs`) coloca las cajas: bloques con márgenes que se juntan, texto en línea, flotantes, flex, rejilla, tablas y posicionadas. No depende de la ventana, para poder compartirlo con el WebView de ASTEROID. `desktop/layout.rs` prepara el árbol y lo recorre para pintar. `desktop/paint.rs` pinta fondos, bordes, cajas, sombras, trazos vectoriales redondeados, bloques (`blit`), SVG básico y texto sobre un `Pixmap` premultiplicado; `desktop/fonts.rs` rasteriza contornos de las fuentes TTF embebidas en `desktop/fonts/` mediante `ab_glyph` (sin rasterizador de fuentes del sistema), y `desktop/woff.rs` lee las fuentes WOFF2 de las páginas con ayuda de `brotli-decompressor` (BSD-3-Clause/MIT).

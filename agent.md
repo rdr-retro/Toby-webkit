@@ -40,17 +40,18 @@ En ASTEROID, con el motor nuevo en una copia de prueba: la app Toby nav y un Web
 - **Abrir la página de acceso no es tener servicios de Google Play.** Hace falta además un componente que guarde la cuenta y dé permisos a las apps. Los de Google son privados y no se pueden repartir con ASTEROID; microG es una alternativa libre que habría que estudiar, con su licencia.
 - **Play Integrity y la certificación del dispositivo no se falsifican** (norma de ASTEROID). Las apps que las exigen, como muchas de bancos, no funcionarán.
 - Entrar en Play desde un cliente no oficial puede ir contra sus condiciones y acabar en un bloqueo de la cuenta. Las pruebas las hace Raúl, mejor con una cuenta secundaria.
-- **Los marcos no están aislados por procesos y las cookies del escritorio están en un archivo temporal sin cifrar.** Hay que resolver el guardado seguro antes de recomendar a nadie que meta su cuenta.
+- **Los marcos no están aislados por procesos **. Las cookies duran una sesión, en una carpeta que solo lee su usuario. Para recordar la cuenta entre sesiones hay que cifrarlas con el almacén de claves de cada sistema; sin él, no se guardan.
 - Las contraseñas las escribe la persona. Nunca van en código, pruebas, registros ni commits. `TOBY_REGISTRO` anota lo que se escribe: no usarlo al iniciar sesión.
 
 ## Pasos, por orden
 
 1. ~~Arreglar los fallos de script de las páginas de Google.~~ Hecho.
-2. ~~Fuentes web, imágenes SVG, `::before` y `::after`.~~ Hecho. Falta `getComputedStyle` con valores reales.
-   Después: «atrás» dentro de una página y el tiempo de carga.
+2. ~~Fuentes web, imágenes SVG, `::before` y `::after`.~~ Hecho. También `getComputedStyle`.
+   Hechos además «atrás» dentro de una página, la descarga por tandas y la carpeta privada de la sesión.
 3. Sacar la vista a una pieza común y usarla en `android.webkit.WebView`, con toques, teclado y desplazamiento.
 4. Completar lo que usan las apps al iniciar sesión: `CookieManager`, `addJavascriptInterface`, `evaluateJavascript`, `shouldOverrideUrlLoading` y ventanas nuevas.
-5. Guardar cookies y sesión de forma segura en los tres sistemas.
+5. Recordar la sesión entre arranques, cifrada con el almacén de claves de Windows, macOS y Linux.
+   Captcha: Raúl lo completa pero Google no lo valida. Comprobado que el justificante se envía; falta saber qué mensaje sale.
 6. Raúl prueba a entrar con una cuenta secundaria, primero en el navegador y después en el WebView.
 7. Estudiar microG y decidir cómo se llega a Play Store.
 8. Probar en Windows y macOS de verdad.

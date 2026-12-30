@@ -86,7 +86,7 @@ pub fn warm(urls: &[String]) {
 fn batch(list: &[(String, String)], left: &mut [bool]) -> Option<()> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("toby-tanda-{}-{n}", std::process::id()));
+    let dir = super::private_dir().join(format!("tanda-{n}"));
     std::fs::create_dir(&dir).ok()?;
     let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let file = |i: usize| dir.join(i.to_string());
