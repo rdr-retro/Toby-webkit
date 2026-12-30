@@ -297,6 +297,9 @@ pub fn valid(url: &str) -> bool {
     (scheme == "https" || scheme == "http") && !authority.contains('@')
 }
 
+/// Lo más que se baja de una vez. Hay programas de una sola pieza que pasan de 13 MB.
+const MOST_BYTES: &str = "40000000";
+
 /// Petición de un script de la página.
 #[derive(Debug, Clone)]
 pub struct NetAsk {
@@ -405,7 +408,7 @@ pub fn exchange(ask: &NetAsk) -> Result<NetReply, String> {
     let (heads, sent, mine) = (own("cabeceras"), own("cuerpo"), own("cookies"));
     let before = jar.as_ref().map(|p| fs::read_to_string(p).unwrap_or_default());
     let mut cmd = Command::new("curl");
-    cmd.args(["-q", "-gsS", "-L", "--max-redirs", "8", "--proto", "=https,http", "--proto-redir", if ask.url.starts_with("https:") { "=https" } else { "=https,http" }, "--max-time", "25", "--max-filesize", "8000000", "-A", agent_now(), "-H", "Accept-Language: es-ES,es;q=0.9", "-H", "@-", "-D"]).arg(&heads);
+    cmd.args(["-q", "-gsS", "-L", "--max-redirs", "8", "--proto", "=https,http", "--proto-redir", if ask.url.starts_with("https:") { "=https" } else { "=https,http" }, "--max-time", "25", "--max-filesize", MOST_BYTES, "-A", agent_now(), "-H", "Accept-Language: es-ES,es;q=0.9", "-H", "@-", "-D"]).arg(&heads);
     squeeze(&mut cmd);
     if let Some(text) = &before {
         fs::write(&mine, text).map_err(|e| e.to_string())?;
@@ -530,7 +533,7 @@ fn request(url: &str, headers: &[(String, String)], follow: bool) -> Result<(Res
         "--max-time",
         "25",
         "--max-filesize",
-        "8000000",
+        MOST_BYTES,
         "-A",
         agent_now(),
         "-H",
@@ -755,7 +758,7 @@ fn carry(url: &str, jar: Option<&Path>, body: Option<&(String, Vec<u8>)>, image:
         "--max-time",
         if image { "6" } else { "25" },
         "--max-filesize",
-        if image { "2000000" } else { "8000000" },
+        if image { "2000000" } else { MOST_BYTES },
         "-A",
         agent_now(),
         "-H",

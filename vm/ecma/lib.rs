@@ -1209,6 +1209,7 @@ fn run(vm: &mut Vm, i: Id, r: &Regex, s: &Str) -> Res<Option<Vec<i32>>> {
     let keep = r.global || r.sticky;
     let from = if keep { let v = vm.r(i).props.get(k::lastIndex).map_or(Num(0.0), |p| p.val.clone()); vm.to_len(&v)? } else { 0 };
     let got = if from > s.len() { None } else { r.exec(s, from, r.sticky).map_err(Err::Stop)? };
+    if let Some(g) = &got { vm.last_match = Some((s.clone(), g.clone())) }
     if keep { let n = got.as_ref().map_or(0, |g| g[1]); vm.set(&Obj(i), k::lastIndex, Num(n as f64), true)? }
     Ok(got)
 }
@@ -1256,6 +1257,11 @@ fn regexps(vm: &mut Vm, g: Id) {
         Ok(r)
     });
     vm.getter(ctor, "[Symbol.species]", |_, c| Ok(c.this.clone()), None);
+    // Restos de los primeros navegadores que aún se usan.
+    fn part<const N: usize>(vm: &mut Vm, _: &Cx) -> Res { Ok(vm.last_match.clone().map_or(Str(vm.empty.clone()), |(s, m)| if N * 2 < m.len() && m[N * 2] >= 0 { piece(&s, &m, N) } else { Str(Str::latin(b"")) })) }
+    fn side(vm: &mut Vm, after: bool) -> Res { Ok(vm.last_match.clone().map_or(Str(vm.empty.clone()), |(s, m)| Str(if after { s.slice(m[1] as usize, s.len()) } else { s.slice(0, m[0] as usize) }))) }
+    let kept: [(&str, Native); 15] = [("$1", part::<1>), ("$2", part::<2>), ("$3", part::<3>), ("$4", part::<4>), ("$5", part::<5>), ("$6", part::<6>), ("$7", part::<7>), ("$8", part::<8>), ("$9", part::<9>), ("lastMatch", part::<0>), ("$&", part::<0>), ("leftContext", |vm, _| side(vm, false)), ("$`", |vm, _| side(vm, false)), ("rightContext", |vm, _| side(vm, true)), ("$'", |vm, _| side(vm, true))];
+    for (n, f) in kept { vm.getter(ctor, n, f, None) }
     let e = vm.method(pr, "exec", 1, |vm, c| { let (i, r) = this_regex(vm, &c.this)?; let s = vm.to_str(&c.a(vm, 0))?; Ok(match run(vm, i, &r, &s)? { Some(m) => hit(vm, &r, &s, &m), None => Null }) });
     let _ = e;
     vm.method(pr, "test", 1, |vm, c| { let s = vm.to_str(&c.a(vm, 0))?; if custom(vm, &c.this)?.is_some() { let r = exec_any(vm, &c.this, &s)?; return Ok(Bool(!matches!(r, Null))) } let (i, r) = this_regex(vm, &c.this)?; Ok(Bool(run(vm, i, &r, &s)?.is_some())) });
