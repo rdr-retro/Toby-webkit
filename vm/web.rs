@@ -3526,7 +3526,7 @@ fn watch_page(
 fn inject_metadata_fallback(root: &mut Node, viewport: (f32, f32)) {
     fn visible_text(node: &Node, out: &mut String) {
         // Con saber que hay algo escrito basta.
-        if out.trim_start().len() > 100 { return }
+        if out.trim().len() > 100 { return }
         match node {
             Node::Text(t) => out.push_str(t),
             Node::Element(el) => {
@@ -4963,6 +4963,13 @@ mod tests {
         }).unwrap();
         assert_eq!(area.border_widths, [12., 0., 12., 0.]);
         assert_eq!(area.border_color >> 24, 0);
+    }
+
+    #[test]
+    fn blanks_do_not_count_as_text() {
+        let html = format!("<!doctype html><meta property=og:title content=Resumen><meta property=og:image content=https://e.org/a.png><meta property=og:description content=reserva><body><p>a{}</p><p>Aquí está la página de verdad, con su texto.</p>", " ".repeat(300));
+        let page = render_with_scripts(&html, "https://e.org/", 1., false);
+        assert!(page.text.contains("de verdad") && !page.text.contains("reserva"), "{}", page.text);
     }
 
     #[test]
