@@ -134,6 +134,7 @@ pub struct Page {
     ports: HashMap<u64, (u16, u16)>,
     /// Se está atendiendo a algo que ha hecho la persona.
     gesture: bool,
+    shared: HashMap<String, Val>,
     /// Documento donde está el ratón.
     under: u16,
     pub modules: HashMap<u16, loader::Known>,
@@ -280,7 +281,7 @@ fn host(vm: &mut Vm, h: Id) {
         let look = page(vm).looks.1.get(&(n, side)).cloned().flatten();
         Ok(look.and_then(|l| l.value(&k)).map_or(Null, |v| js(&v)))
     });
-    on!("shadow", 2, |vm, c| { let (e, r) = (need(vm, c, 0)?, need(vm, c, 1)?); let d = dom(vm); d.m(e).inner = Some(r); d.version += 1; Ok(Undef) });
+    on!("shadow", 2, |vm, c| { let (e, r) = (need(vm, c, 0)?, need(vm, c, 1)?); let d = dom(vm); d.m(e).inner = Some(r); d.m(r).host = Some(e); d.version += 1; Ok(Undef) });
     on!("css", 2, |vm, c| { let e = need(vm, c, 0)?; let s = vm.to_str(&c.a(vm, 1))?; let d = dom(vm); d.clear(e); let doc = d.n(e).doc; let t = d.text_node(s, doc); d.insert(e, t, None); Ok(Undef) });
     on!("write", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; write(vm, &s)?; Ok(Undef) });
     on!("timer", 4, |vm, c| {
@@ -317,6 +318,8 @@ fn host(vm: &mut Vm, h: Id) {
     on!("unb64", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; Ok(unb64(&s).map_or(Null, |b| Str(Str::latin(&b)))) });
     on!("randomBytes", 1, |vm, c| { let Obj(i) = c.a(vm, 0) else { return Ok(Undef) }; if let Class::Typed(b, k, off, _) = vm.r(i).class { let n = vm.typed_len(i) * k.size(); let r = random(n); if let Some(b) = vm.buffer(b) { b.borrow_mut()[off..off + n].copy_from_slice(&r) } } Ok(Undef) });
     on!("digest", 2, |vm, c| { let (a, v) = (vm.text(&c.a(vm, 0))?, c.a(vm, 1)); let b = bytes_of(vm, &v); Ok(match digest(&a, &b) { Some(d) => bytes_val(vm, d), None => Null }) });
+    // Un símbolo interno, el mismo en todos los documentos.
+    on!("shared", 1, |vm, c| { let k = vm.text(&c.a(vm, 0))?; if let Some(s) = page(vm).shared.get(&k) { return Ok(s.clone()) } let s = Val::Sym(vm.names.symbol(Str::new(&k))); page(vm).shared.insert(k, s.clone()); Ok(s) });
     on!("ordered", 2, |vm, c| { let n = need(vm, c, 0)?; if c.n > 1 { let v = c.a(vm, 1).truth(); if v { page(vm).ordered.insert(n); } else { page(vm).ordered.remove(&n); } } Ok(Bool(page(vm).ordered.contains(&n))) });
     on!("moduleUrl", 2, |vm, c| { let (s, b) = (vm.text(&c.a(vm, 0))?, vm.text(&c.a(vm, 1))?); let r = vm.realm; Ok(page(vm).modules.entry(r).or_default().resolve(&s, &b).map_or(Null, |u| js(&u))) });
     on!("moduleFetch", 2, |vm, c| { let u = vm.text(&c.a(vm, 0))?; let f = c.a(vm, 1); let r = vm.realm; let p = page(vm); p.next += 1; let id = p.next; p.calls.insert(id, (f, r)); p.tasks.push_back(Task::Load(r, u, id)); Ok(Undef) });
@@ -983,6 +986,14 @@ pub fn run(root: &mut Tree, title: &mut String, log: &mut Vec<String>, base: &st
     let mut vm = Vm::new_bare();
     vm.data = Box::new(Data { dom: Dom::default(), protos: vec![], bases: vec![], focus: None, paths: HashMap::new(), watching: HashSet::new(), doc_of: |vm| world(vm).doc, more: Box::new(Page { start: Some(Instant::now()), view: viewport, live: live.is_some(), post: live.as_ref().map(|l| l.post.clone()), ..Page::default() }) });
     vm.extra_roots = Some(roots);
+    vm.named = Some(|vm, k| {
+        if k.index().is_some() || vm.names.is_symbol(k) { return None }
+        let name = vm.names.text(k);
+        let w = world(vm);
+        if w.owner.is_some() || name.is_empty() { return None }
+        let doc = w.doc;
+        dom(vm).by_id(doc, &name).map(|n| wrap(vm, n))
+    });
     vm.importer = Some(|vm, v| { let d = world(vm).doc; let base = base_of(vm, d); let f = helper(vm, vm.realm, "load")?; vm.call(&f, &Undef, &[v, js(&base)]) });
     let doc = dom(&mut vm).document(top);
     let had = title.clone();
@@ -1476,6 +1487,12 @@ mod tests {
         for (n, k) in [(ids[2], 3), (free, 0), (ids[0], 1), (ids[1], 2)] { in_line(&mut vm, n, 0, "x".into(), Some(format!("l.push({k})"))) }
         let v = vm.eval_script("l.join()", "x").ok().unwrap();
         assert_eq!(vm.text(&v).ok().unwrap(), "0,1,2,3");
+    }
+    #[test]
+    fn an_event_made_here_can_be_sent_inside_a_frame() {
+        let html = "<!doctype html><title>x</title><body><iframe id=f srcdoc=\"<div id=d><b id=b></b></div><script>var l=[];d.addEventListener('x',function(e){l.push('d'+e.eventPhase+e.target.id+e.detail)});b.onclick=function(e){l.push('clic',e instanceof parent.MouseEvent)};addEventListener('x',function(){l.push('w')})</script>\"></iframe><script>document.getElementById('f').onload=function(){var w=this.contentWindow,b=w.document.getElementById('b');b.dispatchEvent(new CustomEvent('x',{bubbles:true,detail:7}));b.dispatchEvent(new MouseEvent('click',{bubbles:true}));try{b.dispatchEvent({})}catch(e){w.l.push(e.name)}document.title=w.l.join()}</script>";
+        let page = crate::web::render_with_scripts(html, "https://e.org/a", 1., true);
+        assert_eq!(page.title, "d3b7,w,clic,true,TypeError", "{:#?}", page.script_log);
     }
     #[test]
     fn a_clock_can_keep_ticking() {

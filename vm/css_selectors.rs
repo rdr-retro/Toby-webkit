@@ -312,7 +312,18 @@ fn compound(
                 } else {
                     None
                 };
-                if matches!(name.as_str(), "is" | "not" | "where") {
+                if matches!(name.as_str(), "host" | "slotted") {
+                    // Quien tiene la sombra, o lo que se reparte en un `<slot>`.
+                    weight.1 += (name == "host") as u32;
+                    hit &= name == "slotted" || el.is_some_and(|e| e.attr(super::SCOPE_HOST).is_some());
+                    if let Some(arg) = arg {
+                        let parts = tokens(arg.trim())?;
+                        if parts.len() != 1 { return None; }
+                        let (yes, w) = compound(&parts[0], path, depth + 1, budget)?;
+                        weight = (weight.0 + w.0, weight.1 + w.1, weight.2 + w.2);
+                        hit &= yes;
+                    } else if name == "slotted" { return None; }
+                } else if matches!(name.as_str(), "is" | "not" | "where") {
                     let mut any = false;
                     let mut strongest = (0, 0, 0);
                     for choice in css_values::split(arg?, ',') {
@@ -451,11 +462,38 @@ impl Sheet {
         for class in el.attr("class").unwrap_or("").split_whitespace() { add('.', class) }
         found.sort_unstable();
         found.dedup();
-        found.into_iter().map(|i| &self.rules[i as usize]).filter(|r| matches(path, &r.selector)).collect()
+        let rules = found.into_iter().map(|i| &self.rules[i as usize]);
+        if !path.iter().any(|e| e.attr(super::SCOPE_HOST).is_some()) { return rules.filter(|r| r.scope.is_none() && matches(path, &r.selector)).collect(); }
+        // El camino de cada ámbito: solo lo suyo y, en una sombra, su dueño.
+        let mut ways: Vec<(Option<&str>, Vec<&Element>)> = Vec::new();
+        let mut rules: Vec<&Rule> = rules.filter(|r| {
+            let scope = r.scope.as_deref();
+            let k = ways.iter().position(|w| w.0 == scope).unwrap_or_else(|| {
+                let last = path.len() - 1;
+                ways.push((scope, path.iter().enumerate().filter(|(i, e)| *i == last || e.attr(super::SCOPE) == scope || scope.is_some() && e.attr(super::SCOPE_HOST) == scope).map(|(_, e)| *e).collect()));
+                ways.len() - 1
+            });
+            in_scope(path, r) && matches(&ways[k].1, &r.selector)
+        }).collect();
+        // Lo que dice quien usa el elemento manda sobre lo que dice su sombra.
+        let own = el.attr(super::SCOPE);
+        rules.sort_by_key(|r| r.scope.as_deref() == own);
+        rules
     }
 }
 
-/// Lo más concreto que pide una parte: un id, una clase o una etiqueta.
+/// Las reglas de una sombra son para lo de dentro y, con `:host`, para quien la
+/// tiene; las de la página no entran en ninguna.
+fn in_scope(path: &[&Element], r: &Rule) -> bool {
+    let Some(el) = path.last() else { return false };
+    let own = el.attr(super::SCOPE);
+    let Some(s) = r.scope.as_deref() else { return own.is_none() };
+    let last = r.selector.last().map_or("", String::as_str);
+    if last.starts_with(":host") { el.attr(super::SCOPE_HOST) == Some(s) }
+    else if last.starts_with(":slotted") { path.iter().rev().nth(1).is_some_and(|p| p.tag == "slot" && p.attr(super::SCOPE) == Some(s)) }
+    else { own == Some(s) }
+}
+
 fn key(part: &str) -> Option<(char, String)> {
     let mut s = part;
     let mut best: Option<(char, String)> = None;
@@ -637,6 +675,12 @@ fn rules(mut rest: &str, vp: Viewport, depth: u8, out: &mut Vec<Rule>, budget: &
             let mut part = part.trim();
             let mut side = 0;
             for (end, n) in [("::before", 1), (":before", 1), ("::after", 2), (":after", 2)] { if let Some(p) = part.strip_suffix(end) { (part, side) = (p, n); break } }
+            // `slot::slotted(a)`: un hijo del `<slot>`, aunque venga de fuera.
+            let inside;
+            if let Some((slot, given)) = part.split_once("::slotted(") {
+                inside = format!("{slot}{} > :slotted({given}", if slot.is_empty() || slot.ends_with([' ', '>', '+', '~']) { "slot" } else { "" });
+                part = &inside;
+            }
             if part.contains("::") || part.contains(":before") || part.contains(":after") { continue; }
             // `a > ::before` es de cualquier hijo.
             let any = format!("{part}*");
@@ -655,6 +699,7 @@ fn rules(mut rest: &str, vp: Viewport, depth: u8, out: &mut Vec<Rule>, budget: &
             out.push(Rule {
                 selector,
                 side,
+                scope: None,
                 declarations: declarations.clone(),
                 specificity,
             });

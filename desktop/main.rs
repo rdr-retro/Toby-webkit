@@ -937,6 +937,7 @@ fn parse_cli() -> Result<Cli, String> {
             }
             "--escribe" => cli.typed = Some(args.next().ok_or("--escribe requiere un texto")?),
             "--pulsa" => cli.presses.push(args.next().ok_or("--pulsa requiere un texto")?),
+            "--hasta" => std::env::set_var("TOBY_HASTA", args.next().ok_or("--hasta requiere un trozo de dirección")?),
             "--banco" => cli.bench = true,
             "--self-test" => cli.self_test = true,
             "-h" | "--help" => {
@@ -1100,13 +1101,18 @@ fn run_presses(url: &str, out: &Path, size: (u32, u32), wait_ms: u64, presses: &
     let mut b = Browser::new(jar.clone(), FontBook::new(), latest, req_tx, img_tx, size);
     b.navigate(url, true, None);
     let pump = |b: &mut Browser, ms: u64| {
-        let limit = Instant::now() + Duration::from_secs(40);
+        // TOBY_PACIENCIA: segundos que se le dan a una página muy larga.
+        let most = std::env::var("TOBY_PACIENCIA").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        let limit = Instant::now() + Duration::from_secs(most);
+        let until = std::env::var("TOBY_HASTA").ok();
         let mut quiet = Instant::now();
-        while Instant::now() < limit && (b.loading || quiet.elapsed() < Duration::from_millis(ms)) {
+        while Instant::now() < limit && (b.loading || quiet.elapsed() < Duration::from_millis(ms)) && !until.as_ref().is_some_and(|u| b.current_url.contains(u.as_str())) {
             if b.loading { quiet = Instant::now() }
             for m in stage_rx.try_iter() { b.take_worker(m, None) }
             b.handle_open(None);
             for m in img_rx.try_iter() { b.handle_image(m) }
+            // Como en la ventana: lo que cambia se coloca y se pinta.
+            if !b.loading && (b.layout_dirty || b.paint_dirty) { b.render_frame(); }
             std::thread::sleep(Duration::from_millis(10));
         }
         b.render_frame();
@@ -1161,6 +1167,7 @@ fn run_presses(url: &str, out: &Path, size: (u32, u32), wait_ms: u64, presses: &
         pump(&mut b, wait_ms);
         println!("Escrito «{text}»: {}", b.current_url);
     }
+    println!("Al final: {} «{}»", b.current_url, b.live_title());
     let canvas = b.render_frame();
     if let Some(v) = b.view.as_ref().filter(|_| std::env::var_os("TOBY_REGISTRO").is_some_and(|v| v == "cajas")) { print_boxes(&v.tree, &b.frags, b.root, 0) }
     let _ = fs::remove_file(&jar);

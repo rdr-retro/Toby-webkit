@@ -583,6 +583,8 @@ type Vars = std::sync::Arc<HashMap<String, String>>;
 struct Rule {
     /// 0: el elemento; 1 y 2: lo que se pinta antes y después.
     side: u8,
+    /// Sombra donde vale; sin ella, en la página.
+    scope: Option<std::sync::Arc<str>>,
     selector: Vec<String>,
     declarations: std::sync::Arc<Vec<(String, String, bool)>>,
     specificity: (u32, u32, u32),
@@ -1604,7 +1606,13 @@ fn render_node<'a>(
     }
 }
 
+/// Atributos internos: la sombra donde está un elemento y la que tiene.
+pub(crate) const SCOPE: &str = "\0ambito";
+pub(crate) const SCOPE_HOST: &str = "\0dueno";
+
 struct CssSource {
+    /// Sombra a la que pertenece; vacío, a la página.
+    scope: String,
     text: String,
     base: String,
 }
@@ -1676,8 +1684,11 @@ fn collect_css(
         Node::Element(el) => {
             if el.tag.eq_ignore_ascii_case("style") {
                 let text = el.text();
+                let from = out.len();
                 css_imports(&text, base, out, seen, depth);
+                if let Some(s) = el.attr(SCOPE) { for c in &mut out[from..] { c.scope = s.to_owned() } }
                 out.push(CssSource {
+                    scope: el.attr(SCOPE).unwrap_or("").to_owned(),
                     text,
                     base: base.to_string(),
                 });
@@ -1690,7 +1701,9 @@ fn collect_css(
                 {
                     if let Some(href) = el.attr("href") {
                         let url = resolve_url(base, href);
+                        let from = out.len();
                         fetch_css(&url, out, seen, depth);
+                        if let Some(s) = el.attr(SCOPE) { for c in &mut out[from..] { c.scope = s.to_owned() } }
                     }
                 }
             }
@@ -1787,6 +1800,7 @@ fn fetch_css(url: &str, out: &mut Vec<CssSource>, seen: &mut Vec<String>, depth:
         css_imports(&text, url, out, seen, depth + 1);
     }
     out.push(CssSource {
+        scope: String::new(),
         text,
         base: url.to_string(),
     });
@@ -3842,7 +3856,7 @@ fn sheet_of(root: &Node, base: &str, enabled: bool, viewport: (f32, f32)) -> (u6
     if !STYLE_KEEP.get() { STYLE_CACHE.with_borrow_mut(|c| c.clear()); }
     let mut key = std::collections::hash_map::DefaultHasher::new();
     (viewport.0.to_bits(), viewport.1.to_bits()).hash(&mut key);
-    for source in &sources { (&source.text, &source.base).hash(&mut key) }
+    for source in &sources { (&source.text, &source.base, &source.scope).hash(&mut key) }
     let key = key.finish();
     let faces = FACES.with_borrow_mut(|f| {
         if !f.iter().any(|x| x.0 == key) {
@@ -3855,7 +3869,8 @@ fn sheet_of(root: &Node, base: &str, enabled: bool, viewport: (f32, f32)) -> (u6
     let rules = ready.unwrap_or_else(|| {
         let mut rules = Vec::new();
         for source in &sources {
-            rules.extend(css_selectors::stylesheet(&rewrite_css_urls(&strip_css_imports(&source.text), &source.base), viewport));
+            let scope: Option<std::sync::Arc<str>> = (!source.scope.is_empty()).then(|| source.scope.as_str().into());
+            rules.extend(css_selectors::stylesheet(&rewrite_css_urls(&strip_css_imports(&source.text), &source.base), viewport).into_iter().map(|mut r| { r.scope = scope.clone(); r }));
         }
         // A igual prioridad manda la última escrita.
         rules.sort_by_key(|r| r.specificity);
@@ -4339,6 +4354,7 @@ mod tests {
     #[test]
     fn resolves_css_variables_in_css_text() {
         let sources = vec![CssSource {
+            scope: String::new(),
             text: ":root{--brand:#123456;--gap:8px} p{color:var(--brand);margin-bottom:var(--gap)}"
                 .to_string(),
             base: "http://example.com/".to_string(),

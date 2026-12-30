@@ -15,7 +15,8 @@ tag(DOMException);
 H.domError = function(n, m){ return new DOMException(m, n); };
 
 // --- Sucesos ---
-var L = Symbol('oyentes'), ON = Symbol('on'), PARENT = Symbol('padre');
+// Los comparten todos los documentos: un suceso puede cruzar de uno a otro.
+var L = H.shared('oyentes'), ON = H.shared('on'), PARENT = H.shared('padre'), RUN = H.shared('lanzar');
 class Event {
   #type; #o; #target = null; #now = null; #phase = 0; #stop = 0; #no = false; #path = []; #busy = false; #time = H.now(); #passive = false;
   constructor(t, o){ if (!arguments.length) throw new TypeError("Failed to construct 'Event': 1 argument required, but only 0 present."); o = o || {}; this.#type = String(t); this.#o = { b: !!o.bubbles, c: !!o.cancelable, k: !!o.composed }; }
@@ -58,6 +59,8 @@ class Event {
     }
   }
 }
+// Un suceso hecho en otro documento del mismo sitio lo lanza su propia clase.
+hide(Event.prototype, RUN, function(o){ return Event.run(this, o); });
 ['NONE', 'CAPTURING_PHASE', 'AT_TARGET', 'BUBBLING_PHASE'].forEach(function(n, i){ var d = { value: i, enumerable: true }; Object.defineProperty(Event, n, d); Object.defineProperty(Event.prototype, n, d); });
 tag(Event);
 function up(o, e){ if (o === G) return null; if (o[PARENT] !== undefined) return o[PARENT]; if (!H.isNode(o)) return null; var p = o.parentNode; if (p) return p; if (o.nodeType === 9) return e.type === 'load' ? null : o.defaultView; if (o.nodeType === 11 && o.host) return e.composed || e.isTrusted ? o.host : null; return null; }
@@ -85,7 +88,7 @@ class EventTarget {
     if (o.signal) o.signal.addEventListener('abort', function(){ me.removeEventListener(t, f, c); });
   }
   removeEventListener(t, f, o){ var me = this === undefined || this === null ? G : this, c = typeof o === 'object' && o ? !!o.capture : !!o, l = me[L] && me[L].get(String(t)); if (!l) return; for (var i = 0; i < l.length; i++) if (l[i].f === f && l[i].c === c) { l[i].gone = true; me[L].set(String(t), l.slice(0, i).concat(l.slice(i + 1))); return; } }
-  dispatchEvent(e){ if (!(e instanceof Event)) throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'."); return Event.run(e, this === undefined || this === null ? G : this); }
+  dispatchEvent(e){ if (!(e instanceof Event)) { if (e && typeof e[RUN] === 'function') return e[RUN](this === undefined || this === null ? G : this); throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'."); } return Event.run(e, this === undefined || this === null ? G : this); }
 }
 tag(EventTarget);
 function on(C, names){ (typeof names === 'string' ? names.split(' ') : names).forEach(function(n){ Object.defineProperty(C.prototype || C, 'on' + n, { configurable: true, enumerable: true, get: function(){ return handler(this === undefined ? G : this, n); }, set: function(f){ var me = this === undefined ? G : this; if (!me[ON]) hide(me, ON, {}); var had = me[ON][n]; me[ON][n] = typeof f === 'function' || f && typeof f === 'object' ? f : null; if (typeof f === 'function' && !had) { if (!me[L]) hide(me, L, new Map()); var l = me[L].get(n) || []; if (!l.some(function(x){ return x.h; })) me[L].set(n, l.concat([{ h: true, f: null }])); } } }); }); }
@@ -96,7 +99,7 @@ function event(name, up, fields, more){
   if (more) Object.getOwnPropertyNames(more).forEach(function(k){ Object.defineProperty(C.prototype, k, Object.assign(Object.getOwnPropertyDescriptor(more, k), { enumerable: false })); });
   tag(C, name); hide(G, name, C); return C;
 }
-var F = Symbol('datos'), KEYS = { ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
+var F = H.shared('datos'), KEYS = { ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
 var mods = { getModifierState(k){ return !!this[F][{ Control: 'ctrlKey', Shift: 'shiftKey', Alt: 'altKey', Meta: 'metaKey' }[k]]; } };
 var CustomEvent = event('CustomEvent', Event, { detail: null }, { initCustomEvent(t, b, c, d){ this.initEvent(t, b, c); this[F].detail = d; } });
 var UIEvent = event('UIEvent', Event, { view: null, detail: 0 }, { get which(){ return this[F].which || 0; } });
@@ -251,7 +254,7 @@ class Element extends Node {
   get scrollTop(){ return H.scroll(this); } set scrollTop(v){ H.scroll(this, +v || 0); } get scrollLeft(){ return 0; } set scrollLeft(v){}
   get clientWidth(){ if (this === document.documentElement || this === document.body && document.compatMode !== 'CSS1Compat') return G.innerWidth; return Math.round(H.rect(this)[2]); } get clientHeight(){ if (this === document.documentElement) return G.innerHeight; return Math.round(H.rect(this)[3]); } get clientTop(){ return 0; } get clientLeft(){ return 0; }
   get scrollWidth(){ return this.clientWidth; } get scrollHeight(){ return Math.max(this.clientHeight, Math.round(H.rect(this)[3])); }
-  attachShadow(o){ if (this[SHADOW]) throw new DOMException('Shadow root cannot be created on a host which already hosts a shadow tree.', 'NotSupportedError'); var r = Object.setPrototypeOf(H.make(document, 11, ''), ShadowRoot.prototype); hide(r, F, { host: this, mode: o && o.mode || 'closed' }); hide(this, SHADOW, r); H.shadow(this, r); return r; }
+  attachShadow(o){ if (this[SHADOW]) throw new DOMException('Shadow root cannot be created on a host which already hosts a shadow tree.', 'NotSupportedError'); var r = Object.setPrototypeOf(H.make(document, 11, ''), ShadowRoot.prototype); hide(r, F, { host: this, mode: o && o.mode || 'closed' }); hide(this, SHADOW, r); H.shadow(this, r); shades.push(r); return r; }
   get shadowRoot(){ var r = this[SHADOW]; return r && r[F].mode === 'open' ? r : null; } get assignedSlot(){ return null; } get slot(){ return this.getAttribute('slot') || ''; } set slot(v){ this.setAttribute('slot', v); } get part(){ return new DOMTokenList(secret, this, 'part'); }
   animate(){ var a = { currentTime: 0, playState: 'finished', effect: null, id: '', cancel(){}, finish(){}, pause(){}, play(){}, reverse(){}, addEventListener(t, f){ if (t === 'finish') setTimeout(f, 0); }, removeEventListener(){}, commitStyles(){}, updatePlaybackRate(){} }; a.finished = a.ready = Promise.resolve(a); setTimeout(function(){ if (typeof a.onfinish === 'function') a.onfinish({ type: 'finish', target: a }); }, 0); return a; } getAnimations(){ return []; }
   setPointerCapture(){} releasePointerCapture(){} hasPointerCapture(){ return false; } requestFullscreen(){ return Promise.reject(new TypeError('Fullscreen request denied')); } requestPointerLock(){} checkVisibility(){ return this.isConnected && getComputedStyle(this).display !== 'none'; } computedStyleMap(){ return new Map(); } setHTMLUnsafe(s){ this.innerHTML = s; } getHTML(){ return this.innerHTML; }
@@ -261,6 +264,8 @@ class Element extends Node {
 var EVENTS = 'abort animationcancel animationend animationiteration animationstart auxclick beforeinput beforetoggle blur cancel canplay canplaythrough change click close contextmenu copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup mousewheel paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate toggle touchcancel touchend touchmove touchstart transitioncancel transitionend transitionrun transitionstart volumechange waiting webkitanimationend webkittransitionend wheel';
 
 // --- Elementos propios de la página ---
+// Raíces de sombra que hay: lo de dentro no se encuentra desde el documento.
+var shades = [];
 var defs = new Map(), byClass = new Map(), waiting = new Map(), raising = [], CE = Symbol('definicion');
 function defOf(e){ return e[CE]; }
 function told(e, d, k, o, n){ if (d.watch.includes(k) && d.changed) safe(function(){ d.changed.call(e, k, o, n, null); }); }
@@ -269,13 +274,13 @@ function upgrade(e, d){ if (e[CE]) return; Object.setPrototypeOf(e, d.C.prototyp
 var IN = Symbol('dentro');
 function joined(e, d){ if (e[IN]) return; hide(e, IN, true); if (d.joined) safe(function(){ d.joined.call(e); }); }
 function left(e, d){ if (!e[IN]) return; hide(e, IN, false); if (d.left) safe(function(){ d.left.call(e); }); }
-function family(n, f){ if (n.nodeType === 1 && n.localName.indexOf('-') > 0) f(n); if (n.nodeType === 1 || n.nodeType === 11 || n.nodeType === 9) { var l = n.queryAll_('*'); for (var i = 0; i < l.length; i++) if (l[i].localName.indexOf('-') > 0) f(l[i]); if (n[SHADOW]) family(n[SHADOW], f); } }
+function family(n, f){ if (n.nodeType === 1 && n.localName.indexOf('-') > 0) f(n); if (n.nodeType === 1 || n.nodeType === 11 || n.nodeType === 9) { var l = n.queryAll_('*'); for (var i = 0; i < l.length; i++) { if (l[i].localName.indexOf('-') > 0) f(l[i]); if (shades.length && l[i][SHADOW]) family(l[i][SHADOW], f); } if (n[SHADOW]) family(n[SHADOW], f); } }
 function entered(n){ if (!defs.size || !n.isConnected) return; family(n, function(e){ var d = defs.get(e.localName); if (!d) return; if (!e[CE]) upgrade(e, d); else joined(e, d); }); }
 function gone(n){ if (!defs.size) return; family(n, function(e){ if (e[CE] && !e.isConnected) left(e, e[CE]); }); }
 class CustomElementRegistry {
   define(n, C, o){ n = String(n); if (typeof C !== 'function') throw new TypeError("Failed to execute 'define' on 'CustomElementRegistry': parameter 2 is not of type 'Function'."); if (!/^[a-z][^A-Z\s]*-[^A-Z\s]*$/.test(n)) throw new DOMException('"' + n + '" is not a valid custom element name', 'SyntaxError'); if (defs.has(n)) throw new DOMException('the name "' + n + '" has already been used with this registry', 'NotSupportedError'); if (byClass.has(C)) throw new DOMException('this constructor has already been used with this registry', 'NotSupportedError');
     var p = C.prototype, w = p.attributeChangedCallback ? C.observedAttributes : [], d = { name: n, C: C, base: o && o.extends, watch: w ? Array.from(w, String) : [], joined: p.connectedCallback, left: p.disconnectedCallback, changed: p.attributeChangedCallback };
-    defs.set(n, d); byClass.set(C, d); if (o && o.extends) return; H.byTag(document, n).forEach(function(e){ upgrade(e, d); }); var q = waiting.get(n); if (q) { waiting.delete(n); q.resolve(C); } }
+    defs.set(n, d); byClass.set(C, d); if (o && o.extends) return; H.byTag(document, n).forEach(function(e){ upgrade(e, d); }); shades.slice().forEach(function(r){ if (r.isConnected) H.byTag(r, n).forEach(function(e){ upgrade(e, d); }); }); var q = waiting.get(n); if (q) { waiting.delete(n); q.resolve(C); } }
   get(n){ var d = defs.get(n); return d && d.C; } getName(C){ var d = byClass.get(C); return d ? d.name : null; } whenDefined(n){ if (defs.has(n)) return Promise.resolve(defs.get(n).C); var q = waiting.get(n); if (!q) waiting.set(n, q = Promise.withResolvers()); return q.promise; } upgrade(n){ family(n, function(e){ var d = defs.get(e.localName); if (d) upgrade(e, d); }); }
 }
 tag(CustomElementRegistry);

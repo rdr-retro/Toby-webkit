@@ -26,6 +26,8 @@ pub struct Nodo {
     pub wrap: Option<Id>,
     /// Lo que guarda un `<template>`, o el documento de un `<iframe>`.
     pub inner: Option<N>,
+    /// De una raíz de sombra: el elemento que la tiene.
+    pub host: Option<N>,
     pub svg: bool,
     pub doc: N,
     /// No se ejecuta: ya se ha hecho, o llegó con `innerHTML`.
@@ -58,7 +60,7 @@ impl Dom {
     pub fn atom(&mut self, s: &str) -> Rc<str> { if let Some(a) = self.names.get(s) { return a.clone() } let a: Rc<str> = Rc::from(s); self.names.insert(s.to_owned(), a.clone()); a }
     pub fn add(&mut self, kind: u8, name: &str, doc: N) -> N {
         let name = self.atom(name);
-        self.nodes.push(Nodo { kind, name, attrs: vec![], text: Str::latin(b""), up: None, kids: vec![], wrap: None, inner: None, svg: false, doc, spent: false, typed: None });
+        self.nodes.push(Nodo { kind, name, attrs: vec![], text: Str::latin(b""), up: None, kids: vec![], wrap: None, inner: None, host: None, svg: false, doc, spent: false, typed: None });
         self.nodes.len() as N - 1
     }
     pub fn n(&self, i: N) -> &Nodo { &self.nodes[i as usize] }
@@ -114,7 +116,9 @@ impl Dom {
         if self.watched { let name = self.atom(""); self.changes.push(Change { kind: 2, on: i, added: vec![], gone: old, prev: None, next: None, name, old: None }) }
     }
     pub fn root(&self, mut i: N) -> N { while let Some(u) = self.n(i).up { i = u } i }
-    pub fn connected(&self, i: N) -> bool { self.n(self.root(i)).kind == DOCUMENT }
+    /// También lo de una sombra está en la página, si lo está quien la tiene.
+    pub fn connected(&self, i: N) -> bool { let mut r = self.root(i); while let Some(h) = self.n(r).host { r = self.root(h) } self.n(r).kind == DOCUMENT }
+    fn shade(&self, i: N) -> Option<N> { let n = self.n(i); n.inner.filter(|r| self.n(*r).host == Some(i)) }
     pub fn contains(&self, a: N, mut b: N) -> bool { loop { if a == b { return true } match self.n(b).up { Some(u) => b = u, None => return false } } }
     /// Siguiente en el orden de la página, sin salir de `top`.
     pub fn after(&self, i: N, top: N) -> Option<N> {
@@ -202,18 +206,25 @@ impl Dom {
         let _ = around;
         list.iter().map(|t| self.load(t, doc, svg, true)).collect()
     }
+    /// A qué ámbito pertenece un elemento y cuál abre, para sus reglas.
+    fn marks(&self, i: N, scope: Option<N>) -> impl Iterator<Item = (String, String)> {
+        scope.map(|s| (crate::web::SCOPE.to_owned(), s.to_string())).into_iter().chain(self.shade(i).map(|s| (crate::web::SCOPE_HOST.to_owned(), s.to_string())))
+    }
+    fn scope_of(&self, i: N) -> Option<N> { let r = self.root(i); self.n(r).host.map(|_| r) }
     /// Un elemento con sus antepasados, cada uno con sus hijos sin nada dentro:
     /// lo justo para saber qué reglas le tocan. Y el camino desde arriba.
     pub fn around(&self, i: N) -> Option<(Element, Vec<usize>)> {
-        let bare = |i: N| { let n = self.n(i); Element { handle: Some(handle(i)), tag: n.name.to_string(), attrs: n.attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), children: vec![] } };
+        let bare = |i: N| { let n = self.n(i); Element { handle: Some(handle(i)), tag: n.name.to_string(), attrs: n.attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).chain(self.marks(i, self.scope_of(i))).collect(), children: vec![] } };
         let kids = |i: N| self.n(i).kids.iter().filter_map(|k| match self.n(*k).kind { ELEMENT => Some(Tree::Element(bare(*k))), TEXT => Some(Tree::Text(self.n(*k).text.text())), _ => None }).collect::<Vec<_>>();
         let mut el = bare(i);
         el.children = kids(i);
         let (mut at, mut way) = (i, vec![]);
-        while let Some(up) = self.n(at).up.filter(|u| self.n(*u).kind == ELEMENT) {
+        while let Some(from) = self.n(at).up {
+            // De una sombra se pasa a su dueño.
+            let Some(up) = (if self.n(from).kind == ELEMENT { Some(from) } else { self.n(from).host }) else { break };
             let mut p = bare(up);
-            p.children = kids(up);
-            let k = self.n(up).kids.iter().filter(|k| matches!(self.n(**k).kind, ELEMENT | TEXT)).position(|k| *k == at)?;
+            p.children = kids(from);
+            let k = self.n(from).kids.iter().filter(|k| matches!(self.n(**k).kind, ELEMENT | TEXT)).position(|k| *k == at)?;
             p.children[k] = Tree::Element(el);
             way.push(k);
             (el, at) = (p, up);
@@ -222,14 +233,21 @@ impl Dom {
         Some((el, way))
     }
     /// Copia para dibujar. El nombre interno de cada elemento es su número.
-    pub fn export(&self, i: N) -> Option<Tree> {
+    pub fn export(&self, i: N) -> Option<Tree> { self.export_in(i, None, None) }
+    /// `scope`: la sombra donde está. `light`: lo que su dueño reparte en los
+    /// `<slot>`, y de qué ámbito viene.
+    fn export_in(&self, i: N, scope: Option<N>, light: Option<(N, Option<N>)>) -> Option<Tree> {
         let n = self.n(i);
         match n.kind {
             TEXT => Some(Tree::Text(n.text.text())),
             ELEMENT | DOCUMENT | FRAGMENT => {
-                let mut children: Vec<Tree> = n.kids.iter().filter_map(|k| self.export(*k)).collect();
+                let mut children: Vec<Tree> = if let Some(root) = self.shade(i) { self.n(root).kids.iter().filter_map(|k| self.export_in(*k, Some(root), Some((i, scope)))).collect() } else {
+                    // Un `<slot>` enseña lo que le toca de su dueño, o lo suyo si no hay nada.
+                    let given = light.filter(|_| &*n.name == "slot").map(|(h, from)| { let want = self.attr(i, "name").unwrap_or(""); self.n(h).kids.iter().filter(|k| if self.n(**k).kind == ELEMENT { self.attr(**k, "slot").unwrap_or("") == want } else { want.is_empty() }).filter_map(|k| self.export_in(*k, from, None)).collect::<Vec<_>>() }).filter(|l| l.iter().any(|t| !matches!(t, Tree::Text(s) if s.trim().is_empty())));
+                    given.unwrap_or_else(|| n.kids.iter().filter_map(|k| self.export_in(*k, scope, light)).collect())
+                };
                 if &*n.name == "iframe" { children.clear() }
-                Some(Tree::Element(Element { handle: Some(handle(i)), tag: n.name.to_string(), attrs: n.attrs.iter().filter(|(k, _)| n.typed.is_none() || &**k != "value").map(|(k, v)| (k.to_string(), v.to_string())).chain(n.typed.iter().map(|v| ("value".to_owned(), v.to_string()))).collect(), children }))
+                Some(Tree::Element(Element { handle: Some(handle(i)), tag: n.name.to_string(), attrs: n.attrs.iter().filter(|(k, _)| n.typed.is_none() || &**k != "value").map(|(k, v)| (k.to_string(), v.to_string())).chain(n.typed.iter().map(|v| ("value".to_owned(), v.to_string()))).chain(self.marks(i, scope)).collect(), children }))
             }
             _ => None,
         }

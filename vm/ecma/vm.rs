@@ -51,6 +51,8 @@ pub struct Vm {
     pub lost: Vec<Id>,
     pub files: QuickMap<usize, (String, Vec<u32>)>,
     pub importer: Option<fn(&mut Vm, Val) -> Res>,
+    /// Lo que vale un nombre que no existe en el mundo: un elemento con ese `id`.
+    pub named: Option<fn(&mut Vm, Key) -> Option<Val>>,
     pub tag_cache: QuickMap<(usize, u32), Id>,
     pub empty: Str,
     /// Lo último que ha dado un `yield*` ya es un resultado entero.
@@ -74,7 +76,7 @@ impl Vm {
     pub fn new_bare() -> Self {
         let mut heap = Heap::default();
         heap.limit = 60_000;
-        Vm { heap, names: Names::new(), stack: Vec::with_capacity(4096), frames: vec![], realms: vec![], realm: 0, jobs: VecDeque::new(), steps: u64::MAX, until: Instant::now() + Duration::from_secs(3600), held: vec![], nest: 0, data: Box::new(()), extra_roots: None, lost: vec![], files: Default::default(), importer: None, tag_cache: Default::default(), empty: Str::latin(b""), raw: false, zone: super::lib::madrid, zone_name: "Europe/Madrid", missing: MISSING.get_or_init(|| std::env::var_os("TOBY_REGISTRO").is_some_and(|v| v == "faltas")).then(Default::default), seed: 0 }
+        Vm { heap, names: Names::new(), stack: Vec::with_capacity(4096), frames: vec![], realms: vec![], realm: 0, jobs: VecDeque::new(), steps: u64::MAX, until: Instant::now() + Duration::from_secs(3600), held: vec![], nest: 0, data: Box::new(()), extra_roots: None, lost: vec![], files: Default::default(), importer: None, named: None, tag_cache: Default::default(), empty: Str::latin(b""), raw: false, zone: super::lib::madrid, zone_name: "Europe/Madrid", missing: MISSING.get_or_init(|| std::env::var_os("TOBY_REGISTRO").is_some_and(|v| v == "faltas")).then(Default::default), seed: 0 }
     }
 
     /// Número al azar entre 0 y 1.
@@ -362,7 +364,7 @@ impl Vm {
                 if let (Class::Typed(..), Some(_)) = (&o.class, key.index()) { return Ok(self.own_plain(at, key).map_or(Undef, |p| p.val)) }
                 if let Some(p) = self.own_plain(at, key) { return self.read(p.val, this) }
             } else if let Some(p) = o.props.get(key) { let v = p.val.clone(); return self.read(v, this) }
-            match self.heap.objs[at as usize].proto { Some(p) => at = p, None => { if self.missing.is_some() { self.miss(start, key) } return Ok(Undef) } }
+            match self.heap.objs[at as usize].proto { Some(p) => at = p, None => { if let Some(f) = self.named { if self.realms.iter().any(|r| r.global == start) { if let Some(v) = f(self, key) { return Ok(v) } } } if self.missing.is_some() { self.miss(start, key) } return Ok(Undef) } }
         }
     }
     #[inline]
@@ -1223,6 +1225,7 @@ impl Vm {
                         if let Some((v, _)) = r.lex.get(n) { let v = v.clone(); if let Empty = v { let e = self.early(*n); fail!(e) } push!(v) }
                         else if let Some(p) = self.heap.objs[g as usize].props.get(*n).filter(|p| !matches!(p.val, Pair(_))) { let v = p.val.clone(); push!(v) }
                         else if ok!(self.has(g, *n)) { let v = ok!(self.get(&Obj(g), *n)); push!(v) }
+                        else if let Some(v) = self.named.and_then(|f| f(self, *n)) { push!(v) }
                         else if matches!(op, Op::TypeGlob(_)) { push!(Undef) }
                         else { let t = self.names.text(*n); let e = self.error(p::ReferenceError, &format!("{t} is not defined")); fail!(Err::Throw(e)) }
                     }
