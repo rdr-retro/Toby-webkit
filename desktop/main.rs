@@ -154,6 +154,15 @@ struct Browser {
     /// Medida que conoce la página, y desde cuándo la ventana tiene la suya.
     told_size: (u32, u32),
     size_since: (Instant, (u32, u32)),
+    /// Lo último que sabe la página de sus medidas, el desplazamiento y el ratón.
+    told_boxes: Vec<(String, [f32; 4])>,
+    told_scroll: f32,
+    told_mouse: (f32, f32),
+    new_images: Vec<(String, u32, u32)>,
+    /// Elemento que la página quiere que se vea, en cuanto esté colocado.
+    reveal: Option<String>,
+    /// Última vez que la persona ha tocado la página.
+    touched: Option<Instant>,
     content_height: f32,
     scroll_y: f32,
     loading: bool,
@@ -279,6 +288,12 @@ impl Browser {
             told: None,
             told_size: size,
             size_since: (Instant::now(), size),
+            told_boxes: Vec::new(),
+            told_scroll: 0.0,
+            told_mouse: (-100.0, -100.0),
+            new_images: Vec::new(),
+            reveal: None,
+            touched: None,
             content_height: 0.0,
             scroll_y: 0.0,
             loading: false,
@@ -599,6 +614,7 @@ impl Browser {
 
     /// Cuenta un suceso a la página y deja pendiente lo de después.
     fn tell(&mut self, act: web::live::Act, after: After, win: Option<&Window>) {
+        if !matches!(act, web::live::Act::Resize(_)) { self.touched = Some(Instant::now()) }
         match self.open.as_mut().and_then(|o| o.send(act)) {
             Some(n) => {
                 self.sent = n;
@@ -657,12 +673,85 @@ impl Browser {
         }
     }
 
+    /// Lo que la página conviene que sepa, sin esperar respuesta.
+    fn whisper(&mut self, act: web::live::Act) {
+        if let Some(o) = self.open.as_mut() { let _ = o.send(act); }
+    }
+    fn tell_rest(&mut self) {
+        if self.open.is_none() || self.loading { return }
+        if (self.scroll_y - self.told_scroll).abs() > 0.5 {
+            self.told_scroll = self.scroll_y;
+            self.whisper(web::live::Act::Scroll(self.scroll_y));
+        }
+        if self.mouse != self.told_mouse && !self.mouse_down && !self.menu.is_active() {
+            self.told_mouse = self.mouse;
+            let (x, y) = self.mouse;
+            if let Some(target) = self.hit(x, y).and_then(|n| self.handle_of(n)) { self.whisper(web::live::Act::Hover { target, at: (x, y - chrome::TOP_PAD) }) }
+        }
+        if !self.new_images.is_empty() {
+            let list = std::mem::take(&mut self.new_images);
+            self.whisper(web::live::Act::Images(list));
+        }
+    }
+    /// Con la página recién colocada, le dice dónde está cada cosa.
+    fn tell_boxes(&mut self) {
+        let Some(view) = self.view.as_ref().filter(|_| self.fields_page == self.page_id) else { return };
+        if self.open.is_none() && self.reveal.is_none() { return }
+        let list = layout::boxes(&view.tree, &self.frags, self.root);
+        if let Some(y) = self.reveal.take().and_then(|h| list.iter().find(|b| b.0 == h).map(|b| b.1[1])) { self.restore_scroll = Some(y.max(0.0)) }
+        if self.open.is_some() && list != self.told_boxes {
+            self.told_boxes = list.clone();
+            self.whisper(web::live::Act::Layout(list));
+        }
+    }
+    /// Cumple lo que pide la página, si le toca pedirlo.
+    fn grant(&mut self, wish: web::live::Wish, win: Option<&Window>) {
+        use web::live::Wish;
+        match wish {
+            Wish::ScrollTo(y) => { self.restore_scroll = Some(y.max(0.0)); self.paint_dirty = true }
+            Wish::Reveal(h) => { self.reveal = Some(h); self.layout_dirty = true }
+            Wish::Focus(h) if !self.addr.focused => {
+                let at = h.and_then(|h| self.fields.controls.iter().position(|c| c.handle == h));
+                match at { Some(i) => self.fields.focus_on(i), None => { self.fields.blur(); } }
+                self.told = self.fields.focus.as_ref().map(|f| f.control);
+                self.paint_dirty = true;
+            }
+            // Solo se copia por algo que ha hecho la persona, no porque la página quiera.
+            Wish::Copy(s) if self.touched.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) => if let Some(w) = win { w.set_clipboard(&s) },
+            Wish::Back(n) => {
+                let to = self.hist_index as i64 + n as i64;
+                if n != 0 && (0..self.history.len() as i64).contains(&to) {
+                    self.hist_index = to as usize;
+                    let url = self.history[self.hist_index].clone();
+                    self.navigate(&url, false, win);
+                }
+            }
+            Wish::Focus(_) | Wish::Copy(_) | Wish::Message { .. } | Wish::Port { .. } => {}
+        }
+    }
+    /// La página cambia su dirección sin cargar otra: solo dentro de su sitio.
+    fn renamed(&mut self, url: String) {
+        if web::ecma::net::origin(&url).is_none() || web::ecma::net::origin(&url) != web::ecma::net::origin(&self.current_url) { return }
+        if let Some(slot) = self.history.get_mut(self.hist_index) { *slot = url.clone() }
+        self.current_url = url.clone();
+        self.sync_address_loaded(&url);
+    }
+
     /// Lo que ha cambiado en la página desde la última vez.
     fn handle_open(&mut self, win: Option<&Window>) {
         self.tell_size();
+        self.tell_rest();
+        if let Some((wishes, url)) = self.open.as_mut().and_then(|o| o.early.take()) {
+            if let Some(u) = url { self.renamed(u) }
+            for w in wishes { self.grant(w, win) }
+        }
         while let Some(u) = self.open.as_ref().and_then(|o| o.updates.try_recv().ok()) {
             let ready = u.seq >= self.sent;
+            if let Some(url) = u.url { self.renamed(url) }
             if let Some(page) = &u.page { self.refresh(page, ready) }
+            let here = self.page_id;
+            for w in u.wishes { self.grant(w, win) }
+            if self.page_id != here { return }
             if let Some(url) = u.effects.navigation {
                 self.waiting = None;
                 let url = web::resolve_url(&self.current_url, &url);
@@ -869,6 +958,11 @@ impl Browser {
         self.open = None;
         self.waiting = None;
         self.told = None;
+        self.told_boxes.clear();
+        self.told_scroll = 0.0;
+        self.new_images.clear();
+        self.reveal = None;
+        self.touched = None;
         self.sent = 0;
         let _ = self.req_tx.send((self.page_id, android::Ask { url: resolved, ..ask }, vp));
     }
@@ -1003,6 +1097,7 @@ impl Browser {
                 self.image_dims.insert(msg.key.clone(), dims);
                 self.layout_dirty = true;
             }
+            self.new_images.push((msg.key.clone(), dims.0, dims.1));
             self.images.insert(msg.key, msg.image);
             self.paint_dirty = true;
         }
@@ -1223,6 +1318,7 @@ impl Browser {
                     self.frags = frags;
                     self.root = root;
                 }
+                self.tell_boxes();
                 self.layout_dirty = false;
             }
             if let Some(view) = &self.view {
@@ -1618,6 +1714,7 @@ fn run_presses(url: &str, out: &Path, size: (u32, u32), wait_ms: u64, presses: &
             if spot(&b).is_some() { break }
             let (x, y) = (size.0 as f32 * 0.5, size.1 as f32 * 0.5);
             if !b.scroll_inside(x, y, WHEEL_STEP) { b.scroll_by(WHEEL_STEP) }
+            b.handle_open(None);
             b.render_frame();
         }
         let r = spot(&b).ok_or(format!("no se ve «{text}»"))?;
@@ -2283,6 +2380,7 @@ mod tests {
         while !done(b) {
             assert!(start.elapsed() < Duration::from_secs(10), "no llega: {what}");
             b.handle_open(None);
+            if b.layout_dirty || b.paint_dirty { b.render_frame(); }
             std::thread::sleep(Duration::from_millis(5));
         }
         b.render_frame();
@@ -2420,6 +2518,26 @@ mod tests {
             var o={{}};o[Symbol.iterator]=function(){{var n=0;return{{next:function(){{return n<3?{{value:n++,done:false}}:{{done:true}}}}}}}};var t='';for(var v of o)t+=v;\
             document.getElementById('p').textContent=[x,String.doble('a'),'b'.eco(),t,String.prototype.slice.call('hola',1),String.fromCodePoint(233)].join(' ')</script>"));
         assert!(says(&b, "1 aa b! 012 ola é"));
+    }
+
+    #[test]
+    fn a_page_knows_where_things_are_and_can_ask_to_move() {
+        let (mut b, _rx) = alive("<!doctype html><style>body{margin:0}#c{margin:10px;width:200px;height:50px;padding:5px}</style><body><div id=c>caja</div><p id=o>-</p><p id=r>-</p><button id=ve>ve</button><div style='height:3000px'></div><p id=fin>final</p><input id=i><script>\
+            var $=function(i){return document.getElementById(i)};\
+            addEventListener('scroll',function(){$('r').textContent='baja '+(scrollY>500)});\
+            new IntersectionObserver(function(l){if(l[l.length-1].isIntersecting)$('fin').textContent='visto'}).observe($('fin'));\
+            $('c').addEventListener('mouseenter',function(){var r=this.getBoundingClientRect();$('o').textContent='en '+[r.left,r.top,r.width,r.height].join()});\
+            $('ve').onclick=function(){history.pushState({},'','/otra?x');$('i').focus();$('fin').scrollIntoView()}</script>");
+        b.handle_mouse_move(50.0, chrome::TOP_PAD + 30.0);
+        until(&mut b, "medida al pasar el ratón", |b| says(b, "en 10,10,210,60"));
+        assert!(!says(&b, "visto"), "aún no se ve");
+        press(&mut b, "ve");
+        until(&mut b, "dirección nueva", |b| b.current_url == "https://e.org/otra?x");
+        until(&mut b, "se ha desplazado", |b| says(b, "baja true") && says(b, "visto"));
+        assert!(b.scroll_y > 1000.0);
+        assert!(b.fields.focus.is_some());
+        b.renamed("https://malo.org/".into());
+        assert_eq!(b.current_url, "https://e.org/otra?x");
     }
 
     #[test]

@@ -191,14 +191,14 @@ fn deferred_functions_and_budget() {
 }
 
 #[test]
-fn script_budget_counts_skipped_programs() {
+fn large_scripts_all_run() {
     let source = format!(
         "<script>/*{}*/document.title='large';</script>",
         "a".repeat(600000)
     );
     let page = super::render_with_scripts(&source.repeat(16), "", 1., true);
     assert_eq!(page.title, "large");
-    assert_eq!(page.scripts, (13, 16));
+    assert_eq!(page.scripts, (16, 16));
 }
 
 #[test]
@@ -211,7 +211,8 @@ fn shared_window_and_objects() {
     </script><script>window.app.settings.count=99; throw 1;</script>
     <script>document.title='Items '+window.app.settings.count;</script>"#;
     let page = super::render_with_scripts(source, "", 1., true);
-    assert_eq!(page.title, "Items 5");
+    // Lo hecho antes del fallo se queda hecho.
+    assert_eq!(page.title, "Items 99");
     assert_eq!(page.scripts, (2, 3));
 }
 
@@ -221,7 +222,7 @@ fn execution_requires_a_valid_dom_target() {
     let p = super::render_with_scripts(html, "", 1., true);
     assert_eq!(p.scripts, (1, 2));
     assert_eq!(p.title, "continued");
-    assert!(p.script_log[0].contains("invalid property assignment"));
+    assert!(p.script_log[0].contains("TypeError"), "{:?}", p.script_log);
 }
 
 #[test]
@@ -576,17 +577,17 @@ fn live_tag_collections_and_static_selector_snapshots_diverge_after_dom_changes(
 }
 
 #[test]
-fn invalid_selectors_throw_and_dom_queries_do_not_commit_partial_writes() {
+fn invalid_selectors_throw_and_writes_before_a_failure_stay() {
     let source = r#"<div id="origin">safe</div><script>
     try {document.querySelector('div, >');} catch(e) { document.title=e.name; }
     </script><script>
     let el=document.querySelector('div');el.className='edited';
-    document.querySelector('.edited').textContent='discard';
+    document.querySelector('.edited').textContent='kept';
     throw 1;
     </script>"#;
     let page = super::render_with_scripts(source, "", 1., true);
     assert_eq!(page.title, "SyntaxError", "{:?}", page.script_log);
-    assert_eq!(page.text, "safe");
+    assert_eq!(page.text, "kept");
 }
 
 #[test]

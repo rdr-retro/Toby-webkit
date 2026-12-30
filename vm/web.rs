@@ -12,7 +12,9 @@ mod svg;
 use css_values::color as parse_color;
 #[path = "js.rs"]
 mod js;
-pub(crate) use js::live;
+pub(crate) use ecma::page as live;
+#[path = "ecma/mod.rs"]
+pub(crate) mod ecma;
 #[path = "forms.rs"]
 pub(crate) mod forms;
 #[path = "js_session.rs"]
@@ -3815,6 +3817,8 @@ pub(crate) fn render_viewport(
 pub(crate) struct OpenPage {
     post: std::sync::mpsc::Sender<live::Msg>,
     pub updates: std::sync::mpsc::Receiver<live::Update>,
+    /// Lo que la página ha pedido al cargar, y su dirección si la ha cambiado.
+    pub early: Option<(Vec<live::Wish>, Option<String>)>,
     seq: u64,
 }
 
@@ -3841,12 +3845,12 @@ pub(crate) fn open_live(html: String, base: String, viewport: (f32, f32)) -> Opt
         let page = render_with(&html, &base, 1., true, viewport, Some(live));
         // Sin scripts no hay sesión: la página llega entera de una vez.
         let effects = page.effects.clone();
-        let _ = tx.send(live::Update { page: Some(page), effects, live: false, seq: 0, allowed: None });
+        let _ = tx.send(live::Update { page: Some(page), effects, live: false, seq: 0, allowed: None, wishes: vec![], url: None });
     }).ok()?;
     let first = updates.recv().ok()?;
     let mut page = first.page?;
     page.effects = first.effects;
-    Some((page, first.live.then_some(OpenPage { post, updates, seq: 0 })))
+    Some((page, first.live.then_some(OpenPage { post, updates, early: Some((first.wishes, first.url)), seq: 0 })))
 }
 
 fn render_with(
@@ -3862,9 +3866,6 @@ fn render_with(
     let mut title = find_tag_text(&root, "title").unwrap_or_default();
     let mut log = Vec::new();
     let mut effects = ScriptEffects::default();
-    if enabled {
-        fetch_external_scripts(&mut root, base);
-    }
     let quirks = !html.trim_start().get(..256.min(html.trim_start().len())).unwrap_or(html).to_ascii_lowercase().contains("<!doctype");
     let live = live.map(|mut l| {
         let base = base.to_owned();
@@ -3880,7 +3881,7 @@ fn render_with(
         l
     });
     let scripts = if enabled {
-        js::run(&mut root, &mut title, &mut log, base, &mut effects, viewport, live)
+        run_scripts(&mut root, &mut title, &mut log, base, &mut effects, viewport, quirks, live)
     } else {
         (0, 0)
     };
@@ -3888,6 +3889,16 @@ fn render_with(
     page.effects = effects;
     page.script_log = log;
     page
+}
+
+/// Los scripts van en su propio hilo: quien llama puede tener poca pila.
+#[allow(clippy::too_many_arguments)]
+fn run_scripts(root: &mut Node, title: &mut String, log: &mut Vec<String>, base: &str, effects: &mut ScriptEffects, viewport: (f32, f32), quirks: bool, live: Option<live::Live>) -> (usize, usize) {
+    let done = std::thread::scope(|s| {
+        let work = || live::run(root, title, log, base, effects, viewport, quirks, live);
+        std::thread::Builder::new().name("toby-js".into()).stack_size(64 << 20).spawn_scoped(s, work).ok().and_then(|w| w.join().ok())
+    });
+    done.unwrap_or_else(|| { log.push("JavaScript se ha parado por un fallo interno".into()); (0, 0) })
 }
 
 /// Meta viewport en móvil: el layout se hace al ancho declarado y se escala a
@@ -4555,8 +4566,8 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_scripts_do_not_partially_execute() {
-        let page = render_with_scripts("<title>safe</title><script>document.title='bad';while(true){}</script><script type='application/json'>document.title='bad'</script><script src='x'>document.title='bad'</script>", "", 1., true);
+    fn endless_scripts_stop_and_data_blocks_never_run() {
+        let page = render_with_scripts("<title>none</title><script>document.title='safe';while(true){}</script><script type='application/json'>document.title='bad'</script><script src='x'>document.title='bad'</script>", "", 1., true);
         assert_eq!(page.title, "safe");
     }
 

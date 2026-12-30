@@ -148,6 +148,14 @@ fn main() -> Result<(), String> {
         }
         return Ok(());
     }
+    // Ejecuta los scripts de una página que llega por la entrada y dice qué queda.
+    if url == "--guion" {
+        let html = std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?;
+        let page = web::render_with_scripts(&html, &args.next().unwrap_or("https://e.org/".into()), 1., true);
+        println!("título: {}\nscripts: {:?}\n{}", page.title, page.scripts, page.text);
+        for l in &page.script_log { println!("| {l}") }
+        return Ok(());
+    }
     if matches!(url.as_str(), "--paint" | "--paint-static") {
         use std::io::Read;
         let mut bytes = vec![];

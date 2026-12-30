@@ -65,7 +65,7 @@ t('finally orden', 'var l=[];function f(){try{l.push(1);return l.push(2)}finally
 t('catch sin nombre', 'try{throw 1}catch{return 3}', 3);
 t('func toString', 'function zz(a){return a}return zz.toString()+(()=>1)', 'function zz(a){return a}()=>1');
 t('native toString', 'return Math.max.toString()+[].map.toString()', 'function max() { [native code] }function map() { [native code] }');
-t('Function()', "return new Function('a','b','return a+b')(1,2)+Function('return this')().constructor.name", '3Object');
+t('Function()', "return new Function('a','b','return a+b')(1,2)+String(Function('return this')()===globalThis)", '3true');
 t('arguments', 'return (function(){return arguments.length+[].slice.call(arguments,1).join()+typeof arguments.callee})(1,2,3)', '32,3function');
 t('sort', 'return [3,1,2].sort((a,b)=>b-a).join()+[10,9,1].sort().join()+[..."hé😀"].length', '3,2,11,10,93');
 t('sort estable', 'var a=[];for(var i=0;i<100;i++)a.push({k:i%3,i});a.sort((x,y)=>x.k-y.k);for(var i=1;i<100;i++)if(a[i-1].k==a[i].k&&a[i-1].i>a[i].i)return "no";return "si"', 'si');

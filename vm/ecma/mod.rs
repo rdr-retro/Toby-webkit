@@ -10,3 +10,6 @@ pub mod parse;
 pub mod regex;
 pub mod value;
 pub mod vm;
+pub mod dom;
+pub mod net;
+pub mod page;

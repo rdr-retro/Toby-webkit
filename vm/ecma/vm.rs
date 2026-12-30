@@ -63,12 +63,13 @@ pub struct Vm {
 pub fn thrown<T>(v: Val) -> Res<T> { Err(Err::Throw(v)) }
 
 impl Vm {
-    pub fn new() -> Self {
+    /// Con un mundo de JavaScript ya preparado.
+    pub fn new() -> Self { let mut vm = Self::new_bare(); super::lib::realm(&mut vm); vm }
+    /// Sin ninguno: los pone quien lo use.
+    pub fn new_bare() -> Self {
         let mut heap = Heap::default();
         heap.limit = 60_000;
-        let mut vm = Vm { heap, names: Names::new(), stack: Vec::with_capacity(4096), frames: vec![], realms: vec![], realm: 0, jobs: VecDeque::new(), steps: u64::MAX, until: Instant::now() + Duration::from_secs(3600), held: vec![], nest: 0, data: Box::new(()), extra_roots: None, lost: vec![], files: Default::default(), importer: None, tag_cache: Default::default(), empty: Str::latin(b""), raw: false, zone: super::lib::madrid, zone_name: "Europe/Madrid", seed: 0 };
-        super::lib::realm(&mut vm);
-        vm
+        Vm { heap, names: Names::new(), stack: Vec::with_capacity(4096), frames: vec![], realms: vec![], realm: 0, jobs: VecDeque::new(), steps: u64::MAX, until: Instant::now() + Duration::from_secs(3600), held: vec![], nest: 0, data: Box::new(()), extra_roots: None, lost: vec![], files: Default::default(), importer: None, tag_cache: Default::default(), empty: Str::latin(b""), raw: false, zone: super::lib::madrid, zone_name: "Europe/Madrid", seed: 0 }
     }
 
     /// Número al azar entre 0 y 1.

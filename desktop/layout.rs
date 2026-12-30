@@ -372,6 +372,30 @@ pub fn top_of(tree: &Tree, frags: &[Fragment], root: usize, id: &str) -> Option<
     find(&tree.elems, frags, root, 0.0, id, 0)
 }
 
+/// Dónde ha quedado cada elemento en la página, sin su margen: izquierda,
+/// arriba, ancho y alto. Uno partido en varias líneas ocupa lo que todas juntas.
+pub fn boxes(tree: &Tree, frags: &[Fragment], root: usize) -> Vec<(String, [f32; 4])> {
+    fn walk(elems: &[ElementData], frags: &[Fragment], i: usize, x: f32, y: f32, out: &mut HashMap<usize, [f32; 4]>, depth: usize) {
+        let f = &frags[i];
+        if depth > 300 { return }
+        let (x, y) = (x + f.x, y + f.y);
+        // El texto suelto mide a quien lo lleva, si es de los que van en línea.
+        let own = !f.anon && !f.holder && (f.text.is_none() || !elems[f.node].is_block());
+        if own {
+            let m = if f.text.is_some() { [0.0; 4] } else { f.m };
+            let r = [x + m[3], y + m[0], x + f.w - m[1], y + f.h - m[2]];
+            out.entry(f.node).and_modify(|o| *o = [o[0].min(r[0]), o[1].min(r[1]), o[2].max(r[2]), o[3].max(r[3])]).or_insert(r);
+        }
+        let scroll = if own { elems[f.node].scroll } else { 0.0 };
+        for &c in &f.children { walk(elems, frags, c, x + f.left, y + f.top - scroll, out, depth + 1) }
+    }
+    let mut out = HashMap::new();
+    if root < frags.len() { walk(&tree.elems, frags, root, 0.0, 0.0, &mut out, 0) }
+    let mut list: Vec<(usize, [f32; 4])> = out.into_iter().filter(|(n, _)| !tree.elems[*n].handle.is_empty()).collect();
+    list.sort_by_key(|b| b.0);
+    list.into_iter().map(|(n, r)| (tree.elems[n].handle.clone(), [r[0], r[1], (r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0)])).collect()
+}
+
 impl Painter<'_> {
 fn note(&mut self, n: usize, (l, t, r, b): (f32, f32, f32, f32)) {
     if self.elems[n].style.layout.untouchable { return }

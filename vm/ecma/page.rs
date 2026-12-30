@@ -1,0 +1,1013 @@
+//! Une el núcleo de JavaScript con una página: sus scripts, temporizadores,
+//! red, cookies y marcos, y la mantiene viva mientras está abierta.
+use super::compile::Mode;
+use super::dom::{self, data, dom, node, wrap, Data, Dom, DOCUMENT, ELEMENT, N};
+use super::net;
+use super::object::*;
+use super::value::*;
+use super::vm::{Res, Vm};
+use crate::android::{NetAsk, NetReply};
+use crate::web::{Node as Tree, ScriptEffects};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+/// Lo que hace la persona. Los elementos van por su nombre interno.
+#[derive(Debug, Clone)]
+pub enum Act {
+    /// Clic en un sitio; con `form`, después se envía ese formulario.
+    Click { target: String, at: (f32, f32), form: Option<String> },
+    /// Intro en un campo: pulsa el botón del formulario y lo envía.
+    Enter { target: String, button: Option<String>, form: Option<String> },
+    Type { target: String, key: String, value: String },
+    Choose { target: String, at: usize },
+    Key { target: Option<String>, key: String },
+    Hover { target: String, at: (f32, f32) },
+    Focus(String),
+    Blur,
+    /// La página tiene otro ancho y alto.
+    Resize((f32, f32)),
+    Scroll(f32),
+    /// Dónde ha quedado cada elemento: izquierda, arriba, ancho y alto.
+    Layout(Vec<(String, [f32; 4])>),
+    /// Imágenes que ya han llegado, con su medida.
+    Images(Vec<(String, u32, u32)>),
+    /// Mensaje de otro marco: texto en JSON, origen y de quién.
+    Message { data: String, origin: String, from: u64, ports: Vec<u64> },
+    Port { to: u64, data: String },
+}
+
+pub enum Msg {
+    Act(u64, Act),
+    Net(u32, Result<NetReply, String>),
+    /// Script añadido por otro script, ya descargado.
+    Script(N, u16, String, Option<String>),
+    /// Contenido de un marco del mismo sitio.
+    Frame(N, u16, String, Option<String>),
+    Image(N, u32, u32),
+    Close,
+}
+
+/// Algo que la página pide a la ventana.
+#[derive(Debug, Clone)]
+pub enum Wish { ScrollTo(f32), Reveal(String), Focus(Option<String>), Copy(String), Back(i32), Message { to: String, data: String, target: String, ports: Vec<u64> }, Port { to: u64, data: String } }
+
+/// Lo que cambia en la página.
+pub struct Update {
+    pub page: Option<crate::web::Page>,
+    pub effects: ScriptEffects,
+    /// Falso en una página que no va a cambiar más.
+    pub live: bool,
+    /// Último suceso atendido, y si la página deja hacer lo de siempre.
+    pub seq: u64,
+    pub allowed: Option<bool>,
+    pub wishes: Vec<Wish>,
+    /// Dirección nueva puesta con `history.pushState`.
+    pub url: Option<String>,
+}
+
+pub type Show = Box<dyn FnMut(&Tree, &str, (usize, usize), Vec<String>, Option<(f32, f32)>) -> crate::web::Page + Send>;
+
+pub struct Live { pub inbox: Receiver<Msg>, pub post: Sender<Msg>, pub updates: Sender<Update>, pub show: Show }
+
+struct Timer { id: u32, at: f64, seq: u64, f: Val, args: Vec<Val>, every: Option<f64>, realm: u16, depth: u8 }
+
+/// Un documento con su mundo de JavaScript: la página, o un marco de su sitio.
+struct World { doc: N, url: String, phase: &'static str, current: Option<N>, host: Option<N>, base_view: bool }
+
+#[derive(Default)]
+pub struct Page {
+    worlds: Vec<World>,
+    timers: Vec<Timer>,
+    next: u32,
+    seq: u64,
+    start: Option<Instant>,
+    /// Lo que se han adelantado los temporizadores al cargar.
+    skip: f64,
+    depth: u8,
+    pub effects: ScriptEffects,
+    pub segments: Vec<(String, Vec<u8>)>,
+    pub log: Vec<String>,
+    pub wishes: Vec<Wish>,
+    pub new_url: Option<String>,
+    live: bool,
+    post: Option<Sender<Msg>>,
+    asks: VecDeque<(u32, NetAsk, u8, bool)>,
+    calls: HashMap<u32, (Val, u16)>,
+    flying: usize,
+    view: (f32, f32),
+    quirks: bool,
+    rects: HashMap<N, [f32; 4]>,
+    scrolls: HashMap<N, f32>,
+    size: (usize, usize),
+    frames: HashMap<N, u16>,
+    blocked: HashSet<N>,
+    cookies: String,
+    tasks: VecDeque<Task>,
+    next_port: u64,
+    failed: bool,
+}
+enum Task { Frame(N, u16), Src(N, u16), Image(N, u16) }
+
+const HORIZON: f64 = 1500.0;
+const MOST_FLYING: usize = 8;
+const STEPS: u64 = 60_000_000;
+
+fn page(vm: &mut Vm) -> &mut Page { data(vm).more.downcast_mut().expect("página") }
+fn world(vm: &mut Vm) -> &mut World { let r = vm.realm as usize; &mut page(vm).worlds[r] }
+fn helper(vm: &mut Vm, realm: u16, name: &str) -> Res { let h = vm.realms[realm as usize].helpers.clone(); vm.prop(&h, name) }
+fn with<T>(vm: &mut Vm, realm: u16, f: impl FnOnce(&mut Vm) -> T) -> T { let old = std::mem::replace(&mut vm.realm, realm); let r = f(vm); vm.realm = old; r }
+
+fn clock(vm: &mut Vm) -> f64 { let p = page(vm); p.start.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0) + p.skip }
+fn note(vm: &mut Vm, line: String) { let p = page(vm); if p.log.len() < 500 { p.log.push(line.chars().take(1500).collect()) } }
+
+// --- Lo que dom.js espera de aquí -----------------------------------------
+
+fn bytes_val(vm: &mut Vm, b: Vec<u8>) -> Val {
+    let n = b.len();
+    let bp = vm.proto(super::vm::p::Buffer);
+    let buf = vm.alloc(Some(bp), Class::Buffer(Rc::new(std::cell::RefCell::new(b))));
+    let up = vm.proto(super::vm::p::Typed0 + 1);
+    Obj(vm.alloc(Some(up), Class::Typed(buf, Kind::U8, 0, Some(n))))
+}
+fn bytes_of(vm: &mut Vm, v: &Val) -> Vec<u8> {
+    let Obj(i) = v else { return vec![] };
+    if let Class::Typed(b, k, off, _) = vm.r(*i).class { let n = vm.typed_len(*i) * k.size(); return vm.buffer(b).map(|b| b.borrow()[off..off + n].to_vec()).unwrap_or_default() }
+    vm.buffer(*i).map(|b| b.borrow().clone()).unwrap_or_default()
+}
+fn need(vm: &mut Vm, c: &Cx, i: usize) -> Res<N> { let v = c.a(vm, i); match node(vm, &v) { Some(n) => Ok(n), None => vm.type_error("parameter is not of type 'Node'.") } }
+
+fn host(vm: &mut Vm, h: Id) {
+    macro_rules! on { ($n:literal, $l:literal, $f:expr) => { vm.method(h, $n, $l, $f); } }
+    on!("now", 0, |vm, _| { let t = clock(vm); Ok(Num((t * 10.0).round() / 10.0)) });
+    on!("origin0", 0, |_, _| Ok(Num(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0))));
+    on!("log", 2, |vm, c| { let (a, b) = (vm.text(&c.a(vm, 0))?, vm.text(&c.a(vm, 1))?); note(vm, format!("{a}: {b}")); if a == "error" { page(vm).failed = true } Ok(Undef) });
+    on!("document", 0, |vm, _| { let d = world(vm).doc; Ok(wrap(vm, d)) });
+    on!("viewOf", 1, |vm, c| { let n = need(vm, c, 0)?; let r = page(vm).worlds.iter().position(|w| w.doc == n); Ok(r.map_or(Null, |r| Obj(vm.realms[r].global))) });
+    on!("url", 1, |vm, c| { let n = need(vm, c, 0)?; let u = page(vm).worlds.iter().find(|w| w.doc == n).map(|w| w.url.clone()); Ok(js(&u.unwrap_or("about:blank".into()))) });
+    on!("setUrl", 1, |vm, c| { let u = vm.text(&c.a(vm, 0))?; world(vm).url = u.clone(); if vm.realm == 0 { page(vm).new_url = Some(u) } Ok(Undef) });
+    on!("origin", 0, |vm, _| { let u = world(vm).url.clone(); Ok(js(&net::origin(&u).unwrap_or("null".into()))) });
+    on!("phase", 0, |vm, _| Ok(js(world(vm).phase)));
+    on!("quirks", 0, |vm, _| Ok(Bool(page(vm).quirks)));
+    on!("referrer", 0, |_, _| Ok(js("")));
+    on!("current", 0, |vm, _| { let n = world(vm).current; Ok(n.map_or(Null, |n| wrap(vm, n))) });
+    on!("agent", 0, |vm, _| { let v = page(vm).view; Ok(js(crate::web::user_agent(v))) });
+    on!("cores", 0, |_, _| Ok(Num(std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) as f64)));
+    on!("view", 0, |vm, _| { let v = page(vm).view; Ok(vm.array(vec![Num(v.0 as f64), Num(v.1 as f64)])) });
+    on!("screen", 0, |vm, _| { let v = page(vm).view; Ok(vm.array(vec![Num(v.0 as f64), Num(v.1 as f64)])) });
+    on!("ratio", 0, |vm, _| Ok(Num(if page(vm).view.0 <= 600.0 { 2.0 } else { 1.0 })));
+    on!("media", 1, |vm, c| { let q = vm.text(&c.a(vm, 0))?; let v = page(vm).view; Ok(Bool(crate::web::css_selectors::media(&q, v))) });
+    on!("cookie", 1, |vm, c| {
+        if c.n == 0 { let t = page(vm).cookies.clone(); return Ok(js(&t)) }
+        let v = vm.text(&c.a(vm, 0))?;
+        if v.len() > 4096 || v.chars().any(char::is_control) || page(vm).effects.cookies.len() >= 64 { return Ok(Undef) }
+        let Some((name, _)) = v.split(';').next().unwrap_or("").split_once('=') else { return Ok(Undef) };
+        let name = name.trim().to_owned();
+        let old = v.to_ascii_lowercase().split(';').skip(1).any(|a| { let a = a.trim(); a.strip_prefix("max-age=").is_some_and(|n| n.trim().parse::<i64>().is_ok_and(|n| n <= 0)) || a.strip_prefix("expires=").is_some_and(|d| d.contains("1970") || d.contains("-70 ")) });
+        let p = page(vm);
+        let mut list: Vec<String> = p.cookies.split("; ").filter(|x| !x.is_empty() && x.split('=').next() != Some(&name)).map(str::to_owned).collect();
+        if !old { list.push(v.split(';').next().unwrap_or("").trim().to_owned()) }
+        p.cookies = list.join("; ");
+        p.effects.cookies.push(v);
+        Ok(Undef)
+    });
+    on!("go", 1, |vm, c| { let u = vm.text(&c.a(vm, 0))?; if vm.realm == 0 { page(vm).effects.navigation = Some(u) } Ok(Undef) });
+    on!("back", 1, |vm, c| { let n = vm.to_num(&c.a(vm, 0))? as i32; page(vm).wishes.push(Wish::Back(n)); Ok(Undef) });
+    on!("submit", 2, |vm, c| { let n = need(vm, c, 0)?; page(vm).effects.submit = Some(dom::handle(n)); Ok(Undef) });
+    on!("copy", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; page(vm).wishes.push(Wish::Copy(s)); Ok(Undef) });
+    on!("focused", 1, |vm, c| { let v = c.a(vm, 0); let n = node(vm, &v).map(dom::handle); page(vm).wishes.push(Wish::Focus(n)); Ok(Undef) });
+    on!("reveal", 1, |vm, c| { let n = need(vm, c, 0)?; page(vm).wishes.push(Wish::Reveal(dom::handle(n))); Ok(Undef) });
+    on!("scrollPage", 1, |vm, c| { let y = vm.to_num(&c.a(vm, 0))?; page(vm).wishes.push(Wish::ScrollTo(y as f32)); Ok(Undef) });
+    on!("jump", 1, |vm, c| { let id = vm.text(&c.a(vm, 0))?; let d = world(vm).doc; if let Some(n) = dom(vm).by_id(d, id.trim_start_matches('#')) { page(vm).wishes.push(Wish::Reveal(dom::handle(n))) } Ok(Undef) });
+    on!("scroll", 2, |vm, c| { let n = need(vm, c, 0)?; if c.n > 1 { let v = vm.to_num(&c.a(vm, 1))? as f32; page(vm).scrolls.insert(n, v.max(0.0)); return Ok(Undef) } let v = page(vm).scrolls.get(&n).copied().unwrap_or(0.0); Ok(Num(v as f64)) });
+    on!("laid", 0, |vm, _| Ok(Bool(!page(vm).rects.is_empty())));
+    // Abierta en una ventana que aún no ha dicho dónde está cada cosa.
+    on!("unlaid", 0, |vm, _| { let p = page(vm); Ok(Bool(p.live && p.rects.is_empty())) });
+    on!("rect", 1, |vm, c| { let n = need(vm, c, 0)?; let r = page(vm).rects.get(&n).copied().unwrap_or([0.0; 4]); let y = scroll_y(vm); Ok(vm.array(vec![Num(r[0] as f64), Num(r[1] as f64 - y), Num(r[2] as f64), Num(r[3] as f64)])) });
+    on!("fromPoint", 2, |vm, c| { let (x, y) = (vm.to_num(&c.a(vm, 0))? as f32, (vm.to_num(&c.a(vm, 1))? + scroll_y(vm)) as f32); let hit: Vec<N> = page(vm).rects.iter().filter(|(_, r)| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]).map(|(n, _)| *n).collect(); let d = dom(vm); let top = hit.into_iter().filter(|n| d.connected(*n)).max_by_key(|n| { let mut k = 0; let mut a = Some(*n); while let Some(x) = a { k += 1; a = d.n(x).up } k }); Ok(top.map_or(Null, |n| wrap(vm, n))) });
+    on!("computed", 2, |_, _| Ok(Null));
+    on!("shadow", 2, |vm, c| { let (e, r) = (need(vm, c, 0)?, need(vm, c, 1)?); let d = dom(vm); d.m(e).inner = Some(r); d.version += 1; Ok(Undef) });
+    on!("css", 2, |vm, c| { let e = need(vm, c, 0)?; let s = vm.to_str(&c.a(vm, 1))?; let d = dom(vm); d.clear(e); let doc = d.n(e).doc; let t = d.text_node(s, doc); d.insert(e, t, None); Ok(Undef) });
+    on!("write", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; write(vm, &s)?; Ok(Undef) });
+    on!("timer", 4, |vm, c| {
+        let f = c.a(vm, 0);
+        if !vm.callable(&f) { return vm.type_error("The provided callback is not a function") }
+        let ms = vm.to_num(&c.a(vm, 1))?;
+        let args = vm.list(&c.a(vm, 2))?;
+        let rep = c.a(vm, 3).truth();
+        let now = clock(vm);
+        let realm = vm.realm;
+        let p = page(vm);
+        // Tras varios encadenados, el mínimo son 4 milésimas.
+        let ms = ms.clamp(0.0, 2147483647.0).max(if p.depth > 4 || rep && ms < 4.0 { 4.0 } else { 0.0 });
+        p.next += 1;
+        p.seq += 1;
+        let (id, seq, depth) = (p.next, p.seq, p.depth + 1);
+        if p.timers.len() < 20_000 { p.timers.push(Timer { id, at: now + ms, seq, f, args, every: rep.then_some(ms), realm, depth }) }
+        Ok(Num(id as f64))
+    });
+    on!("clear", 1, |vm, c| { let v = c.a(vm, 0); if v.nullish() { return Ok(Undef) } let n = vm.to_num(&v)? as u32; page(vm).timers.retain(|t| t.id != n); Ok(Undef) });
+    on!("task", 1, |vm, c| { let f = c.a(vm, 0); let now = clock(vm); let realm = vm.realm; let p = page(vm); p.next += 1; p.seq += 1; let (id, seq) = (p.next, p.seq); p.timers.push(Timer { id, at: now, seq, f, args: vec![], every: None, realm, depth: 0 }); Ok(Undef) });
+    on!("arrived", 1, |vm, c| { let n = need(vm, c, 0)?; arrived(vm, n)?; Ok(Undef) });
+    on!("image", 1, |vm, c| { let n = need(vm, c, 0)?; let r = vm.realm; page(vm).tasks.push_back(Task::Image(n, r)); Ok(Undef) });
+    on!("frameWindow", 1, |vm, c| { let n = need(vm, c, 0)?; frame_window(vm, n) });
+    on!("net", 7, |vm, c| { let (ask, creds, blind) = ask_of(vm, c)?; let f = c.a(vm, 6); let realm = vm.realm; let p = page(vm); p.next += 1; let id = p.next; p.calls.insert(id, (f, realm)); p.asks.push_back((id, ask, creds, blind)); Ok(Num(id as f64)) });
+    on!("netStop", 1, |vm, c| { let id = vm.to_num(&c.a(vm, 0))? as u32; let p = page(vm); p.calls.remove(&id); p.asks.retain(|a| a.0 != id); Ok(Undef) });
+    on!("netNow", 6, |vm, c| { let (ask, creds, blind) = ask_of(vm, c)?; let r = if page(vm).live { net::guarded(ask, creds, blind) } else { Err("sin red".into()) }; let a = reply_args(vm, r); Ok(vm.array(a)) });
+    on!("parseUrl", 2, |vm, c| { let s = vm.text(&c.a(vm, 0))?; let b = c.a(vm, 1); let b = if let Undef = b { None } else { Some(vm.text(&b)?) }; let Some(u) = Url::parse(&s, b.as_deref()) else { return Ok(Null) }; let o = vm.object(); for (k, v) in [("protocol", &u.scheme), ("username", &u.user), ("password", &u.pass), ("host", &u.host), ("pathname", &u.path), ("search", &u.query), ("hash", &u.hash)] { vm.put(o, k, js(v)) } let own = Bool(u.slashes); vm.put(o, "slashes", own); Ok(Obj(o)) });
+    on!("joinUrl", 1, |vm, c| { let o = c.a(vm, 0); let mut g = |k: &str| -> Res<String> { let v = vm.prop(&o, k)?; vm.text(&v) }; let u = Url { scheme: g("protocol")?, user: g("username")?, pass: g("password")?, host: g("host")?, path: g("pathname")?, query: g("search")?, hash: g("hash")?, slashes: g("slashes")? == "true" }; Ok(js(&u.text())) });
+    on!("utf8", 1, |vm, c| { let s = vm.to_str(&c.a(vm, 0))?; let b = match s.as_latin() { Some(b) if b.is_ascii() => b.to_vec(), _ => s.text().into_bytes() }; Ok(bytes_val(vm, b)) });
+    on!("text", 1, |vm, c| { let v = c.a(vm, 0); let b = bytes_of(vm, &v); let b = b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b); Ok(if b.is_ascii() { Str(Str::latin(b)) } else { js(&String::from_utf8_lossy(b)) }) });
+    on!("binary", 1, |vm, c| { let v = c.a(vm, 0); Ok(Str(Str::latin(&bytes_of(vm, &v)))) });
+    on!("b64", 1, |vm, c| { let s = vm.to_str(&c.a(vm, 0))?; let b: Vec<u8> = s.to_units().iter().map(|c| *c as u8).collect(); Ok(js(&b64(&b))) });
+    on!("unb64", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; Ok(unb64(&s).map_or(Null, |b| Str(Str::latin(&b)))) });
+    on!("randomBytes", 1, |vm, c| { let Obj(i) = c.a(vm, 0) else { return Ok(Undef) }; if let Class::Typed(b, k, off, _) = vm.r(i).class { let n = vm.typed_len(i) * k.size(); let r = random(n); if let Some(b) = vm.buffer(b) { b.borrow_mut()[off..off + n].copy_from_slice(&r) } } Ok(Undef) });
+    on!("digest", 2, |vm, c| { let (a, v) = (vm.text(&c.a(vm, 0))?, c.a(vm, 1)); let b = bytes_of(vm, &v); Ok(match digest(&a, &b) { Some(d) => bytes_val(vm, d), None => Null }) });
+    on!("canPlay", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; Ok(js(can_play(&s))) });
+    on!("segment", 2, |vm, c| { let (t, v) = (vm.text(&c.a(vm, 0))?, c.a(vm, 1)); let b = bytes_of(vm, &v); let p = page(vm); if p.segments.iter().map(|s| s.1.len()).sum::<usize>() + b.len() < 256 << 20 { p.segments.push((t, b)) } Ok(Undef) });
+    on!("stored", 2, |vm, c| {
+        let kind = vm.to_num(&c.a(vm, 0))? as u8;
+        let u = world(vm).url.clone();
+        let place = (net::origin(&u).unwrap_or_default(), kind);
+        if c.n > 1 { let m = c.a(vm, 1); let mut l = vec![]; if let Obj(i) = m { if let Class::Map(t) = &vm.r(i).class { for (a, b) in t.list.iter().flatten() { if let (Str(a), Str(b)) = (a, b) { l.push((a.text(), b.text())) } } } } if let Ok(mut s) = STORES.lock() { s.get_or_insert_default().insert(place, l); } return Ok(Undef) }
+        let l = STORES.lock().ok().and_then(|s| s.as_ref().and_then(|s| s.get(&place).cloned())).unwrap_or_default();
+        let l = l.into_iter().map(|(a, b)| vm.array(vec![js(&a), js(&b)])).collect();
+        Ok(vm.array(l))
+    });
+    on!("portSend", 3, |vm, c| { let to = vm.to_num(&c.a(vm, 0))? as u64; let v = c.a(vm, 1); let d = pack(vm, &v)?; page(vm).wishes.push(Wish::Port { to, data: d }); Ok(Undef) });
+}
+/// Lo guardado con `localStorage`: dura lo que dure el navegador abierto.
+type Stores = HashMap<(String, u8), Vec<(String, String)>>;
+static STORES: std::sync::Mutex<Option<Stores>> = std::sync::Mutex::new(None);
+
+fn scroll_y(vm: &mut Vm) -> f64 { let g = Obj(vm.realms[vm.realm as usize].global); vm.prop(&g, "scrollY").ok().and_then(|v| if let Num(n) = v { Some(n) } else { None }).unwrap_or(0.0) }
+
+fn ask_of(vm: &mut Vm, c: &Cx) -> Res<(NetAsk, u8, bool)> {
+    let (method, url) = (vm.text(&c.a(vm, 0))?, vm.text(&c.a(vm, 1))?);
+    let mut headers = vec![];
+    for h in vm.list(&c.a(vm, 2))? { let (a, b) = (vm.at(&h, 0)?, vm.at(&h, 1)?); headers.push((vm.text(&a)?, vm.text(&b)?)) }
+    let b = c.a(vm, 3);
+    let body = if b.nullish() { None } else { Some(bytes_of(vm, &b)) };
+    let creds = vm.to_num(&c.a(vm, 4))? as u8;
+    let blind = c.a(vm, 5).truth();
+    let from = world(vm).url.clone();
+    Ok((NetAsk { method, url, headers, body, cookies: false, from }, creds, blind))
+}
+fn reply_args(vm: &mut Vm, r: Result<NetReply, String>) -> Vec<Val> {
+    match r {
+        Ok(r) => {
+            let mut l = vec![];
+            for (k, v) in &r.headers { l.push(vm.array(vec![js(k), js(v)])) }
+            let l = vm.array(l);
+            let b = bytes_val(vm, r.body);
+            vec![Bool(false), Num(r.status as f64), js(&r.message), js(&r.url), l, b]
+        }
+        Err(e) => { note(vm, format!("red: {e}")); vec![Bool(true)] }
+    }
+}
+
+// --- Mensajes entre marcos de sitios distintos ----------------------------
+
+/// Un valor sencillo como texto, para cruzar de un hilo a otro.
+fn pack(vm: &mut Vm, v: &Val) -> Res<String> {
+    let g = Obj(vm.realms[vm.realm as usize].global);
+    let j = vm.prop(&g, "JSON")?;
+    let f = vm.prop(&j, "stringify")?;
+    let l = vm.array(vec![v.clone()]);
+    let s = vm.call(&f, &j, &[l])?;
+    vm.text(&s)
+}
+fn unpack(vm: &mut Vm, s: &str) -> Res { let v = super::lib::json_parse(vm, &Str::new(s))?; vm.at(&v, 0) }
+
+// --- Scripts y marcos -----------------------------------------------------
+
+fn is_script(d: &Dom, i: N) -> Option<bool> {
+    let n = d.n(i);
+    if n.kind != ELEMENT || &*n.name != "script" || n.svg { return None }
+    let t = d.attr(i, "type").unwrap_or("").trim().to_ascii_lowercase();
+    match t.as_str() { "" | "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" | "application/x-javascript" => Some(false), "module" => Some(true), _ => None }
+}
+/// Nodos recién metidos en la página: sus scripts se ejecutan y sus marcos se
+/// abren.
+fn arrived(vm: &mut Vm, n: N) -> Res<()> {
+    let d = dom(vm);
+    if d.n(n).kind != ELEMENT || !d.connected(n) { return Ok(()) }
+    let mut list = vec![];
+    let mut at = Some(n);
+    while let Some(i) = at {
+        let x = d.n(i);
+        if x.kind == ELEMENT { match &*x.name { "script" if !x.spent => list.push(i), "iframe" => list.push(i), _ => {} } }
+        at = d.after(i, n);
+    }
+    for i in list {
+        let r = vm.realm;
+        if &*dom(vm).n(i).name == "iframe" { page(vm).tasks.push_back(Task::Frame(i, r)); continue }
+        let d = dom(vm);
+        let Some(module) = is_script(d, i) else { continue };
+        let src = d.attr(i, "src").map(str::trim).filter(|s| !s.is_empty()).is_some();
+        if !src && d.content(i).len() == 0 { continue }
+        if src || module { d.m(i).spent = true; page(vm).tasks.push_back(Task::Src(i, r)); continue }
+        d.m(i).spent = true;
+        let code = d.content(i).text();
+        let u = world(vm).url.clone();
+        run_script(vm, i, &code, &u);
+    }
+    Ok(())
+}
+/// Ejecuta un script y dice si ha acabado bien.
+fn run_script(vm: &mut Vm, i: N, code: &str, file: &str) -> bool {
+    let old = std::mem::replace(&mut world(vm).current, Some(i));
+    let r = vm.eval_script(code, file);
+    world(vm).current = old;
+    finish(vm, r.map(|_| ()))
+}
+fn finish(vm: &mut Vm, r: Res<()>) -> bool {
+    match r {
+        Ok(()) => true,
+        Err(Err::Throw(e)) => { vm.nest += 1; let held = vm.held.len(); vm.held.push(e.clone()); let f = helper(vm, vm.realm, "report"); if let Ok(f) = f { let _ = vm.call(&f, &Undef, &[e]); } vm.held.truncate(held); vm.nest -= 1; false }
+        Err(Err::Stop(m)) => { note(vm, m.to_owned()); vm.jobs.clear(); page(vm).failed = true; false }
+        Err(_) => false,
+    }
+}
+fn url_of(vm: &mut Vm, i: N, k: &str) -> Option<String> {
+    let d = dom(vm);
+    let s = d.attr(i, k)?.trim().to_owned();
+    let doc = d.n(i).doc;
+    let base = base_of(vm, doc);
+    Url::parse(&s, Some(&base)).map(|u| u.text())
+}
+fn base_of(vm: &mut Vm, doc: N) -> String {
+    let u = page(vm).worlds.iter().find(|w| w.doc == doc).map(|w| w.url.clone()).unwrap_or("about:blank".into());
+    let d = dom(vm);
+    let mut at = Some(doc);
+    while let Some(i) = at { let n = d.n(i); if &*n.name == "base" { if let Some(h) = d.attr(i, "href") { if let Some(b) = Url::parse(h, Some(&u)) { return b.text() } } } if &*n.name == "body" { break } at = d.after(i, doc) }
+    u
+}
+fn write(vm: &mut Vm, html: &str) -> Res<()> {
+    let Some(cur) = world(vm).current else { return Ok(()) };
+    let r = vm.realm;
+    let _ = r;
+    let d = dom(vm);
+    let Some((up, _)) = d.place(cur) else { return Ok(()) };
+    let doc = d.n(cur).doc;
+    let list = d.fragment(html, doc, "body", false);
+    // Detrás del script que escribe, en el orden en que escribe.
+    let mut after = cur;
+    while let Some((u, p)) = d.place(after) { let Some(n) = d.n(u).kids.get(p + 1).copied() else { break }; if d.attr(n, "data-toby-escrito").is_some() { after = n } else { break } }
+    let next = d.place(after).and_then(|(u, p)| d.n(u).kids.get(p + 1).copied());
+    let mut fresh = vec![];
+    for i in list { let mut w = vec![i]; while let Some(k) = w.pop() { d.m(k).spent = false; w.extend(d.n(k).kids.iter().copied()) } d.insert(up, i, next); fresh.push(i) }
+    for i in fresh { arrived(vm, i)? }
+    Ok(())
+}
+
+fn new_world(vm: &mut Vm, doc: N, url: &str, host_el: Option<N>) -> u16 {
+    let r = super::lib::realm(vm);
+    let d = data(vm);
+    d.protos.push(HashMap::new());
+    d.bases.push([None; 12]);
+    page(vm).worlds.push(World { doc, url: url.to_owned(), phase: "loading", current: None, host: host_el, base_view: true });
+    with(vm, r, |vm| {
+        vm.nest += 1;
+        let Obj(h) = vm.realms[r as usize].helpers.clone() else { return };
+        dom::install(vm, h);
+        host(vm, h);
+        let run = vm.load(include_str!("dom.js"), "dom", Mode::Lib).and_then(|code| { let f = vm.run_code(code, None, None)?; vm.call(&f, &Undef, &[Obj(h)]) });
+        if let Err(Err::Throw(e)) = run { let t = vm.describe(&e); note(vm, format!("error: dom.js {t}")); if cfg!(test) { panic!("dom.js: {t}") } }
+        vm.nest -= 1;
+        if vm.nest == 0 { vm.held.clear() }
+        if let Some(e) = host_el {
+            let top = Obj(vm.realms[0].global);
+            let me = vm.realms[r as usize].global;
+            let up = dom(vm).n(e).doc;
+            let up = page(vm).worlds.iter().position(|w| w.doc == up).unwrap_or(0);
+            let parent = Obj(vm.realms[up].global);
+            let el = wrap(vm, e);
+            for (k, v) in [("parent", parent), ("top", top), ("frameElement", el)] { vm.put(me, k, v) }
+        } else {
+            let g = vm.realms[r as usize].global;
+            for k in ["parent", "top"] { vm.put(g, k, Obj(g)) }
+            vm.put(g, "frameElement", Null);
+        }
+    });
+    r
+}
+/// La ventana de un marco; si aún no tiene, se le hace una vacía.
+fn frame_window(vm: &mut Vm, n: N) -> Res {
+    if let Some(r) = page(vm).frames.get(&n).copied() { return Ok(Obj(vm.realms[r as usize].global)) }
+    if page(vm).blocked.contains(&n) { return far_window(vm, n) }
+    if !dom(vm).connected(n) { return Ok(Null) }
+    let src = dom(vm).attr(n, "src").unwrap_or("").trim().to_owned();
+    if !src.is_empty() && !src.starts_with("about:") && dom(vm).attr(n, "srcdoc").is_none() {
+        let u = url_of(vm, n, "src").unwrap_or_default();
+        let me = world(vm).url.clone();
+        if !u.starts_with("javascript:") && net::origin(&u) != net::origin(&me) { page(vm).blocked.insert(n); return far_window(vm, n) }
+    }
+    if page(vm).worlds.len() >= 12 { return Ok(Null) }
+    let doc = dom(vm).document(&crate::web::parse_document(""));
+    let u = world(vm).url.clone();
+    let r = new_world(vm, doc, if src.is_empty() || src.starts_with("about:") { "about:blank" } else { &u }, Some(n));
+    page(vm).worlds[r as usize].phase = "complete";
+    page(vm).frames.insert(n, r);
+    dom(vm).m(n).inner = Some(doc);
+    Ok(Obj(vm.realms[r as usize].global))
+}
+/// Lo poco que se puede tocar de la ventana de otro sitio.
+fn far_window(vm: &mut Vm, n: N) -> Res {
+    let el = wrap(vm, n);
+    let Obj(e) = el else { return Ok(Null) };
+    let key = vm.names.of("%lejos");
+    if let Some(p) = vm.r(e).props.get(key) { return Ok(p.val.clone()) }
+    let o = vm.object();
+    let f = vm.method(o, "postMessage", 2, |vm, c| {
+        let Some(Num(n)) = vm.r(c.me).props.get(k::value).map(|p| p.val.clone()) else { return Ok(Undef) };
+        let (v, t) = (c.a(vm, 0), c.a(vm, 1));
+        let target = if let Obj(_) = t { let x = vm.prop(&t, "targetOrigin")?; if let Undef = x { "/".into() } else { vm.text(&x)? } } else if let Undef = t { "/".into() } else { vm.text(&t)? };
+        let list = if let Obj(_) = t { vm.prop(&t, "transfer")? } else { c.a(vm, 2) };
+        let ports = ports_out(vm, &list)?;
+        let d = pack(vm, &v)?;
+        page(vm).wishes.push(Wish::Message { to: dom::handle(n as N), data: d, target, ports });
+        Ok(Undef)
+    });
+    vm.wake(f);
+    vm.o(f).props.put(k::value, Num(n as f64), 0);
+    let parent = Obj(vm.realms[vm.realm as usize].global);
+    for (k, v) in [("closed", Bool(false)), ("length", Num(0.0)), ("parent", parent.clone()), ("top", parent), ("window", Obj(o)), ("self", Obj(o)), ("frames", Obj(o))] { vm.put(o, k, v) }
+    vm.o(e).props.put(key, Obj(o), 0);
+    Ok(Obj(o))
+}
+fn ports_out(vm: &mut Vm, list: &Val) -> Res<Vec<u64>> {
+    let mut out = vec![];
+    if list.nullish() { return Ok(out) }
+    let f = helper(vm, vm.realm, "portTake")?;
+    for p in vm.list(list)? {
+        let id = { let g = page(vm); g.next_port += 1; let mut b = [0u8; 8]; b[..6].copy_from_slice(&random(6)); (u64::from_le_bytes(b) & 0xffff_ffff_ffff) ^ g.next_port };
+        let r = vm.call(&f, &Undef, &[p, Num(id as f64)])?;
+        if let Num(n) = r { if n != 0.0 { out.push(n.abs() as u64) } }
+    }
+    Ok(out)
+}
+
+fn load_frame(vm: &mut Vm, n: N, html: &str, url: &str) {
+    if page(vm).worlds.len() >= 12 { return note(vm, "marcos: demasiados".into()) }
+    let doc = dom(vm).document(&crate::web::parse_document(html));
+    let r = new_world(vm, doc, url, Some(n));
+    page(vm).frames.insert(n, r);
+    dom(vm).m(n).inner = Some(doc);
+    dom(vm).version += 1;
+    with(vm, r, |vm| { let mut all = vec![]; run_all(vm, r, &mut all); ready(vm, r, true) });
+    loaded(vm, n);
+}
+fn loaded(vm: &mut Vm, n: N) {
+    let doc = dom(vm).n(n).doc;
+    let r = page(vm).worlds.iter().position(|w| w.doc == doc).unwrap_or(0) as u16;
+    with(vm, r, |vm| { fire(vm, n, "load") });
+}
+fn fire(vm: &mut Vm, n: N, what: &str) { let el = wrap(vm, n); let r = helper(vm, vm.realm, "fire").and_then(|f| vm.call(&f, &Undef, &[el, js(what)]).map(|_| ())); finish(vm, r); }
+
+/// Trabajo que se hace fuera del script que lo ha pedido.
+fn do_task(vm: &mut Vm, t: Task) {
+    let post = page(vm).post.clone().filter(|_| page(vm).live);
+    match t {
+        Task::Src(n, r) => with(vm, r, |vm| {
+            let module = is_script(dom(vm), n) == Some(true);
+            let src = url_of(vm, n, "src");
+            let base = { let d = dom(vm).n(n).doc; base_of(vm, d) };
+            let inline = if src.is_none() { Some(dom(vm).content(n).text()) } else { None };
+            let name = src.clone().unwrap_or(base.clone());
+            let get = move || if module { crate::web::bundle_module_script(&base, src.as_deref(), inline.as_deref()) } else { src.as_deref().and_then(fetch) };
+            match post { Some(p) => { std::thread::spawn(move || { let _ = p.send(Msg::Script(n, r, name, get())); }); } None => { let code = get(); script_came(vm, n, &name, code) } }
+        }),
+        Task::Frame(n, r) => with(vm, r, |vm| {
+            let d = dom(vm);
+            if !d.connected(n) { return }
+            if let Some(s) = d.attr(n, "srcdoc").map(str::to_owned) { let u = world(vm).url.clone(); return load_frame(vm, n, &s, &u) }
+            let src = d.attr(n, "src").unwrap_or("").trim().to_owned();
+            if src.is_empty() || src.starts_with("about:") || src.starts_with("javascript:") { let _ = frame_window(vm, n); return loaded(vm, n) }
+            let Some(u) = url_of(vm, n, "src") else { return };
+            let me = world(vm).url.clone();
+            if net::origin(&u) != net::origin(&me) { page(vm).blocked.insert(n); dom(vm).version += 1; return }
+            match post { Some(p) => { std::thread::spawn(move || { let t = fetch(&u); let _ = p.send(Msg::Frame(n, r, u, t)); }); } None => if let Some(t) = fetch(&u) { load_frame(vm, n, &t, &u) } }
+        }),
+        Task::Image(n, r) => with(vm, r, |vm| {
+            // Las que están en la página las carga quien la dibuja.
+            if dom(vm).connected(n) && page(vm).live { return }
+            let Some(u) = url_of(vm, n, "src") else { return };
+            if let Some(p) = post { std::thread::spawn(move || { let s = if u.starts_with("http") { crate::android::http_request("GET", &u, &[], b"", true, 5000, 20000).ok().filter(|r| (200..300).contains(&(r.status as i32))).map(|r| r.body) } else { u.split_once(";base64,").and_then(|(_, b)| unb64(b)) }.and_then(|b| picture_size(&b)).unwrap_or((0, 0)); let _ = p.send(Msg::Image(n, s.0, s.1)); }); }
+        }),
+    }
+}
+fn fetch(u: &str) -> Option<String> {
+    if let Some(d) = u.strip_prefix("data:") { let (m, b) = d.split_once(',')?; let b = super::page::decode_percent(b); return Some(if m.ends_with(";base64") { String::from_utf8_lossy(&unb64(&String::from_utf8_lossy(&b))?).into_owned() } else { String::from_utf8_lossy(&b).into_owned() }) }
+    if !(u.starts_with("https://") || u.starts_with("http://")) || u.chars().any(|c| c.is_control() || c == '\\') { return None }
+    let r = crate::android::http_request("GET", u, &[], b"", true, 5000, 20000).ok()?;
+    ((200..300).contains(&(r.status as i32)) && r.body.len() <= 12_000_000).then(|| { let b = r.body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&r.body); String::from_utf8_lossy(b).into_owned() })
+}
+fn decode_percent(s: &str) -> Vec<u8> { let b = s.as_bytes(); let (mut o, mut i) = (vec![], 0); while i < b.len() { if b[i] == b'%' { if let Some(v) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) { o.push(v); i += 3; continue } } o.push(b[i]); i += 1 } o }
+fn script_came(vm: &mut Vm, n: N, name: &str, code: Option<String>) {
+    let ok = code.is_some();
+    if let Some(c) = code { run_script(vm, n, &c, name); } else { note(vm, format!("script sin descargar: {name}")) }
+    fire(vm, n, if ok { "load" } else { "error" });
+}
+
+/// Todos los scripts de un documento, en el orden que manda el estándar.
+fn run_all(vm: &mut Vm, r: u16, done: &mut Vec<(usize, bool)>) -> usize {
+    let doc = page(vm).worlds[r as usize].doc;
+    let mut list = vec![];
+    let d = dom(vm);
+    let mut at = Some(doc);
+    while let Some(i) = at { if !d.n(i).spent { if let Some(m) = is_script(d, i) { let mut u = d.n(i).up; let mut off = false; while let Some(x) = u { off |= &*d.n(x).name == "noscript"; u = d.n(x).up } if !off && !(d.attr(i, "nomodule").is_some() && !m) { list.push((i, m)) } } } at = d.after(i, doc) }
+    let total = list.len();
+    // Se descargan todos a la vez; se ejecutan en su orden.
+    let jobs: Vec<(usize, String, bool, Option<String>)> = list.iter().enumerate().filter_map(|(k, (i, m))| { let src = url_of(vm, *i, "src"); if src.is_none() && !m { return None } let inline = src.is_none().then(|| dom(vm).content(*i).text()); Some((k, src.unwrap_or_default(), *m, inline)) }).collect();
+    let base = base_of(vm, doc);
+    let mut texts: HashMap<usize, Option<String>> = HashMap::new();
+    if !jobs.is_empty() {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let out = std::sync::Mutex::new(vec![]);
+        std::thread::scope(|s| { for _ in 0..jobs.len().min(8) { s.spawn(|| while let Some((k, u, m, inline)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) { let t = if *m { crate::web::bundle_module_script(&base, (!u.is_empty()).then_some(u), inline.as_deref()) } else { fetch(u) }; if let Ok(mut o) = out.lock() { o.push((*k, t)) } }); } });
+        texts.extend(out.into_inner().unwrap_or_default());
+    }
+    let late = |vm: &mut Vm, k: usize| -> bool { let (i, m) = list[k]; let d = dom(vm); m || d.attr(i, "src").is_some() && (d.attr(i, "defer").is_some() || d.attr(i, "async").is_some()) };
+    let mut order: Vec<usize> = (0..total).filter(|k| !late(vm, *k)).collect();
+    order.extend((0..total).filter(|k| late(vm, *k)));
+    for k in order {
+        let (i, m) = list[k];
+        if dom(vm).n(i).spent || !dom(vm).connected(i) { continue }
+        dom(vm).m(i).spent = true;
+        budget(vm);
+        let ext = dom(vm).attr(i, "src").is_some_and(|s| !s.trim().is_empty());
+        let file = if ext { url_of(vm, i, "src").unwrap_or_default() } else { page(vm).worlds[r as usize].url.clone() };
+        page(vm).failed = false;
+        let ok = if ext || m {
+            match texts.remove(&k).flatten() { Some(c) => { let ok = run_script(vm, i, &c, &file); if ext { fire(vm, i, "load") } ok } None => { note(vm, format!("script sin descargar: {file}")); if ext { fire(vm, i, "error") } false } }
+        } else { let c = dom(vm).content(i).text(); run_script(vm, i, &c, &file) };
+        jobs_all(vm);
+        done.push((k + 1, ok && !page(vm).failed));
+    }
+    total
+}
+fn budget(vm: &mut Vm) { vm.steps = STEPS; vm.until = Instant::now() + Duration::from_secs(if page(vm).live { 20 } else { 60 }) }
+/// Promesas y avisos de cambios, hasta que no quede nada.
+fn jobs_all(vm: &mut Vm) {
+    for _ in 0..200_000 {
+        match vm.job() { Ok(true) => {} Ok(false) => { if vm.jobs.is_empty() && !settle(vm) { break } if vm.jobs.is_empty() { break } } Err(e) => { finish(vm, Err(e)); } }
+    }
+    for p in std::mem::take(&mut vm.lost) {
+        let Class::Promise(x) = &vm.r(p).class else { continue };
+        let State::Bad(e) = &x.state else { continue };
+        let e = e.clone();
+        let r = helper(vm, vm.realm, "lost").and_then(|f| vm.call(&f, &Undef, &[Obj(p), e]).map(|_| ()));
+        finish(vm, r);
+    }
+}
+fn settle(vm: &mut Vm) -> bool { if dom(vm).changes.is_empty() { return false } let r = helper(vm, 0, "settle").and_then(|f| vm.call(&f, &Undef, &[])); match r { Ok(v) => v.truth(), Err(e) => { finish(vm, Err(e)); false } } }
+fn ready(vm: &mut Vm, r: u16, all: bool) {
+    let say = |vm: &mut Vm, t: &str| { budget(vm); let x = helper(vm, r, "lifecycle").and_then(|f| vm.call(&f, &Undef, &[js(t)]).map(|_| ())); finish(vm, x); jobs_all(vm) };
+    page(vm).worlds[r as usize].phase = "interactive";
+    say(vm, "readystatechange");
+    say(vm, "DOMContentLoaded");
+    if !all { return }
+    page(vm).worlds[r as usize].phase = "complete";
+    say(vm, "readystatechange");
+    say(vm, "load");
+}
+/// Un temporizador que ya toca. Falso si no hay ninguno antes de `limit`.
+fn tick(vm: &mut Vm, limit: f64) -> bool {
+    let p = page(vm);
+    let Some(k) = p.timers.iter().enumerate().filter(|(_, t)| t.at <= limit).min_by(|a, b| a.1.at.total_cmp(&b.1.at).then(a.1.seq.cmp(&b.1.seq))).map(|x| x.0) else { return false };
+    let t = p.timers.remove(k);
+    p.depth = t.depth;
+    let now = clock(vm);
+    if t.at > now { page(vm).skip += t.at - now }
+    if let Some(ms) = t.every { let now = clock(vm); let p = page(vm); p.seq += 1; let seq = p.seq; p.timers.push(Timer { at: now + ms, seq, f: t.f.clone(), args: t.args.clone(), ..t }) }
+    budget(vm);
+    with(vm, t.realm, |vm| {
+        let held = vm.held.len();
+        vm.held.push(t.f.clone());
+        vm.held.extend(t.args.iter().cloned());
+        let g = Obj(vm.realms[t.realm as usize].global);
+        let r = vm.call(&t.f, &g, &t.args).map(|_| ());
+        vm.held.truncate(held);
+        finish(vm, r);
+        jobs_all(vm);
+    });
+    page(vm).depth = 0;
+    true
+}
+fn tasks_all(vm: &mut Vm) { for _ in 0..500 { let Some(t) = page(vm).tasks.pop_front() else { break }; budget(vm); do_task(vm, t); jobs_all(vm) } }
+
+fn roots(vm: &Vm, out: &mut Vec<Val>) {
+    let Some(d) = vm.data.downcast_ref::<Data>() else { return };
+    out.extend(d.dom.nodes.iter().filter_map(|n| n.wrap.map(Obj)));
+    for p in &d.protos { out.extend(p.values().map(|i| Obj(*i))) }
+    for b in &d.bases { out.extend(b.iter().flatten().map(|i| Obj(*i))) }
+    if let Some(p) = d.more.downcast_ref::<Page>() {
+        for t in &p.timers { out.push(t.f.clone()); out.extend(t.args.iter().cloned()) }
+        out.extend(p.calls.values().map(|c| c.0.clone()));
+    }
+}
+
+// --- De fuera -------------------------------------------------------------
+
+/// Ejecuta los scripts de una página. Si trae `live`, no vuelve hasta que se
+/// cierra. Devuelve cuántos han acabado bien y cuántos hay.
+#[allow(clippy::too_many_arguments)]
+pub fn run(root: &mut Tree, title: &mut String, log: &mut Vec<String>, base: &str, effects: &mut ScriptEffects, viewport: (f32, f32), quirks: bool, live: Option<Live>) -> (usize, usize) {
+    let Tree::Element(top) = &*root else { return (0, 0) };
+    let mut vm = Vm::new_bare();
+    vm.data = Box::new(Data { dom: Dom::default(), protos: vec![], bases: vec![], focus: None, paths: HashMap::new(), more: Box::new(Page { start: Some(Instant::now()), view: viewport, quirks, live: live.is_some(), post: live.as_ref().map(|l| l.post.clone()), cookies: if live.is_some() { crate::android::page_cookies(base) } else { String::new() }, ..Page::default() }) });
+    vm.extra_roots = Some(roots);
+    let doc = dom(&mut vm).document(top);
+    let had = title.clone();
+    new_world(&mut vm, doc, if base.is_empty() { "about:blank" } else { base }, None);
+    let mut done = vec![];
+    // Marcos que ya venían en la página.
+    let frames: Vec<N> = { let d = dom(&mut vm); let mut l = vec![]; let mut at = Some(doc); while let Some(i) = at { if &*d.n(i).name == "iframe" { l.push(i) } at = d.after(i, doc) } l };
+    let total = run_all(&mut vm, 0, &mut done);
+    for n in frames { page(&mut vm).tasks.push_back(Task::Frame(n, 0)) }
+    ready(&mut vm, 0, true);
+    tasks_all(&mut vm);
+    let mut n = 0;
+    let most = if live.is_some() { 1500 } else { 4096 };
+    let stop = Instant::now() + Duration::from_secs(if live.is_some() { 6 } else { 60 });
+    while n < most && Instant::now() < stop && tick(&mut vm, if live.is_some() { HORIZON } else { f64::INFINITY }) { n += 1; tasks_all(&mut vm) }
+    let good: Vec<usize> = done.iter().filter(|d| d.1).map(|d| d.0).collect();
+    page(&mut vm).size = (good.len(), total);
+    let mut lines = std::mem::take(&mut page(&mut vm).log);
+    lines.extend(good.iter().map(|n| format!("#{n} completed")));
+    if let Some(l) = live {
+        keep(&mut vm, l, lines, &had);
+        return (good.len(), total);
+    }
+    log.append(&mut lines);
+    *title = title_of(&mut vm, doc).unwrap_or(had);
+    if let Some(t) = dom(&mut vm).export(doc) { *root = t }
+    let p = page(&mut vm);
+    *effects = std::mem::take(&mut p.effects);
+    effects.media_segments = std::mem::take(&mut p.segments);
+    effects.navigation = effects.navigation.as_deref().and_then(|h| crate::web::same_origin_url(base, h));
+    (good.len(), total)
+}
+fn title_of(vm: &mut Vm, doc: N) -> Option<String> { let d = dom(vm); let mut at = Some(doc); while let Some(i) = at { if &*d.n(i).name == "title" && !d.n(i).svg { return Some(d.content(i).text().split_whitespace().collect::<Vec<_>>().join(" ")) } at = d.after(i, doc) } None }
+
+fn act(vm: &mut Vm, a: Act) -> Res<bool> {
+    let h = helper(vm, 0, "act")?;
+    let el = |vm: &mut Vm, h: &str| match dom::from_handle(h) { Some(n) if (n as usize) < dom(vm).nodes.len() => wrap(vm, n), _ => Null };
+    let opt = |vm: &mut Vm, h: &Option<String>| match h { Some(h) => el(vm, h), None => Null };
+    let (name, args) = match a {
+        Act::Click { target, at, form } => ("click", vec![el(vm, &target), Num(at.0 as f64), Num(at.1 as f64), opt(vm, &form)]),
+        Act::Enter { target, button, form } => ("enter", vec![el(vm, &target), opt(vm, &button), opt(vm, &form)]),
+        Act::Type { target, key, value } => ("type", vec![el(vm, &target), js(&key), js(&value)]),
+        Act::Choose { target, at } => ("choose", vec![el(vm, &target), Num(at as f64)]),
+        Act::Key { target, key } => ("key", vec![opt(vm, &target), js(&key)]),
+        Act::Hover { target, at } => ("hover", vec![el(vm, &target), Num(at.0 as f64), Num(at.1 as f64)]),
+        Act::Focus(t) => ("focus", vec![el(vm, &t)]),
+        Act::Blur => ("blur", vec![]),
+        Act::Resize(s) => { page(vm).view = s; ("resize", vec![Num(s.0 as f64), Num(s.1 as f64)]) }
+        Act::Scroll(y) => ("scroll", vec![Num(y as f64)]),
+        Act::Layout(l) => { page(vm).rects = l.into_iter().filter_map(|(h, r)| dom::from_handle(&h).map(|n| (n, r))).collect(); for r in 0..page(vm).worlds.len() as u16 { with(vm, r, |vm| { let f = helper(vm, r, "look")?; vm.call(&f, &Undef, &[]) })?; } return Ok(true) }
+        Act::Images(l) => { let f = helper(vm, 0, "imageDone")?; let doc = page(vm).worlds[0].doc; let d = dom(vm); let mut hits = vec![]; let mut at = Some(doc); while let Some(i) = at { if &*d.n(i).name == "img" { hits.push(i) } at = d.after(i, doc) } for i in hits { let Some(u) = url_of(vm, i, "src") else { continue }; if let Some(x) = l.iter().find(|x| x.0 == u) { let e = wrap(vm, i); vm.call(&f, &Undef, &[e, Num(x.1 as f64), Num(x.2 as f64)])?; } } return Ok(true) }
+        Act::Message { data: d, origin, from, ports } => { let v = unpack(vm, &d)?; let f = helper(vm, 0, "message")?; let mk = helper(vm, 0, "port")?; let mut l = vec![]; for p in ports { l.push(vm.call(&mk, &Undef, &[Num(p as f64)])?) } let l = vm.array(l); let src = if from == u64::MAX { let g = Obj(vm.realms[0].global); vm.prop(&g, "parent")? } else { frame_window(vm, from as N)? }; vm.call(&f, &Undef, &[v, js(&origin), src, l])?; return Ok(true) }
+        Act::Port { to, data: d } => { let v = unpack(vm, &d)?; let f = helper(vm, 0, "portGive")?; vm.call(&f, &Undef, &[Num(to as f64), v])?; return Ok(true) }
+    };
+    let f = vm.prop(&h, name)?;
+    Ok(vm.call(&f, &h, &args)?.truth())
+}
+
+/// La página abierta: atiende a la persona, a la red y a sus temporizadores, y
+/// enseña cada cambio.
+fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
+    let doc = page(vm).worlds[0].doc;
+    let (mut shown, mut seq, mut allowed, mut size) = (None, 0, None, None);
+    let mut log = Some(log);
+    let (mut last, mut cost) = (Instant::now(), Duration::ZERO);
+    let trace = std::env::var_os("TOBY_REGISTRO").is_some();
+    loop {
+        let p = page(vm);
+        let effects = std::mem::take(&mut p.effects);
+        let (wishes, url) = (std::mem::take(&mut p.wishes), p.new_url.take());
+        if !effects.cookies.is_empty() { let u = page(vm).worlds[0].url.clone(); crate::android::store_cookies(&u, &effects.cookies) }
+        let acts = effects.navigation.is_some() || effects.submit.is_some() || !wishes.is_empty() || url.is_some();
+        let ver = dom(vm).version;
+        let changed = shown != Some(ver);
+        let hurry = allowed.is_some() || acts || shown.is_none();
+        let rest = (cost * 3).max(Duration::from_millis(30));
+        if hurry || changed && last.elapsed() >= rest {
+            let page_now = changed.then(|| {
+                let t = Instant::now();
+                let title = title_of(vm, doc).unwrap_or(had.to_owned());
+                let sz = page(vm).size;
+                let tree = dom(vm).export(doc).unwrap_or(Tree::Text(String::new()));
+                let out = (live.show)(&tree, &title, sz, log.take().unwrap_or_default(), size);
+                cost = t.elapsed();
+                last = Instant::now();
+                shown = Some(ver);
+                out
+            });
+            if live.updates.send(Update { page: page_now, effects, live: true, seq, allowed: allowed.take(), wishes, url }).is_err() { return }
+        }
+        let lines = std::mem::take(&mut page(vm).log);
+        if trace { for l in lines { eprintln!("  [viva] {}", l.chars().take(600).collect::<String>()) } }
+        // Red pedida por los scripts.
+        while page(vm).flying < MOST_FLYING {
+            let Some((id, ask, creds, blind)) = page(vm).asks.pop_front() else { break };
+            page(vm).flying += 1;
+            let post = live.post.clone();
+            std::thread::spawn(move || { let _ = post.send(Msg::Net(id, net::guarded(ask, creds, blind))); });
+        }
+        let now = clock(vm);
+        let mut wait = page(vm).timers.iter().map(|t| (t.at - now).max(0.0)).fold(3_600_000.0f64, f64::min).ceil() as u64;
+        if !page(vm).tasks.is_empty() { wait = 0 }
+        if shown != Some(dom(vm).version) { wait = wait.min(rest.saturating_sub(last.elapsed()).as_millis() as u64 + 1) }
+        let msg = match live.inbox.recv_timeout(Duration::from_millis(wait)) { Ok(Msg::Close) | Err(RecvTimeoutError::Disconnected) => return, Ok(m) => Some(m), Err(RecvTimeoutError::Timeout) => None };
+        budget(vm);
+        match msg {
+            Some(Msg::Act(n, a)) => {
+                let quiet = matches!(a, Act::Layout(_) | Act::Images(_) | Act::Scroll(_) | Act::Hover { .. } | Act::Message { .. } | Act::Port { .. });
+                if let Act::Resize(s) = &a { size = Some(*s); shown = None }
+                let r = act(vm, a);
+                let ok = *r.as_ref().unwrap_or(&true);
+                finish(vm, r.map(|_| ()));
+                if !quiet { seq = n; allowed = Some(ok) }
+            }
+            Some(Msg::Net(id, r)) => { page(vm).flying -= 1; if let Some((f, realm)) = page(vm).calls.remove(&id) { with(vm, realm, |vm| { let h = vm.held.len(); vm.nest += 1; vm.held.push(f.clone()); let a = reply_args(vm, r); let r = vm.call(&f, &Undef, &a).map(|_| ()); vm.nest -= 1; vm.held.truncate(h); finish(vm, r) }); } }
+            Some(Msg::Script(n, r, name, code)) => with(vm, r, |vm| script_came(vm, n, &name, code)),
+            Some(Msg::Frame(n, r, u, t)) => with(vm, r, |vm| if let Some(t) = t { load_frame(vm, n, &t, &u) }),
+            Some(Msg::Image(n, w, h)) => { let e = wrap(vm, n); let r = helper(vm, 0, "imageDone").and_then(|f| vm.call(&f, &Undef, &[e, Num(w as f64), Num(h as f64)]).map(|_| ())); finish(vm, r); }
+            _ => {}
+        }
+        jobs_all(vm);
+        tasks_all(vm);
+        // Un respiro tras un clic: muchas páginas terminan en un temporizador de cero.
+        let turn = Instant::now();
+        let limit = clock(vm) + if allowed.is_some() { 20.0 } else { 0.0 };
+        for _ in 0..2000 { if !tick(vm, limit) { break } tasks_all(vm); if turn.elapsed() > Duration::from_millis(400) { break } }
+        if vm.heap.fresh > vm.heap.limit { vm.clean() }
+    }
+}
+
+// --- Direcciones ----------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct Url { pub scheme: String, pub user: String, pub pass: String, pub host: String, pub path: String, pub query: String, pub hash: String, pub slashes: bool }
+fn special(s: &str) -> bool { matches!(s, "http:" | "https:" | "ws:" | "wss:" | "ftp:" | "file:") }
+fn escape(s: &str, bad: &str) -> String { let mut o = String::with_capacity(s.len()); for c in s.chars() { if c <= ' ' || c as u32 > 126 || bad.contains(c) { let mut b = [0; 4]; for x in c.encode_utf8(&mut b).bytes() { o += &format!("%{x:02X}") } } else { o.push(c) } } o }
+impl Url {
+    pub fn text(&self) -> String {
+        let auth = if self.user.is_empty() && self.pass.is_empty() { String::new() } else if self.pass.is_empty() { format!("{}@", self.user) } else { format!("{}:{}@", self.user, self.pass) };
+        format!("{}{}{auth}{}{}{}{}", self.scheme, if self.slashes || special(&self.scheme) { "//" } else { "" }, self.host, self.path, self.query, self.hash)
+    }
+    pub fn parse(s: &str, base: Option<&str>) -> Option<Url> {
+        let s: String = s.trim_matches(|c: char| c <= ' ').chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+        let colon = s.find(':').filter(|i| *i > 0 && s.as_bytes()[0].is_ascii_alphabetic() && s[..*i].bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)));
+        let b = base.and_then(|b| Url::parse(b, None));
+        let mut u = Url::default();
+        let rest: String;
+        match colon {
+            Some(i) => {
+                u.scheme = s[..=i].to_ascii_lowercase();
+                rest = s[i + 1..].to_owned();
+                // `https:ruta` sin barras es relativa a una página https.
+                if special(&u.scheme) && !rest.starts_with(['/', '\\']) { if let Some(b) = b.as_ref().filter(|b| b.scheme == u.scheme) { return Url::parse(&rest, Some(&b.text())) } }
+            }
+            None => {
+                let b = b?;
+                let sp = special(&b.scheme);
+                let t = if sp { s.replacen('\\', "/", 2) } else { s.clone() };
+                if !sp && !b.path.starts_with('/') { if t.starts_with('#') { return Some(Url { hash: escape(&t, "\"<>`"), ..b }) } return None }
+                if t.starts_with("//") { return Url::parse(&format!("{}{t}", b.scheme), None) }
+                let (main, hash) = match t.find('#') { Some(i) => (&t[..i], escape(&t[i..], "\"<>`")), None => (&t[..], String::new()) };
+                let hash = if hash == "#" { String::new() } else { hash };
+                if main.is_empty() { return Some(Url { hash, ..b }) }
+                let (path, query) = match main.find('?') { Some(i) => (&main[..i], escape(&main[i..], "\"<>'")), None => (main, String::new()) };
+                let query = if query == "?" { String::new() } else { query };
+                if path.is_empty() { return Some(Url { query, hash, ..b }) }
+                let path = if path.starts_with('/') || sp && path.starts_with('\\') { path.to_owned() } else { format!("{}/{path}", b.path.rsplit_once('/').map_or("", |x| x.0)) };
+                return Some(Url { path: clean_path(&path, sp), query, hash, ..b });
+            }
+        }
+        let sp = special(&u.scheme);
+        let (main, hash) = match rest.find('#') { Some(i) => (rest[..i].to_owned(), escape(&rest[i..], "\"<>`")), None => (rest, String::new()) };
+        let (main, query) = match main.find('?') { Some(i) => (main[..i].to_owned(), escape(&main[i..], if sp { "\"<>'" } else { "\"<>" })), None => (main, String::new()) };
+        u.hash = if hash == "#" { String::new() } else { hash };
+        u.query = if query == "?" { String::new() } else { query };
+        let main = if sp { main.replace('\\', "/") } else { main };
+        if !sp && !main.starts_with("//") { u.path = if main.starts_with('/') { clean_path(&main, false) } else { main.chars().map(|c| if c.is_control() || c as u32 > 126 { escape(&c.to_string(), "") } else { c.to_string() }).collect() }; return Some(u) }
+        u.slashes = true;
+        let main = main.trim_start_matches('/');
+        let (auth, path) = match main.find('/') { Some(i) => (&main[..i], &main[i..]), None => (main, "") };
+        let (cred, host) = match auth.rfind('@') { Some(i) => (&auth[..i], &auth[i + 1..]), None => ("", auth) };
+        if let Some((a, b)) = cred.split_once(':') { u.user = escape(a, "\"#<>?`{}/:;=@[\\]^|"); u.pass = escape(b, "\"#<>?`{}/:;=@[\\]^|") } else { u.user = escape(cred, "\"#<>?`{}/:;=@[\\]^|") }
+        let (name, port) = if host.starts_with('[') { match host.find(']') { Some(i) => (&host[..=i], host[i + 1..].strip_prefix(':').unwrap_or("")), None => return None } } else { host.rsplit_once(':').unwrap_or((host, "")) };
+        if !port.bytes().all(|b| b.is_ascii_digit()) { return None }
+        let port: Option<u32> = if port.is_empty() { None } else { Some(port.parse().ok().filter(|p| *p < 65536)?) };
+        let name = String::from_utf8(decode_percent(name)).ok()?.to_lowercase();
+        if sp && u.scheme != "file:" && name.is_empty() || name.chars().any(|c| c.is_whitespace() || "#/<>?@\\^|%".contains(c)) { return None }
+        let name = if name.is_ascii() { name } else { name.split('.').map(|l| if l.is_ascii() { l.to_owned() } else { format!("xn--{}", puny(l)) }).collect::<Vec<_>>().join(".") };
+        let usual = match u.scheme.as_str() { "http:" | "ws:" => Some(80), "https:" | "wss:" => Some(443), "ftp:" => Some(21), _ => None };
+        u.host = match port { Some(p) if Some(p) != usual => format!("{name}:{p}"), _ => name };
+        u.path = clean_path(path, sp);
+        if u.path.is_empty() && sp { u.path = "/".into() }
+        Some(u)
+    }
+}
+fn clean_path(p: &str, sp: bool) -> String {
+    if p.is_empty() { return String::new() }
+    let p = if sp { p.replace('\\', "/") } else { p.to_owned() };
+    let parts: Vec<&str> = p.split('/').skip(1).collect();
+    let mut out: Vec<String> = vec![];
+    for (i, x) in parts.iter().enumerate() {
+        let last = i + 1 == parts.len();
+        match x.to_ascii_lowercase().replace("%2e", ".").as_str() { "." => if last { out.push(String::new()) }, ".." => { out.pop(); if last { out.push(String::new()) } } _ => out.push(escape(x, "\"#<>?`{}^")) }
+    }
+    format!("/{}", out.join("/"))
+}
+/// Nombre de dominio con letras propias, en la forma que entiende la red.
+fn puny(s: &str) -> String {
+    let c: Vec<u32> = s.chars().map(|c| c as u32).collect();
+    let mut out: String = s.chars().filter(char::is_ascii).collect();
+    let b = out.len() as u32;
+    if b > 0 { out.push('-') }
+    let (mut n, mut delta, mut bias, mut h) = (128u32, 0u32, 72u32, b);
+    while (h as usize) < c.len() {
+        let m = c.iter().copied().filter(|x| *x >= n).min().unwrap_or(0);
+        delta += (m - n) * (h + 1);
+        n = m;
+        for &x in &c {
+            if x < n { delta += 1 }
+            if x == n {
+                let mut q = delta;
+                let mut k = 36;
+                loop { let t = if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias }; if q < t { break } let d = t + (q - t) % (36 - t); out.push(if d < 26 { b'a' + d as u8 } else { b'0' + (d - 26) as u8 } as char); q = (q - t) / (36 - t); k += 36 }
+                out.push(if q < 26 { b'a' + q as u8 } else { b'0' + (q - 26) as u8 } as char);
+                let mut d = if h == b { delta / 700 } else { delta / 2 };
+                d += d / (h + 1);
+                let mut k = 0;
+                while d > 455 { d /= 35; k += 36 }
+                bias = k + 36 * d / (d + 38);
+                delta = 0;
+                h += 1;
+            }
+        }
+        delta += 1;
+        n += 1;
+    }
+    out
+}
+
+// --- Piezas sueltas -------------------------------------------------------
+
+fn random(n: usize) -> Vec<u8> {
+    let mut b = vec![0u8; n];
+    #[cfg(unix)]
+    { use std::io::Read; if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_ok() { return b } }
+    // Sin fuente del sistema: la semilla que Rust saca de él.
+    use std::hash::{BuildHasher, Hasher};
+    for c in b.chunks_mut(8) { let mut h = std::collections::hash_map::RandomState::new().build_hasher(); h.write_usize(c.len()); let v = h.finish().to_le_bytes(); let n = c.len(); c.copy_from_slice(&v[..n]) }
+    b
+}
+const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+pub fn b64(b: &[u8]) -> String { let mut o = String::with_capacity(b.len() * 4 / 3 + 4); for c in b.chunks(3) { let v = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32; for i in 0..4 { if i <= c.len() { o.push(B64[(v >> (18 - 6 * i) & 63) as usize] as char) } else { o.push('=') } } } o }
+pub fn unb64(s: &str) -> Option<Vec<u8>> {
+    let mut b: Vec<u8> = s.bytes().filter(|c| !matches!(c, b' ' | b'\n' | b'\r' | b'\t' | 12)).collect();
+    if b.len() % 4 == 0 { for _ in 0..2 { if b.last() == Some(&b'=') { b.pop(); } } }
+    if b.len() % 4 == 1 { return None }
+    let (mut o, mut v, mut n) = (Vec::with_capacity(b.len() * 3 / 4), 0u32, 0);
+    for c in b { let d = match c { b'A'..=b'Z' => c - b'A', b'a'..=b'z' => c - b'a' + 26, b'0'..=b'9' => c - b'0' + 52, b'+' => 62, b'/' => 63, _ => return None }; v = v << 6 | d as u32; n += 6; if n >= 8 { n -= 8; o.push((v >> n) as u8) } }
+    Some(o)
+}
+/// Medida de una imagen mirando solo su cabecera.
+fn picture_size(b: &[u8]) -> Option<(u32, u32)> {
+    let be = |i: usize, n: usize| -> Option<u32> { b.get(i..i + n).map(|s| s.iter().fold(0, |a, x| a << 8 | *x as u32)) };
+    let le = |i: usize, n: usize| -> Option<u32> { b.get(i..i + n).map(|s| s.iter().rev().fold(0, |a, x| a << 8 | *x as u32)) };
+    if b.starts_with(b"\x89PNG") { return Some((be(16, 4)?, be(20, 4)?)) }
+    if b.starts_with(b"GIF8") { return Some((le(6, 2)?, le(8, 2)?)) }
+    if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") { return match b.get(12..16)? { b"VP8X" => Some((le(24, 3)? + 1, le(27, 3)? + 1)), b"VP8L" => { let v = le(21, 4)?; Some(((v & 0x3fff) + 1, (v >> 14 & 0x3fff) + 1)) } _ => Some((le(26, 2)? & 0x3fff, le(28, 2)? & 0x3fff)) } }
+    if b.starts_with(&[0xff, 0xd8]) { let mut i = 2; while i + 9 < b.len() { if b[i] != 0xff { i += 1; continue } let m = b[i + 1]; if (0xc0..=0xcf).contains(&m) && !matches!(m, 0xc4 | 0xc8 | 0xcc) { return Some((be(i + 7, 2)?, be(i + 5, 2)?)) } i += 2 + be(i + 2, 2)? as usize } return None }
+    let t = String::from_utf8_lossy(&b[..b.len().min(2000)]).into_owned();
+    t.contains("<svg").then(|| { let n = |k: &str| t.split_once(&format!("{k}=\"")).and_then(|x| x.1.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()); (n(" width").unwrap_or(300), n(" height").unwrap_or(150)) })
+}
+fn digest(name: &str, data: &[u8]) -> Option<Vec<u8>> {
+    match name { "SHA-1" => Some(sha1(data)), "SHA-256" => Some(sha256(data)), "SHA-384" => Some(sha512(data, true)), "SHA-512" => Some(sha512(data, false)), _ => None }
+}
+fn padded(d: &[u8], block: usize) -> Vec<u8> { let mut m = d.to_vec(); m.push(0x80); let n = block / 8; while m.len() % block != block - n { m.push(0) } let bits = (d.len() as u128) * 8; m.extend_from_slice(&bits.to_be_bytes()[16 - n..]); m }
+fn sha1(d: &[u8]) -> Vec<u8> {
+    let mut h = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    for b in padded(d, 64).chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 { w[i] = u32::from_be_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]) }
+        for i in 16..80 { w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1) }
+        let [mut a, mut b, mut c, mut dd, mut e] = h;
+        for (i, x) in w.iter().enumerate() { let (f, k) = match i / 20 { 0 => (b & c | !b & dd, 0x5a827999), 1 => (b ^ c ^ dd, 0x6ed9eba1), 2 => (b & c | b & dd | c & dd, 0x8f1bbcdc), _ => (b ^ c ^ dd, 0xca62c1d6u32) }; let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*x); e = dd; dd = c; c = b.rotate_left(30); b = a; a = t }
+        for (x, y) in h.iter_mut().zip([a, b, c, dd, e]) { *x = x.wrapping_add(y) }
+    }
+    h.iter().flat_map(|x| x.to_be_bytes()).collect()
+}
+/// Primeros números primos y las cifras de sus raíces, de donde salen las
+/// constantes de SHA-2: calcularlas evita escribir ciento y pico números.
+fn roots_of(n: usize, cube: bool, bits: u32) -> Vec<u64> {
+    let (mut out, mut p) = (vec![], 2u64);
+    while out.len() < n {
+        if (2..).take_while(|d| d * d <= p).all(|d| p % d != 0) {
+            // Raíz entera de p·2^(k·bits), con números grandes.
+            use super::big::Big;
+            let k = if cube { 3 } else { 2 };
+            let target = Big::unsigned(p).shift(&Big::small((k * bits) as i64), true).unwrap_or_default();
+            let (mut lo, mut hi) = (Big::default(), Big::small(1).shift(&Big::small(bits as i64 + 6), true).unwrap_or_default());
+            let one = Big::small(1);
+            while lo.add(&one).order(&hi) == std::cmp::Ordering::Less { let mid = lo.add(&hi).shift(&one, false).unwrap_or_default(); let sq = if cube { mid.mul(&mid).mul(&mid) } else { mid.mul(&mid) }; if sq.order(&target) == std::cmp::Ordering::Greater { hi = mid } else { lo = mid } }
+            out.push(lo.wrap(bits as usize, false).low64());
+        }
+        p += 1;
+    }
+    out
+}
+fn sha256(d: &[u8]) -> Vec<u8> {
+    static K: std::sync::OnceLock<(Vec<u32>, Vec<u32>)> = std::sync::OnceLock::new();
+    let (k, h0) = K.get_or_init(|| (roots_of(64, true, 32).iter().map(|x| *x as u32).collect(), roots_of(8, false, 32).iter().map(|x| *x as u32).collect()));
+    let mut h: Vec<u32> = h0.clone();
+    for b in padded(d, 64).chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 { w[i] = u32::from_be_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]) }
+        for i in 16..64 { let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ w[i - 15] >> 3; let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ w[i - 2] >> 10; w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1) }
+        let mut v = h.clone();
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let t1 = v[7].wrapping_add(s1).wrapping_add(v[4] & v[5] ^ !v[4] & v[6]).wrapping_add(k[i]).wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let t2 = s0.wrapping_add(v[0] & v[1] ^ v[0] & v[2] ^ v[1] & v[2]);
+            v.rotate_right(1);
+            v[4] = v[4].wrapping_add(t1);
+            v[0] = t1.wrapping_add(t2);
+        }
+        for (x, y) in h.iter_mut().zip(v) { *x = x.wrapping_add(y) }
+    }
+    h.iter().flat_map(|x| x.to_be_bytes()).collect()
+}
+fn sha512(d: &[u8], short: bool) -> Vec<u8> {
+    static K: std::sync::OnceLock<(Vec<u64>, Vec<u64>)> = std::sync::OnceLock::new();
+    let (k, h0) = K.get_or_init(|| (roots_of(80, true, 64), roots_of(16, false, 64)));
+    let mut h: Vec<u64> = if short { h0[8..].to_vec() } else { h0[..8].to_vec() };
+    for b in padded(d, 128).chunks(128) {
+        let mut w = [0u64; 80];
+        for i in 0..16 { let mut x = [0; 8]; x.copy_from_slice(&b[i * 8..i * 8 + 8]); w[i] = u64::from_be_bytes(x) }
+        for i in 16..80 { let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ w[i - 15] >> 7; let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ w[i - 2] >> 6; w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1) }
+        let mut v = h.clone();
+        for i in 0..80 {
+            let s1 = v[4].rotate_right(14) ^ v[4].rotate_right(18) ^ v[4].rotate_right(41);
+            let t1 = v[7].wrapping_add(s1).wrapping_add(v[4] & v[5] ^ !v[4] & v[6]).wrapping_add(k[i]).wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(28) ^ v[0].rotate_right(34) ^ v[0].rotate_right(39);
+            let t2 = s0.wrapping_add(v[0] & v[1] ^ v[0] & v[2] ^ v[1] & v[2]);
+            v.rotate_right(1);
+            v[4] = v[4].wrapping_add(t1);
+            v[0] = t1.wrapping_add(t2);
+        }
+        for (x, y) in h.iter_mut().zip(v) { *x = x.wrapping_add(y) }
+    }
+    let out: Vec<u8> = h.iter().flat_map(|x| x.to_be_bytes()).collect();
+    out[..if short { 48 } else { 64 }].to_vec()
+}
+/// Lo que de verdad sabe reproducir quien aloja el motor.
+fn can_play(mime: &str) -> &'static str {
+    let l = mime.to_ascii_lowercase();
+    let (kind, rest) = l.split_once(';').unwrap_or((&l, ""));
+    let codecs = rest.split("codecs").nth(1).map(|r| r.trim_matches(['=', ' ', '"', '\''])).unwrap_or("");
+    let known = |list: &[&str]| codecs.split(',').all(|c| list.iter().any(|k| c.trim().starts_with(k)));
+    let pick = |list: &[&str]| if codecs.is_empty() { "maybe" } else if known(list) { "probably" } else { "" };
+    match kind.trim() { "video/mp4" | "audio/mp4" | "video/x-m4v" => pick(&["avc1", "avc3", "mp4a", "mp4v"]), "video/webm" | "audio/webm" => pick(&["vp8", "vp9", "vp09", "opus", "vorbis"]), "video/ogg" | "audio/ogg" | "application/ogg" => pick(&["theora", "vorbis", "opus", "flac"]), "audio/mpeg" | "audio/mp3" | "audio/wav" | "audio/x-wav" | "audio/aac" | "audio/flac" | "application/vnd.apple.mpegurl" | "application/x-mpegurl" | "application/dash+xml" => "maybe", _ => "" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
+
+    /// Cada línea «MAL» es una comprobación que no da lo que manda el estándar.
+    fn check(code: &str) {
+        let page = crate::web::render_with_scripts(&format!("<!doctype html><title>x</title><body><div id=zona></div><script>{code}\ndocument.title=total+'/'+malas</script>"), "https://e.org/dir/p?q=1#h", 1., true);
+        let bad: Vec<&String> = page.script_log.iter().filter(|l| !l.ends_with("completed") && !l.contains("todo bien")).collect();
+        assert!(bad.is_empty() && page.title.ends_with("/0") && page.script_log.iter().any(|l| l.contains("todo bien")), "{} {bad:#?}", page.title);
+    }
+    #[test]
+    fn the_language_does_what_the_standard_says() { check(include_str!("pruebas/lenguaje.js")) }
+    #[test]
+    fn scripts_see_the_page_as_the_standard_says() { check(include_str!("pruebas/pagina.js")) }
+
+    #[test]
+    fn digests_match_the_published_examples() {
+        assert_eq!(hex(&sha1(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(hex(&sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(hex(&sha512(b"abc", false))[..64], *"ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a");
+        assert_eq!(hex(&sha512(b"abc", true))[..64], *"cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed");
+    }
+
+    #[test]
+    fn addresses_are_split_and_joined() {
+        let j = |a: &str, b: &str| Url::parse(a, Some(b)).map(|u| u.text()).unwrap_or("mal".into());
+        let base = "https://a.org/x/y?q=1#z";
+        for (rel, want) in [("k", "https://a.org/x/k"), ("../k?a b", "https://a.org/k?a%20b"), ("?n", "https://a.org/x/y?n"), ("#h", "https://a.org/x/y?q=1#h"), ("//B.com:443/p", "https://b.com/p"), ("http://ñandú.es:80", "http://xn--and-6ma2c.es/"), ("data:text/x,a b", "data:text/x,a b"), ("https://u:p@h.io:8/./a/../b", "https://u:p@h.io:8/b"), ("", "https://a.org/x/y?q=1"), ("https://a b/", "mal"), ("/é", "https://a.org/%C3%A9")] { assert_eq!(j(rel, base), want, "{rel}") }
+        assert!(Url::parse("k", None).is_none());
+    }
+}
