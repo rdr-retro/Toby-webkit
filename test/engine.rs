@@ -40,6 +40,7 @@ mod android {
     pub fn exchange(ask: &NetAsk) -> Result<NetReply, String> {
         Err(format!("sin red: {}", ask.url))
     }
+    pub fn warm(_: &[String]) {}
     pub fn agent(v: (f32, f32)) -> &'static str { crate::web::user_agent(v) }
     pub fn page_cookies(_: &str) -> String {
         String::new()

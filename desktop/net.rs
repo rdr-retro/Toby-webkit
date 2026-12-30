@@ -13,6 +13,16 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[path = "cache.rs"]
+mod cache;
+pub use cache::warm;
+
+/// Pide las respuestas comprimidas, si este `curl` sabe abrirlas.
+fn squeeze(cmd: &mut Command) {
+    static KNOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *KNOWS.get_or_init(|| { let mut c = Command::new("curl"); c.arg("--version").stdin(Stdio::null()).stderr(Stdio::null()); no_window(&mut c); c.output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("libz")) }) { cmd.arg("--compressed"); }
+}
+
 pub struct Response {
     pub status: i32,
     #[allow(dead_code)]
@@ -337,6 +347,7 @@ pub fn exchange(ask: &NetAsk) -> Result<NetReply, String> {
     let before = jar.as_ref().map(|p| fs::read_to_string(p).unwrap_or_default());
     let mut cmd = Command::new("curl");
     cmd.args(["-q", "-gsS", "-L", "--max-redirs", "8", "--proto", "=https,http", "--proto-redir", if ask.url.starts_with("https:") { "=https" } else { "=https,http" }, "--max-time", "25", "--max-filesize", "8000000", "-A", agent_now(), "-H", "Accept-Language: es-ES,es;q=0.9", "-H", "@-", "-D"]).arg(&heads);
+    squeeze(&mut cmd);
     if let Some(text) = &before {
         fs::write(&mine, text).map_err(|e| e.to_string())?;
         cmd.arg("-b").arg(&mine).arg("-c").arg(&mine);
@@ -415,8 +426,17 @@ pub fn http_request(
     if !valid(url) {
         return Err("URL no admitida".into());
     }
+    if follow && headers.is_empty() {
+        let k = cache::get(url, || request(url, headers, follow).map(|(r, rule)| { let mime = r.headers.first().map(|h| h.1.clone()).unwrap_or_default(); cache::kept(r.status, mime, url.to_owned(), r.body, &rule) }))?;
+        return Ok(Response { status: k.status, message: String::new(), headers: vec![("Content-Type".into(), k.mime), ("Location".into(), String::new())], body: k.body.to_vec() });
+    }
+    request(url, headers, follow).map(|r| r.0)
+}
+
+fn request(url: &str, headers: &[(String, String)], follow: bool) -> Result<(Response, String), String> {
     let mut cmd = Command::new("curl");
     cmd.args(["-q", "-gsS"]);
+    squeeze(&mut cmd);
     if follow {
         cmd.arg("-L");
     }
@@ -437,7 +457,7 @@ pub fn http_request(
         "-H",
         "Accept-Language: es-ES,es;q=0.9",
         "-w",
-        "\n%{http_code}\n%{content_type}\n%{redirect_url}",
+        "\n%{http_code}\n%{content_type}\n%{redirect_url}\n%header{cache-control}",
         "--",
         url,
     ])
@@ -459,7 +479,8 @@ pub fn http_request(
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).chars().take(200).collect());
     }
-    let mut parts = out.stdout.rsplitn(4, |b| *b == b'\n');
+    let mut parts = out.stdout.rsplitn(5, |b| *b == b'\n');
+    let rule = String::from_utf8_lossy(parts.next().unwrap_or_default()).trim().to_owned();
     let location = String::from_utf8_lossy(parts.next().unwrap_or_default())
         .trim_end_matches('\r')
         .to_owned();
@@ -470,12 +491,12 @@ pub fn http_request(
         .trim()
         .parse()
         .map_err(|_| "HTTP")?;
-    Ok(Response {
+    Ok((Response {
         status,
         message: String::new(),
         headers: vec![("Content-Type".into(), mime), ("Location".into(), location)],
         body: parts.next().unwrap_or_default().to_vec(),
-    })
+    }, rule))
 }
 
 /// Loads a document with redirects, early static stage and cookie commit.
@@ -617,6 +638,16 @@ pub fn transfer(
     if !valid(url) {
         return Err("Solo se admiten direcciones HTTP y HTTPS".into());
     }
+    // Una imagen o una fuente sin cookies puede estar ya aquí.
+    if image && jar.is_none() && body.is_none() {
+        let k = cache::get(url, || carry(url, None, None, true, false, referer).map(|(raw, status, target, mime, rule)| cache::kept(status.parse().unwrap_or(0), mime, target, raw, &rule)))?;
+        return Ok((k.body.to_vec(), k.status.to_string(), k.url, k.mime));
+    }
+    carry(url, jar, body, image, save, referer).map(|(a, b, c, d, _)| (a, b, c, d))
+}
+
+type Carried = (Vec<u8>, String, String, String, String);
+fn carry(url: &str, jar: Option<&Path>, body: Option<&(String, Vec<u8>)>, image: bool, save: bool, referer: Option<String>) -> Result<Carried, String> {
     let mut cmd = Command::new("curl");
     cmd.args([
         "-q",
@@ -634,6 +665,7 @@ pub fn transfer(
         "-H",
         "Accept-Language: es-ES,es;q=0.9",
     ]);
+    squeeze(&mut cmd);
     if let Some(j) = jar {
         cmd.arg("-b").arg(j);
     }
@@ -652,7 +684,7 @@ pub fn transfer(
             cmd.arg("-c").arg(j);
         }
     }
-    cmd.args(["-w", "\n%{http_code}\n%{url_effective}\n%{content_type}"]);
+    cmd.args(["-w", "\n%{http_code}\n%{url_effective}\n%{content_type}\n%header{cache-control}"]);
     if let Some((kind, _)) = body {
         cmd.args(["-H", &format!("Content-Type: {kind}"), "--data-binary", "@-"]);
     }
@@ -676,7 +708,8 @@ pub fn transfer(
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).chars().take(200).collect());
     }
-    let mut parts = out.stdout.rsplitn(4, |b| *b == b'\n');
+    let mut parts = out.stdout.rsplitn(5, |b| *b == b'\n');
+    let rule = String::from_utf8_lossy(parts.next().unwrap_or_default()).trim().to_owned();
     let mime = String::from_utf8_lossy(parts.next().unwrap_or_default())
         .trim_end_matches('\r')
         .to_owned();
@@ -690,7 +723,7 @@ pub fn transfer(
     if !valid(&target) {
         return Err("Destino no valido".into());
     }
-    Ok((raw, status, target, mime))
+    Ok((raw, status, target, mime, rule))
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -1205,6 +1238,7 @@ pub fn fetch_images_async(
             }
         });
 
+        warm(&list.iter().filter(|i| !i.1).map(|i| i.0.clone()).collect::<Vec<_>>());
         // Por orden: las de arriba se ven antes.
         let queue = std::sync::Mutex::new(list.into_iter());
         std::thread::scope(|scope| {

@@ -839,6 +839,7 @@ fn run_all(vm: &mut Vm, r: u16, done: &mut Vec<(usize, bool)>) -> usize {
     let mut keys: HashMap<usize, String> = HashMap::new();
     let mut asks = vec![];
     for (k, (i, m)) in list.iter().enumerate() { if *m { let (key, text) = match url_of(vm, *i, "src") { Some(u) => (u, None), None => (format!("{base}#guion-{i}"), Some(dom(vm).content(*i).text())) }; keys.insert(k, key.clone()); asks.push((key, base.clone(), text)) } }
+    if jobs.len() > 1 { crate::android::warm(&jobs.iter().map(|j| j.1.clone()).collect::<Vec<_>>()) }
     let known = page(vm).modules.entry(r).or_default().clone();
     let crawl = (!asks.is_empty()).then(|| std::thread::spawn(move || loader::crawl(asks, &known)));
     let mut texts: HashMap<usize, Option<String>> = HashMap::new();
@@ -939,18 +940,20 @@ fn tick(vm: &mut Vm, limit: f64) -> bool {
     true
 }
 fn tasks_all(vm: &mut Vm) {
-    // Sin ventana no hay quien avise de lo que llega: los scripts añadidos se
-    // bajan todos a la vez antes de ejecutarlos en su orden.
-    if !page(vm).live {
+    // Los scripts añadidos de golpe se piden en una tanda. Sin ventana no hay quien
+    // avise de lo que llega: se espera a todos y se ejecutan en su orden.
+    {
+        let live = page(vm).live;
         let list: Vec<(N, u16)> = page(vm).tasks.iter().filter_map(|t| if let Task::Src(n, r) = t { Some((*n, *r)) } else { None }).collect();
         let mut urls = vec![];
         for (n, r) in list { if is_script(dom(vm), n) == Some(false) { if let Some(u) = with(vm, r, |vm| url_of(vm, n, "src")) { if !page(vm).early.contains_key(&u) && !urls.contains(&u) { urls.push(u) } } } }
-        if urls.len() > 1 { let got = fetch_all(&urls); page(vm).early.extend(urls.into_iter().zip(got)) }
+        if live { if urls.len() > 1 { crate::android::warm(&urls) } } else if urls.len() > 1 { let got = fetch_all(&urls); page(vm).early.extend(urls.into_iter().zip(got)) }
     }
     for _ in 0..500 { let Some(t) = page(vm).tasks.pop_front() else { break }; budget(vm); do_task(vm, t); jobs_all(vm) }
 }
 /// Baja varias cosas a la vez, y las da en el mismo orden.
 fn fetch_all(urls: &[String]) -> Vec<Option<String>> {
+    crate::android::warm(urls);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out = std::sync::Mutex::new(vec![None; urls.len()]);
     std::thread::scope(|s| for _ in 0..urls.len().min(8) { s.spawn(|| while let Some((i, u)) = { let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); urls.get(i).map(|u| (i, u)) } { let t = fetch(u); if let Ok(mut o) = out.lock() { o[i] = t } }); });

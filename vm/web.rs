@@ -1648,6 +1648,7 @@ fn prefetch_css(root: &Node, base: &str) {
     links(root, base, &mut urls);
     STYLE_CACHE.with_borrow(|c| urls.retain(|u| !c.contains_key(u)));
     if urls.len() < 2 { return; }
+    crate::android::warm(&urls);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|s| {

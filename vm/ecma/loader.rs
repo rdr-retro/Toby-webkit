@@ -60,6 +60,8 @@ pub fn crawl(asks: Vec<(String, String, Option<String>)>, known: &Known) -> Vec<
             let mut names = Names::new();
             module(&t, &mut names).map(|m| (m, t.len())).map_err(|(at, what)| format!("\u{1}{what} ({key}:{})", 1 + t.as_bytes()[..(at as usize).min(t.len())].iter().filter(|b| **b == b'\n').count()))
         })).unwrap_or(Err(format!("Failed to read module: {key}")));
+        // Lo que pide este módulo sale en una sola tanda.
+        if let Ok((m, _)) = &got { let next: Vec<String> = m.deps.iter().filter_map(|d| known.resolve(&d.0, &base)).filter(|u| !known.has(u)).collect(); if next.len() > 1 { crate::android::warm(&next) } }
         let Ok(mut w) = state.lock() else { return };
         let got = got.map(|(m, n)| {
             w.bytes += n;
