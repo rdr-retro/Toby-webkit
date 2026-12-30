@@ -308,9 +308,10 @@ impl<'a> Flow<'a> {
             let whole = self.elems[n].style.layout.nowrap;
             for p in &pieces {
                 let keep = whole && matches!(p, Piece::Box { .. });
+                let mut least = None;
                 let (w, space, split) = match p {
                     Piece::Word { w, space, split, .. } => (*w, *space, *split),
-                    Piece::Box { frag, space, split } => (*frag as f32 / 64.0, *space, *split),
+                    Piece::Box { frag, space, split } => { least = Some((*frag >> 32) as f32 / 64.0); ((*frag as u32) as f32 / 64.0, *space, *split) }
                     Piece::Open { node, space } => { let e = self.edges(*node, 0.0); (e.m[3] + e.b[3] + e.p[3], *space, false) }
                     Piece::Close { node } => { let e = self.edges(*node, 0.0); (e.m[1] + e.b[1] + e.p[1], 0.0, false) }
                     Piece::Break { .. } => { (line, word) = (0.0, 0.0); continue; }
@@ -322,6 +323,7 @@ impl<'a> Flow<'a> {
                     Piece::Holder { .. } => continue,
                 };
                 line += if line > 0.0 { space } else { 0.0 } + w;
+                let w = least.unwrap_or(w);
                 word = if split && !keep { w } else { word + space + w };
                 lo = lo.max(if split && !keep { w } else { word.min(line) });
                 hi = hi.max(line);
@@ -662,7 +664,8 @@ impl<'a> Flow<'a> {
                         self.depth -= 1;
                         continue;
                     }
-                    let frag = if measure { (self.outer_sizes(c).1 * 64.0) as usize } else { usize::MAX - c };
+                    // Para medir: el mínimo y el preferido, en 1/64 de punto.
+                    let frag = if measure { let s = self.outer_sizes(c); (((s.0 * 64.0) as u32 as usize) << 32) | (s.1 * 64.0) as u32 as usize } else { usize::MAX - c };
                     out.push(Piece::Box { frag, space: std::mem::take(space).abs(), split: true });
                 }
             }

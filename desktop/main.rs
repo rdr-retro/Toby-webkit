@@ -2188,6 +2188,20 @@ mod tests {
     }
 
     #[test]
+    fn columns_share_the_room_and_titles_keep_their_line() {
+        let html = "<!doctype html><style>body{margin:0;line-height:1.5;font-size:10px}.r{display:flex;flex-wrap:wrap;width:400px}.c{flex:1}img{max-width:96%}h1{font-size:40px;margin:0}#m{display:flex;align-items:center;min-height:100px}</style>\
+            <div class=r><div class=c id=a><a><img width=512 height=20></a></div><div class=c id=b>dos</div></div><h1 id=t>x</h1><div id=m><i id=i style='width:20px;height:20px'></i></div><script>1</script>";
+        let (mut b, _rx) = alive(html);
+        b.render_frame();
+        let v = b.view.as_ref().unwrap();
+        let list = layout::boxes(&v.tree, &b.frags, b.root);
+        let of = |id: &str| { let h = &v.tree.elems.iter().find(|e| e.id == id).unwrap().handle; list.iter().find(|x| x.0 == *h).unwrap().1 };
+        assert_eq!((of("a")[2], of("b")[0]), (200.0, 200.0), "una imagen que puede encoger no ensancha su columna");
+        assert_eq!(of("t")[3], 60.0, "se hereda la proporción");
+        assert_eq!(of("i")[1] - of("m")[1], 40.0, "centrado en el alto mínimo");
+    }
+
+    #[test]
     fn many_turned_boxes_are_all_turned() {
         let one = "<b style='display:inline-block;width:20px;height:4px;background:#f00;transform:rotate(90deg)'></b>";
         let (mut b, _rx) = alive(&format!("<!doctype html><body style='margin:0;line-height:30px;width:400px'>{}<script>1</script>", one.repeat(60)));
