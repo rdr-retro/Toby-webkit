@@ -2,6 +2,7 @@
 # Compila el navegador: aapt2 + javac + d8 + zipalign + apksigner.
 # Uso: asteroid-apps/navegador/build.sh [salida.apk]
 # Sin argumentos deja el APK en target/toby-nav.
+# ABIS="arm64-v8a" compila solo para esos procesadores.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 SDK=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}
@@ -18,15 +19,17 @@ W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 mkdir -p "$W"/{gen,cls,dex} "$(dirname "$OUT")"
 NDK=${ANDROID_NDK_HOME:-$(ls -d "$SDK"/ndk/* | sort -V | tail -1)}
 CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+ABIS=${ABIS:-arm64-v8a armeabi-v7a}
 for pair in arm64-v8a:aarch64-linux-android armeabi-v7a:armv7-linux-androideabi; do
     abi=${pair%:*}
+    [[ " $ABIS " == *" $abi "* ]] || continue
     arch=${pair#*:}
     target=${arch/armv7-/armv7a-}
     CARGO_ENCODED_RUSTFLAGS=$(printf '%s\037' -C "linker=$CLANG" -C linker-flavor=gcc -C "link-arg=--target=${target}30" -C)
     export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS}link-arg=-Wl,-z,max-page-size=16384"
-    cargo build --locked --release --manifest-path native/Cargo.toml --target-dir ../../target/toby-native --target "$arch"
+    cargo build --locked --release --manifest-path native/Cargo.toml --target-dir "${TOBY_OBRA:-../../target/toby-native}" --target "$arch"
     mkdir -p "$W/lib/$abi"
-    cp "../../target/toby-native/$arch/release/libtoby.so" "$W/lib/$abi/"
+    cp "${TOBY_OBRA:-../../target/toby-native}/$arch/release/libtoby.so" "$W/lib/$abi/"
 done
 "$BT/aapt2" compile --no-crunch --dir res -o "$W/res.zip"
 "$BT/aapt2" link -o "$W/app.apk" -I "$JAR" --manifest AndroidManifest.xml --java "$W/gen" "$W/res.zip"

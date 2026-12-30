@@ -9,6 +9,8 @@ pub struct Marks {
 }
 
 fn place() -> Option<PathBuf> {
+    // Las pruebas no miran los de nadie.
+    if cfg!(test) { return None }
     let dir = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let base = if cfg!(windows) { dir("APPDATA") } else { dir("XDG_CONFIG_HOME").or_else(|| dir("HOME").map(|h| h.join(".config"))) };
     Some(base?.join("toby-nav").join("marcadores.txt"))

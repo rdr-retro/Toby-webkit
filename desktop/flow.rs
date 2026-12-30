@@ -531,7 +531,7 @@ impl<'a> Flow<'a> {
     /// Margen de arriba de un bloque, junto con el de su primer hijo.
     fn top_margin(&self, n: usize, room: f32, depth: usize) -> Margin {
         let e = self.edges(n, room);
-        let own = margin(e.m[0]);
+        let mut own = margin(e.m[0]);
         if depth > 40 || self.own_context(n) || e.p[0] > 0.0 || e.b[0] > 0.0 || self.replaced(n) { return own; }
         let kids = &self.elems[n].children;
         for (i, c) in kids.iter().enumerate() {
@@ -540,13 +540,24 @@ impl<'a> Flow<'a> {
                 Child::Text(_) => return own,
                 Child::Elem(c) => {
                     let ce = &self.elems[*c];
-                    if ce.gone() || ce.absolute() || ce.style.float != Float::None { continue; }
+                    if ce.gone() || ce.absolute() || ce.style.float != Float::None || self.inline(*c) && self.hollow(*c, depth + 1) { continue; }
                     if self.run_end(kids, i) != i || ce.style.layout.clear != 0 { return own; }
-                    return join(own, self.top_margin(*c, room, depth + 1));
+                    own = join(own, self.top_margin(*c, room, depth + 1));
+                    // Un bloque vacío junta también el de abajo, y sigue el próximo.
+                    if !self.hollow(*c, depth + 1) { return own }
+                    own = join(own, margin(self.edges(*c, room).m[2]));
                 }
             }
         }
         own
+    }
+
+    /// No ocupa nada ni lleva dentro nada que ocupe.
+    fn hollow(&self, n: usize, depth: usize) -> bool {
+        let (e, g) = (self.edges(n, 0.0), &self.elems[n].style.layout);
+        let flat = if self.inline(n) { [1, 3].iter().all(|i| e.p[*i] == 0.0 && e.b[*i] == 0.0 && e.m[*i] == 0.0) } else { e.p[0] + e.p[2] + e.b[0] + e.b[2] == 0.0 && self.elems[n].style.height.is_none_or(|h| h == 0.0) && g.height_pct.is_none() && g.min_height == 0.0 && g.ratio.is_none() };
+        depth < 40 && flat && !self.own_context(n) && !self.replaced(n) && self.elems[n].tag != "br"
+            && self.elems[n].children.iter().all(|c| match c { Child::Text(t) => blank(t), Child::Elem(c) => { let e = &self.elems[*c]; e.gone() || e.absolute() || e.style.float != Float::None || self.hollow(*c, depth + 1) } })
     }
 
     /// Bloques uno debajo de otro y líneas entre ellos. Devuelve el alto y el
@@ -768,7 +779,16 @@ impl<'a> Flow<'a> {
             let row = b.children.iter().map(|c| &self.frags[*c]).find(|r| r.node == b.node || self.elems[r.node].style.display == Display::Row);
             if let Some(r) = row { if r.children.iter().all(|c| matches!(self.elems[self.frags[*c].node].style.layout.valign, 1 | 2 | 6)) { return Some(b.y + b.top + r.y + r.h) } }
         }
-        b.children.iter().rev().filter(|c| !self.frags[**c].holder).find_map(|c| self.base_of(*c, depth + 1)).map(|v| b.y + b.top + v)
+        let flex = !b.anon && matches!(self.elems[b.node].style.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
+        // Una imagen se apoya en su borde de abajo.
+        let one = |c: &usize| {
+            let f = &self.frags[*c];
+            if f.holder { return None }
+            if f.text.is_none() && !f.anon && self.replaced(f.node) && !self.control(f.node) && (flex || self.atomic(f.node)) { return Some(f.y + f.h - if flex { f.m[2] } else { 0.0 }) }
+            self.base_of(*c, depth + 1)
+        };
+        // En una caja flexible manda lo primero; en las demás, la última línea.
+        if flex { b.children.iter().find_map(one) } else { b.children.iter().rev().find_map(one) }.map(|v| b.y + b.top + v)
     }
 
     /// Reparte contenido en línea a partir de `y0` y devuelve el alto usado.
@@ -1098,6 +1118,12 @@ mod tests {
         at(&b, 3, (0.0, 80.0, 400.0, 10.0));
         at(&b, 2, (0.0, 80.0, 400.0, 10.0));
         at(&b, 4, (100.0, 130.0, 200.0, 5.0));
+        // Lo vacío que va delante no corta la unión, sea etiqueta en línea o bloque.
+        let b = boxes("<div style='height:10px'></div><main style='z-index:1'><x-a><i style='display:none'>a</i></x-a> <div></div><p style='z-index:2;margin:24px 0 0;height:5px'></p></main><section style='z-index:3'><b>&nbsp;</b><p style='z-index:4;margin:24px 0 0;height:5px'></p></section>", 400.0);
+        at(&b, 1, (0.0, 34.0, 400.0, 5.0));
+        at(&b, 2, (0.0, 34.0, 400.0, 5.0));
+        assert_eq!(b["3"].1, 39.0);
+        assert!(b["4"].1 > 70.0);
     }
 
     #[test]

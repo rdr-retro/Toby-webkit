@@ -118,6 +118,8 @@ enum Bit {
     State(u8),
     Lang(String), Rtl(bool), Hint, Must(bool), Edit(bool), Always,
     Only(bool), Root, Link, Empty, Checked, Able(bool),
+    /// En la capa de encima: un `popover` (cierto) o un diálogo.
+    Aloft(bool),
     Never,
 }
 
@@ -178,6 +180,8 @@ fn pseudo(name: &str, arg: Option<&str>) -> Bit {
         "root" | "scope" => Bit::Root,
         "link" | "any-link" => Bit::Link,
         "empty" => Bit::Empty,
+        "popover-open" => Bit::Aloft(true),
+        "modal" => Bit::Aloft(false),
         "checked" => Bit::Checked,
         "enabled" | "disabled" => Bit::Able(name == "enabled"),
         "first-child" | "first-of-type" | "last-child" | "last-of-type" => Bit::Nth(last, kind, 0, 1),
@@ -288,6 +292,7 @@ fn bit(b: &Bit, el: &Element, path: &[&Element], budget: &mut usize) -> bool {
         Bit::Root => el.tag == "html" && parent().is_none_or(|p| p.tag == "#document"),
         Bit::Link => matches!(el.tag.as_str(), "a" | "area") && el.attr("href").is_some(),
         Bit::Empty => el.children.is_empty(),
+        Bit::Aloft(pop) => el.attr(super::MODAL).is_some() && if *pop { el.attr("popover").is_some() } else { el.tag == "dialog" },
         Bit::Checked => el.attr("checked").is_some() || el.attr("selected").is_some(),
         Bit::Has(list) => list.iter().any(|(join, code)| has(path, el, *join, code)),
         Bit::State(n) => el.attr(super::STATE).is_some_and(|s| s.parse::<u8>().is_ok_and(|s| s & n != 0)),

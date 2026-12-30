@@ -646,9 +646,9 @@ pub fn load_with(
     if url == "about:blank" { let (page, open) = render("<!doctype html><title></title><body></body>", url)?; return Ok((page, url.to_owned(), open)) }
     if let Some(html) = crate::chrome::local_about_html(url) {
         let final_url = url.to_owned();
-        let early = web::render_viewport(html, &final_url, 1.0, false, viewport);
+        let early = web::render_viewport(&html, &final_url, 1.0, false, viewport);
         early_stage(&early, &final_url);
-        let (page, open) = render(html, &final_url)?;
+        let (page, open) = render(&html, &final_url)?;
         return Ok((page, final_url, open));
     }
     let mut current = url.to_owned();
@@ -1206,19 +1206,43 @@ pub fn commit_cookies(cookies: &[String], page_url: &str, path: &Path) {
     let _ = fs::write(path, serialize_jar(&rows));
 }
 
-/// Un SVG como imagen, a su medida. Si es pequeño se dibuja más grande de lo que
-/// pide su texto solo cuando no dice cuánto mide.
+type Drawn = ([f32; 4], Vec<(u32, Vec<Vec<(f32, f32)>>)>);
+/// Los SVG que han llegado como imagen, para dibujarlos otra vez a la medida en
+/// que se ven: estirar sus puntos los dejaría borrosos.
+static DRAWINGS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<Drawn>>>> = std::sync::LazyLock::new(Default::default);
+fn face(img: &RgbaImage) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (img.width(), img.height(), img.as_raw()).hash(&mut h);
+    h.finish()
+}
+pub fn redraw(img: &RgbaImage, w: u32, h: u32) -> Option<tiny_skia::Pixmap> {
+    let all = DRAWINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if all.is_empty() || w > 4000 || h > 4000 { return None }
+    let d = all.get(&face(img))?.clone();
+    drop(all);
+    Some(sketch(&d, w, h).pixmap)
+}
+fn sketch((view, shapes): &Drawn, w: u32, h: u32) -> crate::paint::Canvas {
+    let mut c = crate::paint::Canvas::blank(w, h);
+    let k = (w as f32 / view[2]).min(h as f32 / view[3]);
+    c.draw_shapes(shapes, k, (w as f32 - view[2] * k) / 2.0 - view[0] * k, (h as f32 - view[3] * k) / 2.0 - view[1] * k);
+    c
+}
+
+/// Un SVG como imagen, a su medida.
 fn draw_picture(text: &str) -> Option<RgbaImage> {
     let ((w, h), view, shapes) = crate::web::picture(text)?;
-    let (pw, ph) = (w.round().clamp(1.0, 2000.0), h.round().clamp(1.0, 2000.0));
-    let mut c = crate::paint::Canvas::blank(pw as u32, ph as u32);
-    let k = (pw / view[2]).min(ph / view[3]);
-    let (x, y) = ((pw - view[2] * k) / 2.0 - view[0] * k, (ph - view[3] * k) / 2.0 - view[1] * k);
-    for (color, group) in &shapes { c.fill_svg_group(group, k, x, y, *color) }
-    let mut raw = c.pixmap.data().to_vec();
+    let (pw, ph) = (w.round().clamp(1.0, 2000.0) as u32, h.round().clamp(1.0, 2000.0) as u32);
+    let d = (view, shapes);
+    let mut raw = sketch(&d, pw, ph).pixmap.data().to_vec();
     // El lienzo guarda el color ya multiplicado por su transparencia.
     for p in raw.chunks_exact_mut(4) { let a = p[3] as u32; if a != 0 && a != 255 { for v in &mut p[..3] { *v = ((*v as u32 * 255 + a / 2) / a).min(255) as u8 } } }
-    RgbaImage::from_raw(pw as u32, ph as u32, raw)
+    let img = RgbaImage::from_raw(pw, ph, raw)?;
+    let mut all = DRAWINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() > 2000 { all.clear() }
+    all.insert(face(&img), std::sync::Arc::new(d));
+    Some(img)
 }
 
 pub fn decode_image(bytes: &[u8]) -> Option<RgbaImage> {
@@ -1644,6 +1668,16 @@ mod tests {
         assert!(text2.contains("www.example.com\tFALSE\t/account\tTRUE\t0\tp\t1"));
         let _ = fs::remove_file(&jar);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn a_drawing_used_as_an_image_is_drawn_at_the_size_it_is_seen() {
+        let img = decode_image(b"<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4' viewBox='0 0 4 4'><path d='M0 0h2v4H0z' fill='#f00'/></svg>").unwrap();
+        assert_eq!((img.width(), img.height()), (4, 4));
+        let big = redraw(&img, 40, 40).unwrap();
+        // Estirado, el borde se repartiría entre varios puntos.
+        assert_eq!((big.pixel(19, 20).unwrap().alpha(), big.pixel(20, 20).unwrap().alpha()), (255, 0));
+        assert!(redraw(&RgbaImage::new(4, 4), 40, 40).is_none(), "una foto se estira como siempre");
     }
 
     #[test]

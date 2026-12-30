@@ -60,7 +60,8 @@ const TAB_PILL_MAX_W: f32 = 210.0;
 const TAB_PILL_MIN_W: f32 = 28.0;
 const TAB_GAP: f32 = 6.0;
 const PLUS_PILL_W: f32 = 34.0;
-const WIN_BTN_W: f32 = 46.0;
+/// En un teléfono no hay ventana que mover ni que cerrar.
+const WIN_BTN_W: f32 = if cfg!(target_os = "android") { 0.0 } else { 46.0 };
 
 const INK: u32 = 0xff20_2833;
 const BLUE: u32 = 0xff17_62df;
@@ -137,13 +138,46 @@ pub fn is_local_about(url: &str) -> bool {
     url == HOME_URL || url == SETTINGS_URL || url == FORGET_URL
 }
 
-pub fn local_about_html(url: &str) -> Option<&'static str> {
+pub fn local_about_html(url: &str) -> Option<String> {
     match url {
-        HOME_URL => Some(INICIO_HTML),
-        SETTINGS_URL => Some(AJUSTES_HTML),
-        FORGET_URL => Some(OLVIDO_HTML),
+        HOME_URL => Some(home_html(&crate::marks::Marks::load().list)),
+        SETTINGS_URL => Some(AJUSTES_HTML.to_owned()),
+        FORGET_URL => Some(OLVIDO_HTML.to_owned()),
         _ => None,
     }
+}
+
+/// Accesos de la portada cuando faltan marcadores.
+const PLACES: [(&str, &str); 8] = [
+    ("https://www.google.com/", "Google"),
+    ("https://github.com/", "GitHub"),
+    ("https://es.wikipedia.org/", "Wikipedia"),
+    ("https://www.youtube.com/", "YouTube"),
+    ("https://www.bbc.com/mundo", "BBC Mundo"),
+    ("https://developer.mozilla.org/es/", "MDN"),
+    ("https://www.rust-lang.org/es/", "Rust"),
+    ("https://news.ycombinator.com/", "Hacker News"),
+];
+const HOME_TILES: usize = 16;
+
+/// La portada: el icono, el buscador y los accesos. Van primero los marcadores
+/// de la persona, cada uno con la letra y el color que le tocan.
+fn home_html(marks: &[(String, String)]) -> String {
+    static LOGO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let logo = LOGO.get_or_init(|| format!("data:image/png;base64,{}", crate::web::ecma::page::b64(include_bytes!("toby.png"))));
+    let site = |u: &str| u.split("://").nth(1).unwrap_or(u).split('/').next().unwrap_or("").trim_start_matches("www.").to_lowercase();
+    let safe = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+    let mut list: Vec<(&str, &str)> = marks.iter().filter(|m| m.0.starts_with("https://") || m.0.starts_with("http://")).map(|m| (m.0.as_str(), m.1.as_str())).take(HOME_TILES).collect();
+    for p in PLACES { if list.len() < PLACES.len() && !list.iter().any(|l| site(l.0) == site(p.0)) { list.push(p) } }
+    let tiles: String = list.iter().map(|(url, name)| {
+        let host = site(url);
+        let name = if name.trim().is_empty() { host.as_str() } else { name.trim() };
+        let letter = name.chars().find(|c| c.is_alphanumeric()).unwrap_or('·').to_uppercase().to_string();
+        const TONES: [&str; 8] = ["#c2410c", "#1d4ed8", "#0f766e", "#7e22ce", "#be123c", "#4d7c0f", "#0369a1", "#a16207"];
+        let tone = TONES[host.bytes().fold(7usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)) % TONES.len()];
+        format!("<a href=\"{}\" title=\"{1}\"><i><u style=\"background:{tone}\">{letter}</u></i><span>{1}</span></a>", safe(url), safe(name))
+    }).collect();
+    INICIO_HTML.replace("{{toby}}", logo).replace("{{accesos}}", &tiles)
 }
 
 const DRAWER_W: f32 = 240.0;
@@ -1241,6 +1275,7 @@ pub fn draw_tab_bar(
 
     let l = tab_bar_layout(win_w, tabs.len());
 
+    if WIN_BTN_W > 0.0 {
     // Window buttons (right-most).
     for (r, is_close) in [(l.min_btn, false), (l.max_btn, false), (l.close_btn, true)] {
         let hover = inside(r, mouse.0, mouse.1);
@@ -1277,6 +1312,7 @@ pub fn draw_tab_bar(
         if close_hover { 0xffff_ffff } else { INK },
         1.35,
     );
+    }
 
     // Tab pills.
     let key_active = FontKey::new(13.0, true, false, false);
@@ -1904,5 +1940,16 @@ mod tests {
         assert!(s.ends_with('…'));
         assert!(fonts.measure(key, &s) <= 120.0);
         assert_eq!(ellipsize(&fonts, key, "Corta", 200.0), "Corta");
+    }
+
+    #[test]
+    fn the_home_page_starts_with_the_marks_of_the_person() {
+        let marks = vec![("https://e.org/a?b=1&c=\"2".to_owned(), "Ñu <b>".to_owned()), ("https://www.github.com/yo".to_owned(), "Mi sitio".to_owned())];
+        let h = home_html(&marks);
+        assert!(h.contains("href=\"https://e.org/a?b=1&amp;c=&quot;2\"") && h.contains("Ñu &lt;b>") && h.contains(">Ñ</u>"));
+        assert_eq!(h.matches("<a href=").count(), PLACES.len());
+        assert!(!h.contains("https://github.com/\""), "ya está entre los marcadores");
+        assert!(h.contains("src=\"data:image/png;base64,iVBOR") && !h.contains("{{"));
+        assert!(h.find("Mi sitio") < h.find("Wikipedia"));
     }
 }

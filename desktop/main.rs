@@ -63,6 +63,8 @@ mod vault;
 mod view;
 mod window;
 mod woff;
+#[cfg(target_os = "android")]
+mod phone;
 
 #[global_allocator]
 static HEAP: heap::Own = heap::Own;
@@ -1515,6 +1517,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
                         browser.scroll_y = browser.scroll_y.min(browser.max_scroll());
                     }
                 }
+                Event::Open(url) => browser.navigate(&url, true, Some(&win)),
                 Event::MouseWheel(_, dy) => {
                     if browser.fields.popup_scroll(-dy.signum() as i32) {
                         browser.paint_dirty = true;
@@ -1613,6 +1616,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
                         continue;
                     }
                     if Key::Left == key && alt {
+                        if browser.menu.is_active() { browser.menu.close(); browser.paint_dirty = true; continue }
                         browser.go_back(Some(&win));
                         continue;
                     }
@@ -1690,11 +1694,14 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
             || browser.fields.focus.as_ref().is_some_and(|f| f.edit.needs_caret_tick())
         {
             browser.maximized = win.is_maximized();
-            let canvas = browser.render_frame();
-            let fb = canvas.to_framebuffer();
-            win.update(&fb, browser.win_size.0, browser.win_size.1);
+            // Una página que no se sabe pintar no cierra las demás: se deja en blanco.
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| browser.render_frame())) {
+                Ok(canvas) => win.update(&canvas.to_framebuffer(), browser.win_size.0, browser.win_size.1),
+                Err(_) => { eprintln!("Esta página no se puede pintar"); browser.v.give_up() }
+            }
         }
 
+        win.tell(browser.addr.focused || browser.fields.focus.as_ref().is_some_and(|f| browser.fields.controls.get(f.control).is_some_and(|c| c.writable())), browser.menu.is_active() || browser.hist_index > 0);
         // En reposo despierta con cada evento; en una animación, a 60 por segundo.
         win.wait(if browser.menu.animating() { 4 } else if browser.loading { 14 } else { 25 });
     }
@@ -1809,7 +1816,7 @@ mod tests {
         let (page, final_url) =
             android::load(chrome::HOME_URL, &dir, (800.0, 600.0), |_, _| {}).unwrap();
         assert_eq!(final_url, chrome::HOME_URL);
-        assert_eq!(page.title, "Toby nav");
+        assert_eq!(page.title, "Nueva pestaña");
         let has_wiki = page.visuals.iter().any(
             |v| matches!(&**v, web::Visual::Box { url, .. } if url.starts_with("https://es.wikipedia.org")),
         );
@@ -2134,6 +2141,99 @@ mod tests {
         assert_eq!(at(510, 10), 0x0000ff, "a igual número, el último del documento");
         assert_eq!(at(410, 10), 0xffffff);
         assert!((0x7f..=0x81).contains(&(at(440, 40) & 0xff)), "{:x}", at(440, 40));
+    }
+
+    #[test]
+    fn sheets_added_by_a_script_say_when_they_arrive() {
+        let (mut b, _rx) = alive("<p id=o></p><script>function f(n,h){var l=document.createElement('link');l.rel='stylesheet';l.href=h;l.onload=l.onerror=function(e){o.textContent+=n+e.type+' '};document.head.appendChild(l)}\
+            setTimeout(function(){f('a','data:text/css,p{color:red}');setTimeout(function(){f('b','nada:x')},200)},50)</script>");
+        until(&mut b, "aload y berror", |b| says(b, "aload") && says(b, "berror"));
+    }
+
+    #[test]
+    fn a_popover_goes_above_everything_and_closes_outside() {
+        let (mut b, _rx) = alive("<body style='margin:0'><style>#m{position:absolute;inset:auto;margin:0;border:0;padding:0;width:80px;height:60px;top:10px;left:20px;background:#f00}#m:popover-open{color:#010203}</style>\
+            <div style='position:relative;z-index:1;opacity:.9;margin:0 0 0 200px;overflow:hidden;height:30px'><button id=a popovertarget=m>abre</button><div id=m popover><b id=i>menu</b></div></div>\
+            <div style='position:relative;z-index:9;width:300px;height:90px;background:#00f' id=z></div><p id=o></p>\
+            <script>var n=[];m.addEventListener('beforetoggle',function(e){n.push(e.newState)});m.addEventListener('toggle',function(e){n.push(e.oldState+'>'+e.newState);o.textContent=n.join()+m.matches(':popover-open')+m.popover+/native code/.test(m.showPopover)})</script>");
+        let at = |b: &mut Browser, x: usize, y: usize| { let c = b.render_page(); let i = ((y + chrome::TOP_PAD as usize) * c.width() as usize + x) * 4; let p = &c.pixmap.data()[i..i + 3]; (p[0], p[1], p[2]) };
+        assert_eq!(at(&mut b, 90, 60), (0, 0, 255), "cerrado no se ve");
+        press(&mut b, "a");
+        until(&mut b, "open,closed>opentrueautotrue", |b| says(b, "open,closed>opentrueautotrue"));
+        assert_eq!(at(&mut b, 90, 60), (255, 0, 0), "por encima de lo demás, contando desde la página");
+        press(&mut b, "i");
+        press(&mut b, "z");
+        until(&mut b, "closed,open>closedfalse", |b| says(b, "open,closed>open,closed,open>closedfalse"));
+        assert_eq!(at(&mut b, 90, 60), (0, 0, 255));
+    }
+
+    #[test]
+    fn a_drawing_is_cut_by_a_shape_and_can_carry_a_box() {
+        let (mut b, _rx) = alive("<body style='margin:0'><svg width='40px' height='40px' viewBox='0 0 400 400' style='display:block'><clipPath id=c><path d='M0 0h200v400H0z'/></clipPath>\
+            <g clip-path='url(#c)'><foreignObject width=400 height=400><div style='width:100%;height:100%;background:conic-gradient(#f00 0 25%,#0f0 25% 50%,#00f 50% 75%,#ff0 75%)'></div></foreignObject><rect y=300 width=400 height=100 fill=#000 /></g></svg><p id=o></p>\
+            <script>var s=document.querySelector('svg').getBoundingClientRect();o.textContent='mide '+s.width+' '+s.height</script>");
+        until(&mut b, "mide 40 40", |b| says(b, "mide 40 40"));
+        let c = b.render_page();
+        let at = |x: usize, y: usize| { let i = ((y + chrome::TOP_PAD as usize) * c.width() as usize + x) * 4; let p = &c.pixmap.data()[i..i + 3]; (p[0], p[1], p[2]) };
+        assert_eq!((at(8, 8), at(8, 26), at(8, 35)), ((255, 255, 0), (0, 0, 255), (0, 0, 0)));
+        assert_eq!((at(30, 8), at(30, 35)), ((255, 255, 255), (255, 255, 255)), "fuera del recorte no se pinta");
+    }
+
+    #[test]
+    fn scaled_things_are_whole_also_at_the_edge_of_the_window() {
+        // Mide 400, se ve a la mitad y empieza cerca del borde de abajo: la parte
+        // azul cae fuera de la ventana antes de encoger.
+        let mut b = alive("<body style='margin:0'><div style='height:500px'></div><div style='width:100px;height:400px;transform:scale(.5);transform-origin:0 0'><i style='display:block;height:100px;background:#f00'></i><i style='display:block;height:100px;background:#00f'></i><i id=k style='display:block;height:40px;background:#0f0'></i></div><p style='height:900px'></p>").0;
+        let c = b.render_page();
+        let at = |x: usize, y: usize| { let i = ((y + chrome::TOP_PAD as usize) * c.width() as usize + x) * 4; let p = &c.pixmap.data()[i..i + 3]; (p[0], p[1], p[2]) };
+        let last = c.height() as usize - chrome::TOP_PAD as usize - 1;
+        assert!(last > 530, "{last}");
+        for y in 502..last.min(698) {
+            let want = match y { ..=548 => (255, 0, 0), 552..=598 => (0, 0, 255), 602..=618 => (0, 255, 0), 623.. => (255, 255, 255), _ => continue };
+            assert_eq!(at(20, y), want, "fila {y}");
+        }
+    }
+
+    #[test]
+    fn a_grid_can_be_very_long() {
+        let mut b = alive("<div style='display:grid;grid-template-columns:1fr 1fr'><i style='grid-row:950/span 200'>a</i><i style='grid-row:1/span 300'>b</i><i style='grid-row:990/span 90'>c</i></div>").0;
+        b.render_page();
+        b.v.give_up();
+        assert!(b.render_page().width() > 0, "en blanco, pero sigue");
+    }
+
+    #[test]
+    fn what_is_not_seen_keeps_its_place() {
+        let page = "<body style='margin:0'><style>.f{display:flex}.f *{height:20px}.o{order:3}.o>*{order:inherit}</style>\
+            <div class=f><a id=a href=/x style='visibility:hidden;width:50px'><i id=k style='visibility:visible;width:9px;display:block;background:#f00'></i></a><b id=b style='opacity:0;width:30px'></b><u id=u style='width:10px'></u></div>\
+            <div id=c style='clip-path:Circle(0);width:20px;height:20px;background:#00f'></div>\
+            <div id=t></div><script>t.textContent=[a.offsetWidth,b.offsetWidth,u.offsetLeft,getComputedStyle(a).visibility].join()</script>";
+        let (mut b, _rx) = alive(page);
+        until(&mut b, "50,30,80,hidden", |b| says(b, "50,30,80,hidden"));
+        let c = b.render_page();
+        let at = |x: usize, y: usize| { let i = (y * c.width() as usize + x) * 4; let p = &c.pixmap.data()[i..i + 3]; (p[0], p[1], p[2]) };
+        let top = chrome::TOP_PAD as usize;
+        assert_eq!(at(4, top + 10), (255, 0, 0), "lo de dentro puede verse");
+        assert_eq!(at(10, top + 30), (255, 255, 255), "recortado del todo");
+        assert!(b.links.iter().all(|l| !l.4.ends_with("/x")), "lo invisible no se pulsa");
+    }
+
+    #[test]
+    fn a_denser_screen_shows_the_same_with_more_detail() {
+        let draw = |k: f32| {
+            let mut c = Canvas::sheet(60, 40, 0xffff_ffff, k);
+            c.push_clip(5.0, 5.0, 50.0, 30.0, 6.0);
+            c.fill_rect(0.0, 0.0, 30.0, 40.0, 0xffff_0000);
+            c.draw_frame(32.0, 8.0, 20.0, 20.0, 4.0, 0xff00_ff00, [2.0; 4], [0xff00_00ff; 4], [1; 4]);
+            assert_eq!((c.width(), c.height(), c.clip_bounds()), (60, 40, (5.0, 5.0, 55.0, 35.0)));
+            c.pop_clip();
+            c
+        };
+        let (one, three) = (draw(1.0), draw(3.0));
+        assert_eq!((three.pixmap.width(), three.pixmap.height()), (180, 120));
+        for (x, y) in [(1, 1), (20, 20), (33, 18), (42, 18), (58, 20), (20, 37)] {
+            assert_eq!(one.pixmap.pixel(x, y), three.pixmap.pixel(x * 3 + 1, y * 3 + 1), "{x},{y}");
+        }
     }
 
     #[test]

@@ -523,7 +523,7 @@ impl Reader<'_> {
                         }
                         ("first-child", None) => Bit::Nth(0, 0, 1, None), ("last-child", None) => Bit::Nth(1, 0, 1, None), ("first-of-type", None) => Bit::Nth(2, 0, 1, None), ("last-of-type", None) => Bit::Nth(3, 0, 1, None),
                         ("lang" | "dir" | "host" | "host-context" | "state", _) => Bit::Pseudo(n),
-                        (_, None) => { if !["only-child", "only-of-type", "empty", "root", "checked", "disabled", "enabled", "scope", "hover", "focus", "active", "focus-within", "focus-visible", "visited", "link", "any-link", "target", "required", "optional", "read-only", "read-write", "placeholder-shown", "valid", "invalid", "defined", "indeterminate", "default", "open", "modal", "fullscreen", "popover-open", "autofill", "in-range", "out-of-range", "user-invalid", "user-valid", "first", "before", "after", "first-line", "first-letter", "playing", "paused"].contains(&n.as_str()) && !n.starts_with('-') { return None } Bit::Pseudo(n) }
+                        (_, None) => { if !["only-child", "only-of-type", "empty", "root", "checked", "disabled", "enabled", "scope", "hover", "focus", "active", "focus-within", "focus-visible", "visited", "link", "any-link", "target", "required", "optional", "popover-open", "modal", "read-only", "read-write", "placeholder-shown", "valid", "invalid", "defined", "indeterminate", "default", "open", "modal", "fullscreen", "popover-open", "autofill", "in-range", "out-of-range", "user-invalid", "user-valid", "first", "before", "after", "first-line", "first-letter", "playing", "paused"].contains(&n.as_str()) && !n.starts_with('-') { return None } Bit::Pseudo(n) }
                         _ => return None,
                     });
                 }
@@ -621,6 +621,8 @@ impl Dom {
                     "placeholder-shown" => has("placeholder") && self.attr(i, "value").is_none_or(str::is_empty),
                     "valid" | "defined" | "in-range" | "user-valid" => true,
                     "open" => has("open"),
+                    "popover-open" => has("popover") && self.modals.contains_key(&i),
+                    "modal" => &*n.name == "dialog" && self.modals.contains_key(&i),
                     _ => false,
                 }
             }

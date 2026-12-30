@@ -59,6 +59,8 @@ pub enum Msg {
     /// Módulos que faltaban, y quién los espera: un `<script>` o un `import()`.
     Modules(u16, Option<N>, u32, String, Vec<loader::Found>),
     Worker(u16, u64, String, Option<String>),
+    /// Una hoja de estilo u otra cosa pedida con `<link>`, y si ha llegado.
+    Link(N, u16, bool),
     Close,
 }
 
@@ -200,7 +202,7 @@ pub struct Page {
     ended: bool,
     resting: Vec<u16>,
 }
-enum Task { Frame(N, u16), Go(N, String, Option<(String, Vec<u8>)>), Src(N, u16), Image(N, u16), Load(u16, String, u32), Worker(u16, u64, String, Option<String>) }
+enum Task { Frame(N, u16), Link(N, u16), Go(N, String, Option<(String, Vec<u8>)>), Src(N, u16), Image(N, u16), Load(u16, String, u32), Worker(u16, u64, String, Option<String>) }
 
 const HORIZON: f64 = 1500.0;
 const MOST_FLYING: usize = 8;
@@ -229,6 +231,11 @@ fn discreet(text: &str) -> String {
         }).collect()
     };
     text.lines().next().unwrap_or("").split(' ').map(word).collect::<Vec<String>>().join(" ").chars().take(260).collect()
+}
+/// Un trozo de programa que ha pedido la página: solo el nombre del fichero.
+pub fn diary_file(url: &str, fine: bool) {
+    let name = url.split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or("");
+    if watching() && name.ends_with(".js") { eprintln!("[guion]{} {}", if fine { "" } else { " FALLA" }, name.chars().take(120).collect::<String>()) }
 }
 fn note(vm: &mut Vm, line: String) { let p = page(vm); if p.log.len() < 500 { p.log.push(line.chars().take(6000).collect()) } }
 
@@ -633,6 +640,10 @@ fn is_script(d: &Dom, i: N) -> Option<bool> {
     let t = d.attr(i, "type").unwrap_or("").trim().to_ascii_lowercase();
     match t.as_str() { "" | "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" | "application/x-javascript" => Some(false), "module" => Some(true), _ => None }
 }
+/// Un `<link>` que pide algo y avisa (`load`, `error`) cuando llega.
+fn brings(d: &Dom, i: N) -> bool {
+    d.attr(i, "href").is_some_and(|h| !h.trim().is_empty()) && d.attr(i, "rel").is_some_and(|r| r.split_ascii_whitespace().any(|r| ["stylesheet", "preload", "modulepreload", "prefetch"].iter().any(|k| r.eq_ignore_ascii_case(k))))
+}
 /// Nodos recién metidos en la página: sus scripts se ejecutan y sus marcos se
 /// abren.
 fn arrived(vm: &mut Vm, n: N) -> Res<()> {
@@ -642,12 +653,13 @@ fn arrived(vm: &mut Vm, n: N) -> Res<()> {
     let mut at = Some(n);
     while let Some(i) = at {
         let x = d.n(i);
-        if x.kind == ELEMENT { match &*x.name { "script" if !x.spent => list.push(i), "iframe" if !unscripted(d, i) => list.push(i), _ => {} } }
+        if x.kind == ELEMENT { match &*x.name { "script" if !x.spent => list.push(i), "iframe" if !unscripted(d, i) => list.push(i), "link" if brings(d, i) => list.push(i), _ => {} } }
         at = d.after(i, n);
     }
     for i in list {
         let r = vm.realm;
         if &*dom(vm).n(i).name == "iframe" { page(vm).tasks.push_back(Task::Frame(i, r)); continue }
+        if &*dom(vm).n(i).name == "link" { page(vm).tasks.push_back(Task::Link(i, r)); continue }
         let d = dom(vm);
         let Some(module) = is_script(d, i) else { continue };
         let src = d.attr(i, "src").map(str::trim).filter(|s| !s.is_empty()).is_some();
@@ -923,6 +935,17 @@ fn do_task(vm: &mut Vm, t: Task) {
             if post.is_some() && page(vm).ordered.contains(&n) { page(vm).line.push((n, r, None)) }
             match post { Some(p) => { std::thread::spawn(move || { let _ = p.send(Msg::Script(n, r, name, get())); }); } None => { let code = match page(vm).early.remove(&name) { Some(c) => c, None => get() }; script_came(vm, n, &name, code) } }
         }),
+        Task::Link(n, r) => with(vm, r, |vm| {
+            let u = url_of(vm, n, "href");
+            if let Some(p) = post { std::thread::spawn(move || { let ok = u.as_deref().and_then(fetch).is_some(); let _ = p.send(Msg::Link(n, r, ok)); }); return }
+            // Antes de que la página esté viva se traen todos de una vez.
+            let mut all = vec![(n, r, u)];
+            let rest: Vec<(N, u16)> = page(vm).tasks.iter().filter_map(|t| match t { Task::Link(n, r) => Some((*n, *r)), _ => None }).collect();
+            page(vm).tasks.retain(|t| !matches!(t, Task::Link(..)));
+            for (n, r) in rest { let u = with(vm, r, |vm| url_of(vm, n, "href")); all.push((n, r, u)) }
+            let got = fetch_all(&all.iter().map(|l| l.2.clone().unwrap_or_default()).collect::<Vec<_>>());
+            for ((n, r, _), t) in all.iter().zip(got) { with(vm, *r, |vm| fire(vm, *n, if t.is_some() { "load" } else { "error" })) }
+        }),
         Task::Frame(n, r) => with(vm, r, |vm| {
             if world(vm).dead { return }
             let d = dom(vm);
@@ -994,6 +1017,7 @@ fn in_line(vm: &mut Vm, n: N, r: u16, name: String, code: Option<String>) {
 fn script_came(vm: &mut Vm, n: N, name: &str, code: Option<String>) {
     if std::env::var_os("TOBY_REGISTRO").is_some() { eprintln!("  [script] {} {}", code.as_ref().map_or(0, |c| c.len()), name.chars().take(3000).collect::<String>()) }
     let ok = code.is_some();
+    diary_file(name, ok);
     if let Some(c) = code { run_script(vm, n, &c, name); } else { note(vm, format!("script sin descargar: {name}")) }
     fire(vm, n, if ok { "load" } else { "error" });
 }
@@ -1185,7 +1209,7 @@ fn sweep(vm: &mut Vm) {
     let p = page(vm);
     native.extend(p.worlds.iter().filter(|w| !w.dead).filter_map(|w| w.host));
     native.extend(p.line.iter().map(|l| l.0));
-    for t in &p.tasks { match t { Task::Frame(n, _) | Task::Go(n, ..) | Task::Src(n, _) | Task::Image(n, _) => native.push(*n), Task::Load(..) | Task::Worker(..) => {} } }
+    for t in &p.tasks { match t { Task::Frame(n, _) | Task::Link(n, _) | Task::Go(n, ..) | Task::Src(n, _) | Task::Image(n, _) => native.push(*n), Task::Load(..) | Task::Worker(..) => {} } }
     let alive = std::cell::RefCell::new(native.into_iter().map(|n| top[n as usize]).collect::<HashSet<N>>());
     let back = std::cell::RefCell::new(HashSet::<u16>::new());
     let mut more: Vec<Val> = alive.borrow().iter().filter_map(|t| groups.get(t)).flatten().map(|i| Obj(*i)).collect();
@@ -1435,7 +1459,7 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
             if live.updates.send(Update { page: page_now, effects, live: true, seq, allowed: allowed.take(), wishes }).is_err() { return }
         }
         let lines = std::mem::take(&mut page(vm).log);
-        if watching() { for l in lines.iter().filter(|l| ["error", "red:", "ventana", "mensaje", "script sin"].iter().any(|k| l.starts_with(k))) { diary("aviso", l) } }
+        if watching() { for l in lines.iter().filter(|l| ["error", "red:", "ventana", "mensaje", "script sin", "promesa", "warn"].iter().any(|k| l.starts_with(k))) { diary("aviso", &l.lines().take(4).map(str::trim).collect::<Vec<_>>().join(" | ")) } }
         if trace { for l in lines { eprintln!("  [viva] {}", l.chars().take(6000).collect::<String>()) } }
         // Red pedida por los scripts.
         while page(vm).flying < MOST_FLYING {
@@ -1465,6 +1489,7 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
                 if !quiet { seq = n; allowed = Some(ok) }
             }
             Some(Msg::Net(id, r)) => { page(vm).flying -= 1; if let Some((f, realm)) = page(vm).calls.remove(&id) { with(vm, realm, |vm| { let h = vm.held.len(); vm.nest += 1; vm.held.push(f.clone()); let a = reply_args(vm, r); let r = vm.call(&f, &Undef, &a).map(|_| ()); vm.nest -= 1; vm.held.truncate(h); finish(vm, r) }); } }
+            Some(Msg::Link(n, r, ok)) => with(vm, r, |vm| fire(vm, n, if ok { "load" } else { "error" })),
             Some(Msg::Script(n, r, name, code)) => in_line(vm, n, r, name, code),
             Some(Msg::Frame(n, r, u, t)) => with(vm, r, |vm| { let got = t.map(|t| (u.clone(), t)); frame_came(vm, n, u, got) }),
             Some(Msg::Modules(r, n, call, key, found)) => with(vm, r, |vm| modules_came(vm, n, call, &key, found)),

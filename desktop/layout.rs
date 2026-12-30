@@ -68,11 +68,9 @@ impl ElementData {
         )
     }
 
-    pub fn gone(&self) -> bool {
-        self.style.layout.hidden
-            || self.style.display_none
-            || self.style.layout.opacity == 0.0
-    }
+    /// No tiene caja. Lo que solo es invisible (`visibility`, `opacity: 0`) sí
+    /// ocupa su sitio.
+    pub fn gone(&self) -> bool { self.style.display_none }
 
     pub fn absolute(&self) -> bool {
         matches!(self.style.layout.position, 2 | 3)
@@ -324,6 +322,7 @@ struct Painter<'a> {
     marked: &'a crate::pick::Marked,
     /// Lo que se pinta después, por encima de lo normal.
     layers: Vec<Layer>,
+    tops: Vec<Layer>,
     /// Grupos transparentes que quedan: cada uno cuesta un lienzo.
     veils: usize,
     /// Medida de la caja que contiene a la que se va a pintar.
@@ -364,6 +363,7 @@ pub fn paint_page(
         spots: Vec::new(),
         marked: &tree.marked,
         layers: Vec::new(),
+        tops: Vec::new(),
         veils: MOST_VEILS,
         around: (0.0, 0.0),
         scroll_y,
@@ -371,6 +371,12 @@ pub fn paint_page(
     };
     p.paint(root, 0.0, top_pad - scroll_y, scroll_y, 0);
     p.stack(0);
+    // La capa de encima, cuando ya está todo lo demás.
+    while !p.tops.is_empty() {
+        p.layers = std::mem::take(&mut p.tops);
+        for l in &mut p.layers { l.clips = p.canvas.clips().outer() }
+        p.stack(0);
+    }
     Rendered {
         canvas: p.canvas,
         links: p.links,
@@ -477,7 +483,7 @@ fn stack(&mut self, from: usize) {
         self.around = l.around;
         let old = self.canvas.use_clips(l.clips);
         let (turns, masked) = (turned(g), !g.mask.is_empty());
-        if (turns || masked || g.opacity < 1.0) && self.veils > 0 {
+        if (turns || masked || g.opacity < 1.0) && g.opacity > 0.0 && self.veils > 0 {
             // Se pinta derecho en un lienzo aparte; luego se recorta, se gira y
             // se pone encima. Solo el trozo donde cae, para que quepan muchas.
             let b = &self.frags[l.idx];
@@ -500,22 +506,57 @@ fn stack(&mut self, from: usize) {
             // Lo que solo es transparente se pinta siempre: puede llevar cosas lejos.
             if (turns || masked) && !self.canvas.intersects(to.0, to.1, to.2, to.3) { self.canvas.use_clips(old); if !inside { self.bottom = bottom.max(r[3] + self.scroll_y) } continue }
             if !(turns || masked) || to.2 * to.3 > 40_000.0 { self.veils -= 1 }
-            let mut top = self.canvas.clear_twin();
+            // De lo girado o escalado puede hacer falta un trozo que cae fuera de la
+            // ventana: el lienzo empieza donde empiece ese trozo.
+            let (mut sx, mut sy) = (0.0, 0.0);
+            let mut top = if turns {
+                let v = self.canvas.clip_bounds();
+                let v = [v.0.max(to.0), v.1.max(to.1), v.2.min(to.0 + to.2), v.3.min(to.1 + to.3)];
+                let mut need = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+                for (px, py) in [(v[0], v[1]), (v[2], v[1]), (v[0], v[3]), (v[2], v[3])] {
+                    let (px, py) = (px - x, py - y);
+                    let safe = |k: f32| if k.abs() < 1e-3 { 1e-3f32.copysign(k) } else { k };
+                    let (px, py) = (x + (px * cos + py * sin) / safe(g.scale.0), y + (py * cos - px * sin) / safe(g.scale.1));
+                    need = [need[0].min(px), need[1].min(py), need[2].max(px), need[3].max(py)];
+                }
+                let (ww, wh) = (self.canvas.width() as f32, self.canvas.height() as f32);
+                let (left, up) = (need[0].max(r[0] - more).floor() - 1.0, need[1].max(r[1] - more).floor() - 1.0);
+                let (right, low) = (need[2].min(r[2] + more).ceil() + 1.0, need[3].min(r[3] + more).ceil() + 1.0);
+                if left >= 0.0 && up >= 0.0 && right <= ww && low <= wh { self.canvas.clear_twin() } else {
+                    (sx, sy) = (left, up);
+                    Canvas::clear((right - left).clamp(1.0, ww * 3.0) as u32, (low - up).clamp(1.0, wh * 3.0) as u32)
+                }
+            } else { self.canvas.clear_twin() };
             if turns { let whole = top.clips().outer(); top.use_clips(whole); }
             let mut under = std::mem::replace(&mut self.canvas, top);
-            self.paint(l.idx, l.x, l.y, l.shift, 0);
+            let marks = (self.hits.len(), self.links.len(), self.fields.len(), self.scrollers.len(), self.spots.len(), self.tops.len());
+            self.paint(l.idx, l.x - sx, l.y - sy, l.shift, 0);
+            if (sx, sy) != (0.0, 0.0) {
+                let back = |a: &mut (f32, f32, f32, f32)| *a = (a.0 + sx, a.1 + sy, a.2 + sx, a.3 + sy);
+                for h in &mut self.hits[marks.0..] { back(&mut h.0) }
+                for k in &mut self.links[marks.1..] { (k.0, k.1, k.2, k.3) = (k.0 + sx, k.1 + sy, k.2 + sx, k.3 + sy) }
+                for f in &mut self.fields[marks.2..] { back(&mut f.area); back(&mut f.hit) }
+                for z in &mut self.scrollers[marks.3..] { back(&mut z.area) }
+                for s in &mut self.spots[marks.4..] { back(&mut s.area) }
+                for t in &mut self.tops[marks.5..] { (t.x, t.y) = (t.x + sx, t.y + sy) }
+            }
             if masked {
                 let mut sheet = self.canvas.clear_twin();
                 let whole = sheet.clips().outer();
                 sheet.use_clips(whole);
-                crate::shade::paint_backdrop(&g.mask, (x0, y0, w0, h0), Round::default(), self.images, self.cache, &mut sheet);
-                self.canvas.keep(&sheet, (x0, y0, w0, h0));
+                crate::shade::paint_backdrop(&g.mask, (x0 - sx, y0 - sy, w0, h0), Round::default(), self.images, self.cache, &mut sheet);
+                self.canvas.keep(&sheet, (x0 - sx, y0 - sy, w0, h0));
             }
             std::mem::swap(&mut self.canvas, &mut under);
-            if turns { self.canvas.turn(&under, g.opacity, g.rotate, g.scale, (x, y), to) }
+            if turns { under.hem(); self.canvas.turn(&under, (sx, sy), g.opacity, g.rotate, g.scale, (x, y), to) }
             else if masked { self.canvas.fade_part(&under, g.opacity, (x0, y0, w0, h0)) }
             else { self.canvas.fade(&under, g.opacity) }
-        } else { self.paint(l.idx, l.x, l.y, l.shift, 0) }
+        } else {
+            // Transparente del todo: no se ve, pero se puede pulsar.
+            let was = self.canvas.mute(g.opacity <= 0.0);
+            self.paint(l.idx, l.x, l.y, l.shift, 0);
+            self.canvas.mute_as(was);
+        }
         self.canvas.use_clips(old);
         if inside { self.bottom = bottom }
     }
@@ -539,6 +580,7 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
         let px = base_x + b.x;
         let py = base_y + b.y;
         self.bottom = self.bottom.max(py + scroll_y + b.h);
+        if g.hidden { return }
         if !g.no_pick && self.canvas.intersects(px, py, b.w.max(1.0), line_h) {
             self.spots.push(crate::pick::Spot { frag: idx, key, area: (px, py, px + b.w, py + line_h) });
             if let Some((from, to, more)) = self.marked.get(&idx).filter(|m| m.1 <= text.len()) {
@@ -570,6 +612,11 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
 
     if !b.anon && !b.holder && (g.clipped[0] && matches!(g.position, 2 | 3) || g.clipped[1]) { return }
     if !b.anon && !b.holder && depth > 0 && (g.position != 0 && g.z_index >= 0 || g.position == 3 || g.opacity < 1.0 || turned(g) || !g.mask.is_empty()) {
+        if g.top {
+            let (y, shift) = if g.position == 3 { (base_y + shift, 0.0) } else { (base_y, shift) };
+            self.tops.push(Layer { idx, x: base_x, y, shift, z: g.z_index, turn: b.node, clips: self.canvas.clips().outer(), around });
+            return;
+        }
         let (y, shift, clips) = if g.position == 3 { (base_y + shift, 0.0, self.canvas.clips().outer()) } else { (base_y, shift, self.canvas.clips()) };
         self.layers.push(Layer { idx, x: base_x, y, shift, z: if g.position == 0 { 0 } else { g.z_index }, turn: b.node, clips, around });
         return;
@@ -598,14 +645,16 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
     let cy = by + b.top;
     self.bottom = self.bottom.max(top + scroll_y + h);
 
-    if w > 0.0 && h > 0.0 { self.note(b.node, (left, top, left + w, top + h)) }
+    // Invisible: ocupa su sitio, pero ni se pinta ni se pulsa. Lo de dentro puede verse.
+    let was = self.canvas.mute(g.hidden);
+    if w > 0.0 && h > 0.0 && !g.hidden { self.note(b.node, (left, top, left + w, top + h)) }
     let bg = if g.bg.text { 0 } else { s.background.unwrap_or(0) };
     let bws = e.bws();
     let round = Round::of(&g.corners, w, h);
     let radius = round.most();
 
     // Debajo de un diálogo la página se oscurece y no se puede pulsar.
-    if e.tag == "dialog" && g.position == 3 && g.z_index > i32::MAX - 2000 {
+    if e.tag == "dialog" && !g.hidden && g.position == 3 && g.z_index > i32::MAX - 2000 {
         let (ww, wh) = (self.canvas.width() as f32, self.canvas.height() as f32);
         self.canvas.fill_rect(0.0, 0.0, ww, wh, 0x3300_0000);
         self.hits.push(((0.0, 0.0, ww, wh), b.node));
@@ -617,7 +666,7 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
     let control = is_control(e);
     let mark = matches!(e.kind.as_str(), "checkbox" | "radio" | "range") && e.tag == "input";
     if !mark { self.canvas.draw_frame(left, top, w, h, round, bg, bws, [0, 1, 2, 3].map(|i| s.border_tone(i)), s.border_styles); }
-    if let Some(i) = e.control.filter(|_| w > 0.0 && h > 0.0) {
+    if let Some(i) = e.control.filter(|_| w > 0.0 && h > 0.0 && !g.hidden) {
         // Solo cuenta lo que se ve dentro de los recortes de sus padres.
         let (l, t, r, d) = self.canvas.clip_bounds();
         let hit = (left.max(l), top.max(t), (left + w).min(r), (top + h).min(d));
@@ -646,9 +695,7 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
             let tx = cx + (b.cw - vw * scale) * 0.5 - vx * scale;
             let ty = cy + (b.ch - vh * scale) * 0.5 - vy * scale;
             if g.overflow_hidden { self.canvas.push_clip(cx, cy, b.cw, b.ch, 0.0) }
-            for (fill, group) in e.polygons.iter() {
-                self.canvas.fill_svg_group(group, scale, tx, ty, *fill);
-            }
+            self.canvas.draw_shapes(&e.polygons, scale, tx, ty);
             if g.overflow_hidden { self.canvas.pop_clip() }
         }
     } else if e.tag == "video" {
@@ -687,6 +734,8 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
         paint_marker(e, key, fonts, &mut self.canvas, cx, cy);
     }
 
+    self.canvas.mute_as(was);
+
     // Lo que se sale de la página entera se ve desplazándola, no se recorta.
     let clip = g.overflow_hidden && !matches!(e.tag.as_str(), "html" | "body") && b.cw > 0.0 && b.ch > 0.0;
     let inner = (left + bws[3], top + bws[0], (w - bws[1] - bws[3]).max(0.0), (h - bws[0] - bws[2]).max(0.0));
@@ -710,7 +759,7 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
     }
     if own { self.stack(first) }
     if clip {
-        if self.scrollers.last().is_some_and(|z| z.elem == b.node) || moved > 0.0 {
+        if !g.hidden && (self.scrollers.last().is_some_and(|z| z.elem == b.node) || moved > 0.0) {
             if let Some(z) = self.scrollers.iter().rev().find(|z| z.elem == b.node) {
                 let size = (inner.3 * inner.3 / (inner.3 + z.most)).max(24.0).min(inner.3);
                 let at = inner.1 + (inner.3 - size) * moved / z.most;
@@ -721,7 +770,7 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
         self.bottom = bottom;
     }
 
-    if e.tag == "a" && !e.url.is_empty() && w > 0.0 && h > 0.0 {
+    if e.tag == "a" && !e.url.is_empty() && !g.hidden && w > 0.0 && h > 0.0 {
         self.links.push((left, top, left + w, top + h, e.url.clone()));
     }
 }

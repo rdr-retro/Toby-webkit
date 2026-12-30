@@ -94,6 +94,14 @@ Lo que cambia la persona en un campo (`put` en `dom.js`) usa la propiedad de ser
 
 Webs reales (Wikipedia, BBC, GitHub, MDN, El País, Rust, Debian, Hacker News, Python): se abren en Firefox y en Toby con la misma medida y se ponen lado a lado. De ahí salió lo que más se notaba: `css_paint.rs` (fondos en capas, degradados, máscaras, esquinas y bordes por lado), reglas anidadas, `@layer`, `@property`, `@supports`, `:has`, `:hover` y `:focus` (ver `moods` en `dom.rs`), `<base href>`, `line-height` sin unidad y altos mínimos en cajas flexibles. `@container` mira aún la ventana y no la caja.
 
+Lo invisible (`visibility: hidden`, `opacity: 0`) ocupa su sitio y se mide; solo `display: none` no tiene caja. GitHub mide así sus pestañas antes de enseñarlas.
+
+## Con qué nombre se presenta
+
+`UA_DESKTOP` y `UA_MOBILE` (`vm/web.rs`): la cadena de Chrome por compatibilidad y `TobyNav/2.0` al final. Lo decidió Raúl. Falta comprobar a mano que Google y los inicios de sesión siguen igual.
+
+`popover` (`dom.js`, `Geometry.top`): va en la capa de encima, como los diálogos, y se coloca desde la página. Los `<link>` que añade un script avisan con `load` o `error` (`Task::Link`): sin eso GitHub se quedaba a medias.
+
 ## Elegir texto
 
 `pick.rs`. Un sitio del texto es cuántas letras hay antes en la página, sin contar espacios: así lo elegido aguanta que cambien los renglones. En Linux el portapapeles lo lleva la propia ventana (X11), sin `xclip`. Su prueba necesita pantalla: `cargo test -- --ignored copied`.
@@ -113,10 +121,10 @@ Webs reales (Wikipedia, BBC, GitHub, MDN, El País, Rust, Debian, Hacker News, P
 
 ## Avisos
 
-`desktop/notice.rs` hace la página que se ve cuando un sitio no se puede abrir. En el teléfono la enseña `WebActivity.showNotice`.
+`desktop/notice.rs` hace la página que se ve cuando un sitio no se puede abrir.
 
-`asteroid-apps/navegador/native/lib.rs` (la app para teléfonos Android de verdad, fuera de ASTEROID) no está puesta al día con el motor nuevo y no compila.
+La app para teléfonos (`asteroid-apps/navegador`) es el navegador de escritorio entero: `desktop/phone.rs` hace de ventana. El lienzo tiene escala (`paint::scale`): quien pinta usa medidas de la página y dentro de `Canvas` solo hay píxeles de la pantalla (`sized!`). Probada en un Xperia 5 III con Android 13 (Raúl ha hecho una búsqueda en Google desde él). Falta: ampliar con dos dedos, sucesos `touch*` para las páginas, SVG de fondo con más detalle y probar en 32 bits.
 
 ## Captcha de Google
 
-Se prueba en `https://www.google.com/recaptcha/api2/demo`, no con búsquedas (bloquean la conexión). La casilla se ve y arrancan sus dos marcos y su `Worker`. La cuadrícula de imágenes se ha probado con una copia local de su estructura. `TOBY_REGISTRO=faltas` apunta lo que una página busca y aquí no existe. El ratón se cuenta como ocurre (pulsar, mover, soltar), nunca inventado. Falta comprobar a mano qué pasa al marcarla: la casilla y las imágenes las resuelve la persona, nunca el programa.
+Se prueba en `https://www.google.com/recaptcha/api2/demo`, no con búsquedas (bloquean la conexión). La casilla se ve y arrancan sus dos marcos y su `Worker`. La cuadrícula de imágenes se ha probado con una copia local de su estructura. `TOBY_REGISTRO=faltas` apunta lo que una página busca y aquí no existe. El ratón se cuenta como ocurre (pulsar, mover, soltar), nunca inventado. El 30 de diciembre de 2026 Raúl lo completó a mano en el escritorio y pudo buscar en Google. La casilla y las imágenes las resuelve la persona, nunca el programa. En el teléfono falta comprobarlo: en la página de aviso el hueco del captcha salía vacío.

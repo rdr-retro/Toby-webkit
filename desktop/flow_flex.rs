@@ -297,7 +297,7 @@ impl<'a> Flow<'a> {
         let wide = areas.iter().map(Vec::len).max().unwrap_or(0);
         let auto_c = if g.auto_columns.list.is_empty() { vec![Track::Auto] } else { g.auto_columns.list.clone() };
         let auto_r = if g.auto_rows.list.is_empty() { vec![Track::Auto] } else { g.auto_rows.list.clone() };
-        let more = |t: &mut Vec<Track>, to: usize, auto: &[Track], own: usize| while t.len() < to.min(1000) { let k = t.len() - own.min(t.len()); t.push(auto[k % auto.len()].clone()) };
+        let more = |t: &mut Vec<Track>, to: usize, auto: &[Track], own: usize| while t.len() < to.min(MOST_TRACKS) { let k = t.len() - own.min(t.len()); t.push(auto[k % auto.len()].clone()) };
         let (own_c, own_r) = (columns.len(), rows.len());
         more(&mut columns, wide.max(1), &auto_c, own_c);
         more(&mut rows, areas.len(), &auto_r, own_r);
@@ -433,6 +433,8 @@ impl<'a> Flow<'a> {
     }
 }
 
+/// Tantas como puede ocupar la última celda.
+const MOST_TRACKS: usize = 10_300;
 struct Plan { columns: Vec<Track>, rows: Vec<Track>, cells: Vec<(Item, [usize; 4])> }
 
 /// Escribe las repeticiones automáticas que caben en `width`.

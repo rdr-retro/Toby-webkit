@@ -47,6 +47,7 @@ impl Round {
         let k = [(w, r[0].0 + r[1].0), (w, r[3].0 + r[2].0), (h, r[0].1 + r[3].1), (h, r[1].1 + r[2].1)].iter().filter(|s| s.1 > s.0).map(|s| s.0.max(0.0) / s.1).fold(1.0, f32::min);
         Round(r.map(|c| (c.0 * k, c.1 * k)))
     }
+    fn by(self, k: f32) -> Round { Round(self.0.map(|c| (c.0 * k, c.1 * k))) }
     pub fn most(&self) -> f32 { self.0.iter().map(|c| c.0.min(c.1)).fold(0.0, f32::max) }
     fn flat(&self) -> bool { self.0.iter().all(|c| c.0 < 0.5 || c.1 < 0.5) }
     /// Las de dentro de un borde de esos anchos.
@@ -113,8 +114,36 @@ pub fn to_premultiplied_pixmap(img: &image::RgbaImage) -> Option<Pixmap> {
     Some(pm)
 }
 
+/// Cuántos píxeles de la pantalla hace falta para uno de la página.
+static SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1f32.to_bits());
+#[allow(dead_code)]
+pub fn set_scale(k: f32) { SCALE.store(k.clamp(1.0, 5.0).to_bits(), std::sync::atomic::Ordering::Relaxed) }
+pub fn scale() -> f32 { f32::from_bits(SCALE.load(std::sync::atomic::Ordering::Relaxed)) }
+
+/// Repite una orden de dibujo con las medidas ya en píxeles de la pantalla. Por
+/// dentro solo se trabaja con esas; quien pinta usa siempre las de la página.
+macro_rules! sized {
+    ($s:ident, $k:ident, $act:expr) => {
+        if $s.k != 1.0 { let $k = std::mem::replace(&mut $s.k, 1.0); let r = $act; $s.k = $k; return r }
+    };
+}
+
+fn shape_of(polygons: &[Vec<(f32, f32)>], scale: f32, tx: f32, ty: f32) -> Option<Path> {
+    let mut pb = PathBuilder::new();
+    for poly in polygons.iter().filter(|p| p.len() >= 3) {
+        pb.move_to(tx + poly[0].0 * scale, ty + poly[0].1 * scale);
+        for &(px, py) in &poly[1..] { pb.line_to(tx + px * scale, ty + py * scale) }
+        pb.close();
+    }
+    pb.finish()
+}
+
 pub struct Canvas {
     pub pixmap: Pixmap,
+    /// Píxeles de la pantalla por cada uno de la página.
+    k: f32,
+    /// Lo que se mande pintar no se ve.
+    off: bool,
     /// Effective axis-aligned clip rectangle per stack level (window coords).
     clip_rects: Vec<(f32, f32, f32, f32)>,
     /// Por cada recorte, la máscara de sus esquinas redondas y las de sus
@@ -136,6 +165,13 @@ impl Canvas {
     pub fn new(width: u32, height: u32, background_argb: u32) -> Self {
         let w = width.clamp(1, 8192);
         let h = height.clamp(1, 8192);
+        let k = scale();
+        Self::sheet(w, h, background_argb, k)
+    }
+
+    /// Un lienzo que mide `w` por `h` y tiene `k` puntos por cada uno de ellos.
+    pub fn sheet(w: u32, h: u32, background_argb: u32, k: f32) -> Self {
+        let (w, h) = ((w as f32 * k).round().max(1.0) as u32, (h as f32 * k).round().max(1.0) as u32);
         let mut pixmap = Pixmap::new(w, h).expect("valid viewport dimensions");
         pixmap.fill(Color::from_rgba8(
             ((background_argb >> 16) & 0xff) as u8,
@@ -145,11 +181,17 @@ impl Canvas {
         ));
         Self {
             pixmap,
+            k,
+            off: false,
             clip_rects: vec![(0.0, 0.0, w as f32, h as f32)],
             masks: Vec::new(),
             full: Vec::new(),
         }
     }
+
+    /// Deja de pintar si `on`, y da lo que había para volver a ponerlo.
+    pub fn mute(&mut self, on: bool) -> bool { let was = self.off; self.off |= on; was }
+    pub fn mute_as(&mut self, was: bool) { self.off = was }
 
     /// Color de la esquina de abajo a la derecha.
     pub fn corner(&self) -> u32 {
@@ -159,19 +201,30 @@ impl Canvas {
     }
 
     pub fn width(&self) -> u32 {
-        self.pixmap.width()
+        if self.k == 1.0 { self.pixmap.width() } else { (self.pixmap.width() as f32 / self.k).round() as u32 }
     }
 
     pub fn height(&self) -> u32 {
-        self.pixmap.height()
+        if self.k == 1.0 { self.pixmap.height() } else { (self.pixmap.height() as f32 / self.k).round() as u32 }
     }
 
     /// Lienzo sin nada, para dibujar algo suelto.
-    pub fn blank(w: u32, h: u32) -> Canvas { let mut c = Canvas::new(w, h, 0); c.pixmap.data_mut().fill(0); c }
+    pub fn blank(w: u32, h: u32) -> Canvas { let mut c = Canvas::sheet(w.clamp(1, 8192), h.clamp(1, 8192), 0, 1.0); c.pixmap.data_mut().fill(0); c }
+    /// Lienzo transparente que mide `w` por `h` de la página.
+    pub fn clear(w: u32, h: u32) -> Canvas { let mut c = Canvas::new(w, h, 0); c.pixmap.data_mut().fill(0); c }
+    /// Deja vacío el borde: al girarlo o escalarlo, fuera de él no hay nada, y
+    /// no lo último que hubiera, repetido.
+    pub fn hem(&mut self) {
+        let (w, h) = (self.pixmap.width() as usize, self.pixmap.height() as usize);
+        let d = self.pixmap.data_mut();
+        d[..w * 4].fill(0);
+        d[(h - 1) * w * 4..].fill(0);
+        for y in 0..h { d[y * w * 4..y * w * 4 + 4].fill(0); d[(y + 1) * w * 4 - 4..(y + 1) * w * 4].fill(0) }
+    }
     /// Lienzo transparente del mismo tamaño y con los mismos recortes.
     pub fn clear_twin(&self) -> Canvas {
         let pixmap = Pixmap::new(self.pixmap.width(), self.pixmap.height()).expect("medida válida");
-        Canvas { pixmap, clip_rects: self.clip_rects.clone(), masks: self.masks.clone(), full: self.full.clone() }
+        Canvas { pixmap, k: self.k, off: self.off, clip_rects: self.clip_rects.clone(), masks: self.masks.clone(), full: self.full.clone() }
     }
     /// Pone encima un lienzo igual de grande, más o menos transparente.
     pub fn fade(&mut self, top: &Canvas, alpha: f32) {
@@ -189,7 +242,8 @@ impl Canvas {
     }
 
     pub fn clip_bounds(&self) -> (f32, f32, f32, f32) {
-        *self.clip_rects.last().unwrap()
+        let c = *self.clip_rects.last().unwrap();
+        if self.k == 1.0 { c } else { (c.0 / self.k, c.1 / self.k, c.2 / self.k, c.3 / self.k) }
     }
 
     pub fn intersects(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
@@ -201,7 +255,9 @@ impl Canvas {
     }
 
     pub fn push_clip(&mut self, x: f32, y: f32, w: f32, h: f32, radius: impl Into<Round>) {
-        let radius = radius.into().fit(w, h);
+        let radius = radius.into();
+        sized!(self, k, self.push_clip(x * k, y * k, w * k, h * k, radius.by(k)));
+        let radius = radius.fit(w, h);
         let (px0, py0, px1, py1) = self.clip_bounds();
         let nx0 = x.max(px0).clamp(px0, px1);
         let ny0 = y.max(py0).clamp(py0, py1);
@@ -277,6 +333,7 @@ impl Canvas {
     }
 
     fn fill(&mut self, path: &Path, argb: u32, rule: FillRule) {
+        if self.off { return }
         let mask = self.mask_for(path.bounds());
         self.pixmap.fill_path(path, &paint(argb), rule, Transform::identity(), mask.as_deref());
     }
@@ -296,6 +353,7 @@ impl Canvas {
 
     /// Rectángulo de un color, con los bordes suavizados si caen entre píxeles.
     fn plain_rect(&mut self, x: f32, y: f32, w: f32, h: f32, argb: u32) {
+        if self.off { return }
         let c = self.pixels();
         let (r, b) = (x + w, y + h);
         let (x0, x1) = ((x.floor() as i32).max(c.0), (r.ceil() as i32).min(c.2));
@@ -326,6 +384,7 @@ impl Canvas {
     }
 
     pub fn fill_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, argb: u32) {
+        sized!(self, k, self.fill_round_rect(x * k, y * k, w * k, h * k, radius * k, argb));
         if alpha_of(argb) == 0 || w <= 0.0 || h <= 0.0 || !self.intersects(x, y, w, h) {
             return;
         }
@@ -349,8 +408,10 @@ impl Canvas {
     /// 1 seguido, 2 rayas, 3 puntos y 4 doble.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_frame(&mut self, x: f32, y: f32, w: f32, h: f32, round: impl Into<Round>, bg: u32, bws: [f32; 4], mut tones: [u32; 4], mut forms: [u8; 4]) {
+        let round = round.into();
+        sized!(self, k, self.draw_frame(x * k, y * k, w * k, h * k, round.by(k), bg, bws.map(|v| v * k), tones, forms));
         if w <= 0.0 || h <= 0.0 || !self.intersects(x, y, w, h) { return }
-        let round = round.into().fit(w, h);
+        let round = round.fit(w, h);
         let mut e = [bws[0].clamp(0.0, h), bws[1].clamp(0.0, w), bws[2].clamp(0.0, h), bws[3].clamp(0.0, w)];
         for i in 0..4 { if forms[i] == 0 { e[i] = 0.0 } }
         // Un lado que no mide nada no tiene color que decir.
@@ -413,6 +474,7 @@ impl Canvas {
 
     /// Un borde a rayas (2) o a puntos (3). Con `len`, encajan de punta a punta.
     fn dashes(&mut self, path: &Path, wide: f32, argb: u32, form: u8, len: Option<f32>) {
+        if self.off { return }
         let (on, step) = if form == 3 { if wide < 2.0 { (wide, wide * 2.0) } else { (0.01, wide * 2.0) } } else { (wide * 2.0, wide * 2.0 + (wide * 1.5).max(2.0)) };
         let step = len.filter(|l| *l > on + step).map_or(step, |l| { let l = l - if on < 0.1 { wide } else { on }; l / (l / step).round().max(1.0) });
         let from = if on < 0.1 && len.is_some() { -wide / 2.0 } else { 0.0 };
@@ -423,7 +485,9 @@ impl Canvas {
     }
 
     /// Un rectángulo pintado con un degradado.
-    pub fn fill_shader(&mut self, (x, y, w, h): (f32, f32, f32, f32), shader: tiny_skia::Shader) {
+    pub fn fill_shader(&mut self, (x, y, w, h): (f32, f32, f32, f32), mut shader: tiny_skia::Shader) {
+        sized!(self, k, { shader.transform(Transform::from_scale(k, k)); self.fill_shader((x * k, y * k, w * k, h * k), shader) });
+        if self.off { return }
         let c = self.clip_bounds();
         let Some(r) = Rect::from_ltrb(x.max(c.0), y.max(c.1), (x + w).min(c.2), (y + h).min(c.3)) else { return };
         let mask = self.mask_for(r);
@@ -436,6 +500,7 @@ impl Canvas {
     }
     /// Deja solo lo que tapa otro lienzo, dentro de un trozo.
     pub fn keep(&mut self, sheet: &Canvas, at: (f32, f32, f32, f32)) {
+        sized!(self, k, self.keep(sheet, (at.0 * k, at.1 * k, at.2 * k, at.3 * k)));
         let (l, t, r, b) = self.part(at);
         let wide = self.width() as usize;
         let d = self.pixmap.data_mut();
@@ -446,6 +511,7 @@ impl Canvas {
     }
     /// Pone encima un trozo de otro lienzo, más o menos transparente.
     pub fn fade_part(&mut self, top: &Canvas, alpha: f32, at: (f32, f32, f32, f32)) {
+        sized!(self, k, self.fade_part(top, alpha, (at.0 * k, at.1 * k, at.2 * k, at.3 * k)));
         let k = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
         let (l, t, r, b) = self.part(at);
         let wide = self.width() as usize;
@@ -459,9 +525,12 @@ impl Canvas {
     }
 
     /// Pone encima un lienzo girado y escalado alrededor de un punto.
-    pub fn turn(&mut self, top: &Canvas, alpha: f32, degrees: f32, scale: (f32, f32), (x, y): (f32, f32), at: (f32, f32, f32, f32)) {
+    /// `from` es el punto de la página donde empieza ese lienzo.
+    #[allow(clippy::too_many_arguments)]
+    pub fn turn(&mut self, top: &Canvas, from: (f32, f32), alpha: f32, degrees: f32, scale: (f32, f32), (x, y): (f32, f32), at: (f32, f32, f32, f32)) {
+        sized!(self, k, self.turn(top, (from.0 * k, from.1 * k), alpha, degrees, scale, (x * k, y * k), (at.0 * k, at.1 * k, at.2 * k, at.3 * k)));
         if scale.0 == 0.0 || scale.1 == 0.0 { return }
-        let t = Transform::from_translate(x, y).pre_concat(Transform::from_rotate(degrees)).pre_concat(Transform::from_scale(scale.0, scale.1)).pre_concat(Transform::from_translate(-x, -y));
+        let t = Transform::from_translate(x, y).pre_concat(Transform::from_rotate(degrees)).pre_concat(Transform::from_scale(scale.0, scale.1)).pre_concat(Transform::from_translate(-x, -y)).pre_concat(Transform::from_translate(from.0, from.1));
         let (l, u) = (at.0.max(0.0).floor(), at.1.max(0.0).floor());
         let (r, d) = ((at.0 + at.2).min(self.width() as f32).ceil(), (at.1 + at.3).min(self.height() as f32).ceil());
         let Some(all) = Rect::from_ltrb(l, u, r, d) else { return };
@@ -473,6 +542,7 @@ impl Canvas {
     /// Sombra por dentro: lo que queda entre la caja y otra más pequeña, movida.
     /// Borrosa, en varias capas.
     pub fn draw_inner_shadow(&mut self, (x, y, w, h): (f32, f32, f32, f32), round: Round, (dx, dy, blur, grow, color): (f32, f32, f32, f32, u32)) {
+        sized!(self, k, self.draw_inner_shadow((x * k, y * k, w * k, h * k), round.by(k), (dx * k, dy * k, blur * k, grow * k, color)));
         if w <= 0.0 || h <= 0.0 || !self.intersects(x, y, w, h) { return }
         let steps = if blur < 0.5 { 1 } else { (blur.ceil() as usize).clamp(2, 16) };
         let each = 1.0 - (1.0 - (alpha_of(color) as f32 / 255.0).min(0.999)).powf(1.0 / steps as f32);
@@ -493,6 +563,8 @@ impl Canvas {
     /// Sombra de una caja: dx, dy, borroso, lo que crece y color. Debajo de la
     /// caja no se pinta, por si es transparente.
     pub fn draw_shadow(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, (dx, dy, blur, grow, color): (f32, f32, f32, f32, u32)) {
+        sized!(self, k, self.draw_shadow(x * k, y * k, w * k, h * k, radius * k, (dx * k, dy * k, blur * k, grow * k, color)));
+        if self.off { return }
         let full = alpha_of(color) as f32;
         let (l, t, r, b) = (x + dx - grow, y + dy - grow, x + dx + w + grow, y + dy + h + grow);
         let out = blur + 1.0;
@@ -537,6 +609,7 @@ impl Canvas {
         radius: impl Into<Round>,
     ) -> bool {
         let radius = radius.into();
+        sized!(self, k, self.draw_image(cache, images, key, x * k, y * k, w * k, h * k, radius.by(k)));
         if w < 1.0 || h < 1.0 || !self.intersects(x, y, w, h) {
             return false;
         }
@@ -547,7 +620,8 @@ impl Canvas {
         let name = format!("{tw}x{th} {key}");
         if !cache.contains_key(&name) {
             let Some(img) = images.get(key).filter(|i| i.width() > 0 && i.height() > 0) else { return false };
-            let pm = if (img.width(), img.height()) == (tw, th) { to_premultiplied_pixmap(img) } else {
+            let drawn = if (img.width(), img.height()) == (tw, th) { None } else { crate::android::redraw(img, tw, th) };
+            let pm = if drawn.is_some() { drawn } else if (img.width(), img.height()) == (tw, th) { to_premultiplied_pixmap(img) } else {
                 to_premultiplied_pixmap(&image::imageops::resize(img, tw, th, image::imageops::FilterType::Triangle))
             };
             let Some(pm) = pm else { return false };
@@ -563,6 +637,7 @@ impl Canvas {
 
     /// Pone una imagen sin escalar, respetando el recorte.
     fn copy(&mut self, src: &Pixmap, dx: i32, dy: i32) {
+        if self.off { return }
         let c = self.pixels();
         let (x0, x1) = (dx.max(c.0), (dx + src.width() as i32).min(c.2));
         let (y0, y1) = (dy.max(c.1), (dy + src.height() as i32).min(c.3));
@@ -586,6 +661,33 @@ impl Canvas {
         }
     }
 
+    /// Las formas de un dibujo, con sus recortes. Lo recortado se pinta entero
+    /// aparte y se recorta al final, de una vez: así el borde queda suave.
+    pub fn draw_shapes(&mut self, shapes: &[(u32, Vec<Vec<(f32, f32)>>)], scale: f32, tx: f32, ty: f32) {
+        sized!(self, k, self.draw_shapes(shapes, scale * k, tx * k, ty * k));
+        let mut i = 0;
+        while i < shapes.len() {
+            let (color, group) = &shapes[i];
+            i += 1;
+            if *color != crate::web::CLIP { if *color != crate::web::UNCLIP { self.fill_svg_group(group, scale, tx, ty, *color) } continue }
+            // Hasta donde se cierra este recorte.
+            let from = i;
+            let mut deep = 1;
+            while i < shapes.len() && deep > 0 { match shapes[i].0 { crate::web::CLIP => deep += 1, crate::web::UNCLIP => deep -= 1, _ => {} } i += 1 }
+            let Some(path) = shape_of(group, scale, tx, ty) else { continue };
+            let (c, b) = (self.clip_bounds(), path.bounds());
+            let (l, t) = (b.left().max(c.0).floor(), b.top().max(c.1).floor());
+            let (w, h) = (b.right().min(c.2).ceil() - l, b.bottom().min(c.3).ceil() - t);
+            if w < 1.0 || h < 1.0 { continue }
+            let mut part = Canvas::blank(w as u32, h as u32);
+            part.draw_shapes(&shapes[from..i], scale, tx - l, ty - t);
+            let Some(mut m) = Mask::new(w as u32, h as u32) else { continue };
+            m.fill_path(&path, FillRule::EvenOdd, true, Transform::from_translate(-l, -t));
+            for (p, a) in part.pixmap.data_mut().chunks_exact_mut(4).zip(m.data()) { if *a < 255 { for v in p { *v = div255(*v as u32 * *a as u32) as u8 } } }
+            self.copy(&part.pixmap, l as i32, t as i32);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn fill_svg_group(
         &mut self,
@@ -595,21 +697,11 @@ impl Canvas {
         ty: f32,
         color_argb: u32,
     ) {
+        sized!(self, k, self.fill_svg_group(polygons, scale * k, tx * k, ty * k, color_argb));
         if alpha_of(color_argb) == 0 || !scale.is_finite() {
             return;
         }
-        let mut pb = PathBuilder::new();
-        for poly in polygons {
-            if poly.len() < 3 {
-                continue;
-            }
-            pb.move_to(tx + poly[0].0 * scale, ty + poly[0].1 * scale);
-            for &(px, py) in &poly[1..] {
-                pb.line_to(tx + px * scale, ty + py * scale);
-            }
-            pb.close();
-        }
-        if let Some(path) = pb.finish() {
+        if let Some(path) = shape_of(polygons, scale, tx, ty) {
             self.fill(&path, color_argb, FillRule::EvenOdd);
         }
     }
@@ -625,6 +717,7 @@ impl Canvas {
         line_top: f32,
         line_height: f32,
     ) -> f32 {
+        sized!(self, k, self.draw_text(fonts, key.grown(k), argb, text, x * k, line_top * k, line_height * k) / k);
         if alpha_of(argb) == 0 || text.is_empty() {
             return line_top + line_height * 0.5;
         }
@@ -635,6 +728,7 @@ impl Canvas {
         if !self.intersects(x, line_top, fonts.measure(key, text).max(1.0), line_height.max(1.0)) {
             return line_top + line_height * 0.5;
         }
+        if self.off { return line_top + line_height * 0.5 }
         let (clip, round) = (self.pixels(), self.round());
         let (baseline, big) = fonts.draw(&mut self.pixmap, key, argb, text, x, line_top, line_height, clip, round.as_deref());
         for path in big { self.fill(&path, argb, FillRule::Winding) }
@@ -643,9 +737,11 @@ impl Canvas {
 
     /// Round-capped, round-joined vector stroke in window coordinates.
     pub fn stroke_path(&mut self, path: &Path, argb: u32, width: f32) {
+        sized!(self, k, if let Some(p) = path.clone().transform(Transform::from_scale(k, k)) { self.stroke_path(&p, argb, width * k) });
         if alpha_of(argb) == 0 || width <= 0.0 || !width.is_finite() {
             return;
         }
+        if self.off { return }
         let mut p = paint(argb);
         p.anti_alias = true;
         let stroke = tiny_skia::Stroke {
@@ -660,6 +756,7 @@ impl Canvas {
 
     /// Blits another canvas (pixel-aligned) respecting this canvas's clip stack.
     pub fn blit(&mut self, src: &Canvas, dx: i32, dy: i32) {
+        sized!(self, k, self.blit(src, (dx as f32 * k).round() as i32, (dy as f32 * k).round() as i32));
         self.copy(&src.pixmap, dx, dy);
     }
 
@@ -675,7 +772,7 @@ impl Canvas {
     }
 
     pub fn save_png(&self, path: &FsPath) -> Result<(), String> {
-        let mut buf = Vec::with_capacity((self.width() * self.height() * 4) as usize);
+        let mut buf = Vec::with_capacity((self.pixmap.width() * self.pixmap.height() * 4) as usize);
         for px in self.pixmap.pixels() {
             let a = px.alpha();
             if a == 255 || a == 0 {
@@ -693,8 +790,8 @@ impl Canvas {
         image::save_buffer_with_format(
             path,
             &buf,
-            self.width(),
-            self.height(),
+            self.pixmap.width(),
+            self.pixmap.height(),
             image::ColorType::Rgba8,
             image::ImageFormat::Png,
         )

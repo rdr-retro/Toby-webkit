@@ -180,7 +180,9 @@ impl<'a> Flow<'a> {
             let mut c = self.frags[f].children[k];
             if self.frags[c].holder {
                 let (sx, sy) = (cx + self.frags[c].x, cy + self.frags[c].y);
-                let (new, px, py) = self.position(self.frags[c].node, inside, (sx, sy));
+                // Lo de la capa de encima cuenta desde la página, no desde quien lo lleva.
+                let within = if self.elems[self.frags[c].node].style.layout.top { (0.0, 0.0, self.viewport.0, self.viewport.1.max(1.0)) } else { inside };
+                let (new, px, py) = self.position(self.frags[c].node, within, (sx, sy));
                 (self.frags[new].x, self.frags[new].y) = (fin(px - cx), fin(py - cy));
                 self.frags[f].children[k] = new;
                 c = new;

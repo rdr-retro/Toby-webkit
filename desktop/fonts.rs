@@ -67,10 +67,15 @@ impl FontKey {
     pub fn px(self) -> f32 {
         f32::from_bits(self.size_bits)
     }
+    /// La misma letra, `k` veces más grande.
+    pub fn grown(self, k: f32) -> Self { Self { size_bits: (self.px() * k).to_bits(), gap_bits: (f32::from_bits(self.gap_bits) * k).to_bits(), ..self } }
 }
 
 /// Letra ya dibujada: cuánto tapa cada píxel, y dónde cae respecto al cursor.
 struct Stamp { left: i32, top: i32, w: i32, h: i32, cover: Vec<u8> }
+
+/// Cuánto tapa de verdad un píxel de una letra oscura.
+static FIRM: std::sync::LazyLock<[u8; 256]> = std::sync::LazyLock::new(|| std::array::from_fn(|i| (255.0 * (i as f32 / 255.0).powf(0.84)).round() as u8));
 
 type StampKey = (FontKey, usize, u16, u8);
 
@@ -98,6 +103,7 @@ pub struct FontBook {
     shapes: RefCell<HashMap<FontKey, HashMap<Box<str>, Shape>>>,
     stamps: RefCell<HashMap<StampKey, Option<Rc<Stamp>>>>,
     outlines: RefCell<HashMap<(usize, GlyphId), Option<Path>>>,
+    heights: RefCell<HashMap<usize, [f32; 4]>>,
 }
 
 impl FontBook {
@@ -126,6 +132,7 @@ impl FontBook {
             shapes: RefCell::new(HashMap::new()),
             stamps: RefCell::new(HashMap::new()),
             outlines: RefCell::new(HashMap::new()),
+            heights: Default::default(),
         }
     }
 
@@ -249,7 +256,8 @@ impl FontBook {
     fn invisible(ch: char) -> bool {
         matches!(
             ch,
-            '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{ad}' | '\r' | '\u{2028}' | '\u{2029}'
+            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{ad}' | '\u{34f}' | '\u{61c}'
+                | '\u{180b}'..='\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0000}'..='\u{e0fff}' | '\u{0}'..='\u{8}' | '\u{b}'..='\u{1f}' | '\u{7f}'..='\u{9f}'
         )
     }
 
@@ -321,6 +329,7 @@ impl FontBook {
         if let Some(s) = self.stamps.borrow().get(&name) { return s.clone() }
         let made = self.outline(font, id).and_then(|path| {
             let path = path.transform(self.place(key, font, quarter as f32 / 4.0, 0.0))?;
+            let path = self.fitted(key, font, path);
             let b = path.bounds();
             let (left, top) = (b.left().floor() as i32 - 1, b.top().floor() as i32 - 1);
             let (w, h) = (b.right().ceil() as i32 + 1 - left, b.bottom().ceil() as i32 + 1 - top);
@@ -340,6 +349,57 @@ impl FontBook {
         if map.len() >= 20000 { map.clear() }
         map.insert(name, made.clone());
         made
+    }
+
+    /// Alturas que se repiten en una fuente, en su escala: hasta dónde baja la
+    /// `p`, y hasta dónde suben la `x`, la `H` y la `d`.
+    fn heights(&self, font: usize) -> [f32; 4] {
+        if let Some(h) = self.heights.borrow().get(&font) { return *h }
+        let edge = |c: char, top: bool| self.outline(font, self.fonts[font].glyph_id(c)).map_or(0.0, |p| { let b = p.bounds(); if top { b.bottom() } else { b.top() } });
+        let h = [edge('p', false), edge('x', true), edge('H', true), edge('d', true)];
+        self.heights.borrow_mut().insert(font, h);
+        h
+    }
+
+    /// Lleva esas alturas a píxeles enteros: los bordes de arriba y de abajo de
+    /// las letras salen nítidos en vez de repartidos entre dos filas. A lo ancho
+    /// no se toca nada. En letras grandes no hace falta.
+    fn fitted(&self, key: FontKey, font: usize, path: Path) -> Path {
+        if !(7.0..=36.0).contains(&key.px()) { return path }
+        let s = self.em_scale(font, key.px());
+        let [low, x, cap, high] = self.heights(font).map(|h| h * s);
+        if x <= 2.0 || cap <= x { return path }
+        // Las curvas asoman un poco de la línea: a este tamaño, ese poco sobra.
+        let over = key.px() * 0.022;
+        let mut knots: Vec<(f32, f32)> = vec![];
+        if low < -1.0 { knots.extend([(low - over, low.round()), (low, low.round())]) }
+        knots.extend([(-over, 0.0), (0.0, 0.0)]);
+        // La `x` sube antes que baja: así se lee mejor.
+        for (v, to) in [(x, (x + 0.6).floor()), (cap, cap.round()), (high, high.round())] {
+            let last = knots[knots.len() - 1];
+            if v > last.0 + 0.2 && to > last.1 { knots.extend([(v, to), (v + over, to)]) }
+        }
+        let fit = |y: f32| {
+            let v = -y;
+            let (a, z) = (knots[0], knots[knots.len() - 1]);
+            if v <= a.0 { return -(v - a.0 + a.1) }
+            if v >= z.0 { return -(v - z.0 + z.1) }
+            let i = knots.iter().position(|k| k.0 >= v).unwrap_or(1).max(1);
+            let (p, q) = (knots[i - 1], knots[i]);
+            -(p.1 + (q.1 - p.1) * (v - p.0) / (q.0 - p.0).max(1e-4))
+        };
+        let mut pb = PathBuilder::new();
+        for g in path.segments() {
+            use tiny_skia::PathSegment::*;
+            match g {
+                MoveTo(p) => pb.move_to(p.x, fit(p.y)),
+                LineTo(p) => pb.line_to(p.x, fit(p.y)),
+                QuadTo(a, p) => pb.quad_to(a.x, fit(a.y), p.x, fit(p.y)),
+                CubicTo(a, b, p) => pb.cubic_to(a.x, fit(a.y), b.x, fit(b.y), p.x, fit(p.y)),
+                Close => pb.close(),
+            }
+        }
+        pb.finish().unwrap_or(path)
     }
 
     fn place(&self, key: FontKey, font: usize, x: f32, y: f32) -> Transform {
@@ -444,6 +504,9 @@ impl FontBook {
         // En un píxel entero las letras salen nítidas y todas a la misma altura.
         let baseline = (line_top + self.baseline(key, line_height)).round();
         let mut big = Vec::new();
+        // El ojo ve más finas las letras oscuras sobre claro: se refuerzan un poco.
+        let dark = (argb >> 16 & 255) * 3 + (argb >> 8 & 255) * 6 + (argb & 255) < 1400;
+        let firm = |c: u8| if dark { FIRM[c as usize] as u32 } else { c as u32 };
         let alpha = argb >> 24;
         if alpha == 0 || text.is_empty() { return (baseline, big) }
         let width = pixmap.width() as i32;
@@ -466,7 +529,7 @@ impl FontBook {
                 let n = (x1 - x0) as usize;
                 for (i, (px, &c)) in data[to * 4..(to + n) * 4].chunks_exact_mut(4).zip(&s.cover[from..from + n]).enumerate() {
                     if c == 0 { continue }
-                    let mut a = div255(alpha * c as u32);
+                    let mut a = div255(alpha * firm(c));
                     if let Some(m) = mask { a = div255(a * m.data()[to + i] as u32) }
                     blend(px, argb, a);
                 }
@@ -525,6 +588,22 @@ mod tests {
             }
         }
         assert!(gaps >= 1, "dot of 'i' is bridged to its stem (missing contour break)");
+    }
+
+    #[test]
+    fn small_letters_sit_on_whole_pixels_and_invisible_ones_do_not_show() {
+        let book = FontBook::new();
+        for size in [12.0, 13.0, 14.0, 16.0, 20.0] {
+            let key = FontKey::new(size, false, false, false);
+            let (f, id) = book.pick(key, 'z');
+            let s = book.stamp(key, f, id, 0).unwrap();
+            let row = |y: i32| (0..s.w).map(|x| s.cover[((y - s.top) * s.w + x) as usize] as u32).max().unwrap_or(0);
+            let rows: Vec<i32> = (s.top..s.top + s.h).filter(|y| row(*y) > 0).collect();
+            assert_eq!(rows.last(), Some(&-1), "se apoya en la línea");
+            assert!(row(rows[0]) > 200, "arriba, una fila entera y no media: {size}");
+        }
+        let key = FontKey::new(16.0, false, false, false);
+        assert_eq!(book.measure(key, "a\u{2060}b\u{200e}\u{fe0f}"), book.measure(key, "ab"));
     }
 
     #[test]

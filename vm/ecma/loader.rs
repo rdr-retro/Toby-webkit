@@ -106,6 +106,7 @@ pub fn define(vm: &mut Vm, found: Vec<Found>) {
         vm.nest -= 1;
         vm.held.truncate(deep);
         let fine = made.unwrap_or(false);
+        super::page::diary_file(&key, fine);
         Arc::make_mut(&mut page(vm).modules.entry(r).or_default().done).insert(key, fine);
     }
 }

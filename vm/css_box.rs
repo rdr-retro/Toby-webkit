@@ -85,6 +85,8 @@ pub(crate) struct Geometry {
     pub inset_pct: [Option<f32>; 4],
     pub opacity: f32,
     pub hidden: bool,
+    /// En la capa de encima: `showModal` o un `popover` abierto.
+    pub top: bool,
     pub overflow_hidden: bool,
     /// Lo que no cabe se ve desplazando la caja por dentro.
     pub scrolls: bool,
@@ -182,7 +184,7 @@ impl Default for Geometry {
             column: false, gap: 0., justify: 0, items: 0, valign: 0,
             fill: None, italic: false, pre: false, position: 0,
             inset: [None; 4], inset_pct: [None; 4], opacity: 1.,
-            hidden: false, overflow_hidden: false, scrolls: false, untouchable: false, pointer: false, max_height: None,
+            hidden: false, top: false, overflow_hidden: false, scrolls: false, untouchable: false, pointer: false, max_height: None,
             flex_grow: 0., flex_shrink: 1., align_self: 0, order: 0,
             z_index: 0, z_set: false, shadow: None, translate: (0., 0.),
             translate_pct: (0., 0.), weight: 0, letter: 0., rotate: 0., scale: (1., 1.), shadows: Vec::new(), insets: Vec::new(), letters: 20., origin: (0.5, 0.5), origin_px: (0., 0.), bare: false, shrinks: false, motion: (None, false), no_pick: false, clipped: [false; 2], wrap: false, min_pct: None, 
@@ -249,6 +251,20 @@ impl Style {
         if el.attr("hidden").is_some() || (t == "dialog" && el.attr("open").is_none()) {
             self.display = Display::None;
             self.display_none = true;
+        }
+        if el.attr("popover").is_some() && t != "dialog" {
+            if el.attr(super::MODAL).is_none() { (self.display, self.display_none) = (Display::None, true) }
+            else {
+                g.position = 3;
+                g.inset = [Some(0.); 4];
+                g.auto_margin = [true; 4];
+                g.shrinks = true;
+                self.padding = [self.size * 0.25; 4];
+                (self.border_styles, self.border_widths) = ([1; 4], [3. * d; 4]);
+                (self.background, self.color) = (Some(0xffff_ffff), 0xff00_0000);
+                (g.overflow_hidden, g.scrolls) = (true, true);
+                if self.display == Display::Inline { self.display = Display::Block }
+            }
         }
         match t {
             "dialog" => {
@@ -393,8 +409,13 @@ impl Style {
             ("height", &mut self.height, &mut g.height_pct),
         ] {
             if let Some(v) = el.attr(attr) {
-                if let Ok(n) = v.parse::<u32>() {
-                    *px = Some(n as f32 * d);
+                // «24», «24px» y «24.5» son lo mismo; en un dibujo valen más medidas.
+                let v = v.trim();
+                let digits = v.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(v.len());
+                let whole = v[..digits].parse::<f32>().ok().filter(|_| !v.ends_with('%'));
+                let own = if t == "svg" && digits < v.len() && !v.ends_with('%') { length(v, self.size / d, self.root, 0., self.viewport).filter(|n| *n >= 0.) } else { whole };
+                if let Some(n) = own {
+                    *px = Some(n * d);
                 } else if let Some(n) = pct(v) {
                     *percent = Some(n);
                     *px = None;
@@ -480,6 +501,38 @@ impl Style {
             "vertical-align" => g.valign = f.valign,
             "box-sizing" => g.border_box = f.border_box,
             "flex" => (g.flex_grow, g.flex_shrink, g.basis, g.basis_pct) = (f.flex_grow, f.flex_shrink, f.basis, f.basis_pct),
+            "flex-grow" => g.flex_grow = f.flex_grow,
+            "flex-shrink" => g.flex_shrink = f.flex_shrink,
+            "flex-basis" => (g.basis, g.basis_pct) = (f.basis, f.basis_pct),
+            "flex-wrap" => g.wrap = f.wrap,
+            "flex-direction" => (g.column, g.reverse) = (f.column, f.reverse),
+            "flex-flow" => (g.column, g.reverse, g.wrap) = (f.column, f.reverse, f.wrap),
+            "order" => g.order = f.order,
+            "align-items" => g.items = f.items,
+            "align-self" => g.align_self = f.align_self,
+            "align-content" => g.align_content = f.align_content,
+            "justify-content" => g.justify = f.justify,
+            "justify-items" => g.justify_items = f.justify_items,
+            "justify-self" => g.justify_self = f.justify_self,
+            "gap" | "grid-gap" => (g.gap, g.row_gap) = (f.gap, f.row_gap),
+            "column-gap" | "grid-column-gap" => g.gap = f.gap,
+            "row-gap" | "grid-row-gap" => g.row_gap = f.row_gap,
+            "z-index" => (g.z_index, g.z_set) = (f.z_index, f.z_set),
+            "top" | "right" | "bottom" | "left" => { let i = match k.rsplit('-').next() { Some("top") => 0, Some("right") => 1, Some("bottom") => 2, _ => 3 }; (g.inset[i], g.inset_pct[i], g.off.inset[i]) = (f.inset[i], f.inset_pct[i], f.off.inset[i]) }
+            "inset" => (g.inset, g.inset_pct, g.off.inset) = (f.inset, f.inset_pct, f.off.inset),
+            "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => { let i = match k.rsplit('-').next() { Some("top") => 0, Some("right") => 1, Some("bottom") => 2, _ => 3 }; (self.margin[i], g.margin_pct[i], g.auto_margin[i]) = (from.margin[i], f.margin_pct[i], f.auto_margin[i]) }
+            "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => { let i = match k.rsplit('-').next() { Some("top") => 0, Some("right") => 1, Some("bottom") => 2, _ => 3 }; (self.padding[i], g.pad_pct[i]) = (from.padding[i], f.pad_pct[i]) }
+            "transform" => (g.translate, g.translate_pct, g.rotate, g.scale) = (f.translate, f.translate_pct, f.rotate, f.scale),
+            "box-shadow" => (g.shadow, g.shadows, g.insets) = (f.shadow, f.shadows.clone(), f.insets.clone()),
+            "text-overflow" => g.dots = f.dots,
+            "object-fit" => g.object_fit = f.object_fit,
+            "aspect-ratio" => g.ratio = f.ratio,
+            "clear" => g.clear = f.clear,
+            "grid-template-columns" => g.columns = f.columns.clone(),
+            "grid-template-rows" => g.rows = f.rows.clone(),
+            "grid-column" => (g.cell[0], g.cell[1]) = (f.cell[0].clone(), f.cell[1].clone()),
+            "grid-row" => (g.cell[2], g.cell[3]) = (f.cell[2].clone(), f.cell[3].clone()),
+            "grid-area" => g.cell = f.cell.clone(),
             _ => {}
         }
         true
@@ -863,7 +916,7 @@ impl Style {
                 let n: Vec<f32> = v.split_whitespace().map_while(|w| w.strip_suffix('%')?.parse().ok()).collect();
                 let at = |i: usize| n.get(i).or(n.get(i % 2)).or(n.first()).copied().unwrap_or(0.);
                 at(0) + at(2) >= 100. || at(1) + at(3) >= 100.
-            }),
+            }) || v.get(..7).is_some_and(|h| h.eq_ignore_ascii_case("circle(")) && v[7..].trim_start().trim_end_matches(')').split_whitespace().next().is_some_and(|r| r.trim_end_matches(|c: char| c == '%' || c.is_ascii_alphabetic()).parse() == Ok(0f32)),
             "pointer-events" => self.layout.untouchable = v == "none",
             "cursor" => self.layout.pointer = v.contains("pointer"),
             "flex-wrap" => self.layout.wrap = v.starts_with("wrap"),

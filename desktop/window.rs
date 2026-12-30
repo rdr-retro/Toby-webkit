@@ -30,6 +30,9 @@ pub enum Event {
     MouseUp(f32, f32),
     /// Positive `dy` scrolls up (wheel away from the user), negative scrolls down.
     MouseWheel(f32, f32),
+    /// Otra aplicación pide abrir una dirección.
+    #[allow(dead_code)]
+    Open(String),
 }
 
 /// Lo que se ha copiado en esta ventana. En X11 se lo da ella a quien lo pida.
@@ -93,6 +96,14 @@ impl Window {
     /// Requests a normal window close (same path as the OS close button).
     pub fn close(&self) {
         self.inner.close();
+    }
+
+    /// Lo que necesita saber un teléfono: si se está escribiendo (teclado en la
+    /// pantalla) y si se puede ir atrás.
+    #[allow(unused_variables)]
+    pub fn tell(&self, typing: bool, back: bool) {
+        #[cfg(target_os = "android")]
+        self.inner.tell(typing, back);
     }
 
     pub fn poll(&mut self) -> Vec<Event> {
@@ -984,7 +995,10 @@ mod imp {
 // ============================================================================
 // Linux / FreeBSD / other Unix (except macOS): X11 via libX11
 // ============================================================================
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(target_os = "android")]
+use crate::phone as imp;
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 mod imp {
     use super::{CursorShape, Event, Key, FALLBACK_CLIP};
     use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};

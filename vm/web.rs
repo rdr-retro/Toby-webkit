@@ -26,11 +26,18 @@ pub(crate) use session::Session;
 use crate::gui::TextRun;
 use std::collections::HashMap;
 
-/// User-Agent de Chrome moderno: escritorio en web, móvil en Asteroid.
-/// Sin esto los sitios sirven HTML clásico/básico a un UA desconocido.
-pub(crate) const UA_DESKTOP: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
-pub(crate) const UA_MOBILE: &str =
-    "Mozilla/5.0 (Linux; Android 14; SM-M115F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36";
+/// Con qué nombre se presenta Toby: el suyo, `TobyNav`, detrás del de Chrome, que
+/// es el que miran los sitios para dar su página moderna y no la antigua. Lo
+/// mismo hacen otros navegadores con motor propio.
+macro_rules! named { ($system:literal, $kind:literal) => { concat!("Mozilla/5.0 (", $system, ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 ", $kind, "Safari/537.36 TobyNav/2.0") } }
+#[cfg(windows)]
+pub(crate) const UA_DESKTOP: &str = named!("Windows NT 10.0; Win64; x64", "");
+#[cfg(target_os = "macos")]
+pub(crate) const UA_DESKTOP: &str = named!("Macintosh; Intel Mac OS X 10_15_7", "");
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) const UA_DESKTOP: &str = named!("X11; Linux x86_64", "");
+/// La forma corta de siempre en los teléfonos: no dice modelo ni versión.
+pub(crate) const UA_MOBILE: &str = named!("Linux; Android 10; K", "Mobile ");
 pub(crate) fn user_agent(viewport: (f32, f32)) -> &'static str {
     if viewport.0 <= 600. { UA_MOBILE } else { UA_DESKTOP }
 }
@@ -825,7 +832,7 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &css_selectors::Sheet
     key.text(&el.tag);
     for r in &matching { key.word(r.id) }
     key.word(1);
-    if el.tag == "dialog" { key.text(el.attr(MODAL).unwrap_or("")) }
+    if el.tag == "dialog" || el.attr("popover").is_some() { key.text(el.attr(MODAL).unwrap_or("")) }
     let own = |key: &mut Twin, e: &Element| for (k, v) in &e.attrs { if !matches!(k.as_str(), "class" | "id" | "href" | "src" | "alt" | "title" | "name" | "value" | "for" | "role" | "tabindex" | "placeholder" | "d" | "transform") && !k.starts_with("data-") && !k.starts_with("aria-") && !k.starts_with('\0') { key.text(k); key.text(v) } };
     own(&mut key, el);
     key.word(el.attr("href").is_some() as u64);
@@ -929,6 +936,12 @@ fn fresh_style(path: &[&Element], parent: &Style, matching: &[&Rule], rules: &cs
     // Una animación que se queda como acaba, ya acabada.
     if let (Some(name), true) = (&style.layout.motion.0, style.layout.motion.1) {
         if let Some(end) = rules.end_of(name) { let end = end.to_vec(); for first in [false, true] { apply_decls(&mut style, &end, density, parent, first) } }
+    }
+    if let Some(n) = el.attr(MODAL).and_then(|n| n.parse::<i32>().ok()) {
+        // Arriba del todo, diga lo que diga su `z-index`.
+        let g = &mut style.layout;
+        (g.top, g.z_index, g.z_set) = (true, i32::MAX - 1000 + n, true);
+        if !matches!(g.position, 2 | 3) { g.position = 2 }
     }
     if let Some(k) = style.layout.line_part { style.layout.line = Some(k * style.size) }
     // Letra pintada con el fondo: el color medio del degradado.
@@ -1131,6 +1144,27 @@ fn shades(el: &Element, out: &mut HashMap<String, u32>) {
     }
     for c in &el.children { if let Node::Element(c) = c { shades(c, out) } }
 }
+/// Lo que un dibujo define para usarlo después: el color de sus degradados y
+/// sus recortes, por su nombre.
+struct Defs<'a> { tones: HashMap<String, u32>, clips: HashMap<&'a str, &'a Element> }
+impl std::ops::Deref for Defs<'_> { type Target = HashMap<String, u32>; fn deref(&self) -> &HashMap<String, u32> { &self.tones } }
+impl<'a> Defs<'a> {
+    fn of(el: &'a Element) -> Defs<'a> {
+        fn find<'a>(e: &'a Element, out: &mut HashMap<&'a str, &'a Element>, depth: usize) {
+            if e.tag.eq_ignore_ascii_case("clippath") { if let Some(id) = e.attr("id") { out.insert(id, e); } }
+            if depth < 24 { for c in &e.children { if let Node::Element(c) = c { find(c, out, depth + 1) } } }
+        }
+        let mut d = Defs { tones: HashMap::new(), clips: HashMap::new() };
+        shades(el, &mut d.tones);
+        find(el, &mut d.clips, 0);
+        d
+    }
+}
+/// Marcas entre las formas de un dibujo, con colores que no se ven: aquí empieza
+/// un recorte con esta forma, y aquí acaba.
+pub(crate) const CLIP: u32 = 1;
+pub(crate) const UNCLIP: u32 = 2;
+
 /// Un dibujo entero, sin página alrededor: su medida, su marco y sus formas.
 pub(crate) fn picture(text: &str) -> Option<((f32, f32), [f32; 4], Shapes)> {
     fn find(e: &Element) -> Option<&Element> { if e.tag == "svg" { return Some(e) } e.children.iter().find_map(|c| if let Node::Element(c) = c { find(c) } else { None }) }
@@ -1143,9 +1177,7 @@ pub(crate) fn picture(text: &str) -> Option<((f32, f32), [f32; 4], Shapes)> {
     let ratio = view[2] / view[3];
     let size = match (side("width"), side("height")) { (Some(w), Some(h)) => (w, h), (Some(w), None) => (w, w / ratio), (None, Some(h)) => (h * ratio, h), _ => (view[2], view[3]) };
     let mut out = Vec::new();
-    let mut tones = HashMap::new();
-    shades(el, &mut tones);
-    paths(el, Ink::new(Some(0xff00_0000), 0xff00_0000, 16.), &tones, &mut out);
+    paths(el, Ink::new(Some(0xff00_0000), 0xff00_0000, 16.), &Defs::of(el), &mut out);
     Some((size, view, out))
 }
 
@@ -1167,14 +1199,15 @@ fn drawing(el: &Element, fill: Option<u32>, text: u32, size: f32) -> std::sync::
     sum(el, &mut key);
     let key = key.done();
     if let Some(s) = DRAWN_ONCE.with_borrow(|d| d.get(&key).cloned()) { return s }
-    let (mut tones, mut out) = (HashMap::new(), Vec::new());
-    shades(el, &mut tones);
-    paths(el, Ink::new(fill, text, size), &tones, &mut out);
+    let mut out = Vec::new();
+    paths(el, Ink::new(fill, text, size), &Defs::of(el), &mut out);
     let out = std::sync::Arc::new(out);
     DRAWN_ONCE.with_borrow_mut(|d| { if d.len() > 1500 { d.clear() } d.insert(key, out.clone()); });
     out
 }
 
+/// Si un dibujo lleva textos.
+fn lettering(el: &Element, depth: usize) -> bool { depth < 24 && el.children.iter().any(|c| matches!(c, Node::Element(c) if c.tag == "text" || lettering(c, depth + 1))) }
 /// Un dibujo con lo que las hojas de estilo dicen de sus partes, escrito en
 /// ellas; nada si no dicen nada.
 fn dress<'a>(el: &'a Element, path: &mut Vec<&'a Element>, vars: &Vars, rules: &css_selectors::Sheet, depth: usize) -> Option<Element> {
@@ -1184,13 +1217,15 @@ fn dress<'a>(el: &'a Element, path: &mut Vec<&'a Element>, vars: &Vars, rules: &
         let Node::Element(c) = c else { continue };
         path.push(c);
         let mut own = String::new();
-        // La última escrita manda, y lo escrito en el elemento, más.
-        for r in rules.inked(path).iter().rev() { for (k, v, _) in r.declarations.iter().rev() {
-            if matches!(k.as_str(), "fill" | "stroke" | "stroke-width" | "opacity" | "display" | "fill-opacity" | "stroke-opacity" | "text-anchor" | "font-size" | "font-weight" | "font") {
+        // La última escrita manda, y lo escrito en el elemento, más. A un texto
+        // le importan todas las reglas; al resto, solo las que hablan de dibujos.
+        let found = if matches!(c.tag.as_str(), "text" | "tspan") { rules.matching(path) } else { rules.inked(path) };
+        for first in [true, false] { for r in found.iter().rev() { for (k, v, must) in r.declarations.iter().rev() {
+            if *must == first && matches!(k.as_str(), "fill" | "stroke" | "stroke-width" | "opacity" | "display" | "fill-opacity" | "stroke-opacity" | "text-anchor" | "font-size" | "font-weight" | "font" | "clip-path") {
                 let v = if v.contains("var(") { resolve_with(v, &|n| vars.get(n).map(String::as_str)) } else { v.clone() };
                 if !v.trim().is_empty() { own += &format!("{k}:{};", v.trim()) }
             }
-        } }
+        } } }
         let inner = dress(c, path, vars, rules, depth + 1);
         path.pop();
         if own.is_empty() && inner.is_none() { continue }
@@ -1206,7 +1241,61 @@ fn dress<'a>(el: &'a Element, path: &mut Vec<&'a Element>, vars: &Vars, rules: &
 }
 
 /// Formas de un SVG, cada una con su color. Un trazo sale como polígonos.
-fn paths(el: &Element, mut ink: Ink, tones: &HashMap<String, u32>, out: &mut Shapes) {
+fn paths(el: &Element, ink: Ink, tones: &Defs, out: &mut Shapes) {
+    let style = el.attr("style").unwrap_or("");
+    let clip = style.split(';').filter_map(|p| p.split_once(':')).find(|p| p.0.trim().eq_ignore_ascii_case("clip-path")).map(|p| p.1).or_else(|| el.attr("clip-path"));
+    let clip = clip.and_then(|v| v.trim().strip_prefix("url(")).and_then(|v| v.split(')').next()).and_then(|v| tones.clips.get(v.trim_matches(['"', '\'', ' ']).trim_start_matches('#')));
+    let Some(clip) = clip else { return figure(el, ink, tones, out) };
+    // La forma del recorte se mide como el elemento que recorta.
+    let m = [el, clip].iter().filter_map(|e| e.attr("transform")).fold(ink.m, |m, t| transform_of(t, m));
+    let mut shape = Vec::new();
+    // Uno que se recortara a sí mismo no acabaría nunca.
+    let bare = Defs { tones: HashMap::new(), clips: HashMap::new() };
+    for c in &clip.children { if let Node::Element(c) = c { figure(c, Ink { m, ..Ink::new(Some(0xff00_0000), 0xff00_0000, ink.size) }, &bare, &mut shape) } }
+    out.push((CLIP, shape.into_iter().flat_map(|s| s.1).collect()));
+    figure(el, ink, tones, out);
+    out.push((UNCLIP, vec![]));
+}
+/// Una caja de HTML dentro de un dibujo: de momento, solo su fondo.
+fn foreign(el: &Element, (x, y, w, h): (f32, f32, f32, f32), see: &dyn Fn(u32) -> u32, depth: usize, out: &mut Shapes) {
+    for c in &el.children {
+        let Node::Element(c) = c else { continue };
+        let mut s = Style::default();
+        apply_decls(&mut s, &parse_decls(c.attr("style").unwrap_or("")), 1., &Style::default(), false);
+        if s.display_none { continue }
+        let part = |px: Option<f32>, pct: Option<f32>, all: f32| px.or(pct.map(|p| all * p / 100.));
+        let (bw, bh) = (part(s.width, s.layout.width_pct, w).unwrap_or(w), part(s.height, s.layout.height_pct, h).unwrap_or(0.));
+        let area = vec![(x, y), (x + bw, y), (x + bw, y + bh), (x, y + bh)];
+        if bw <= 0. || bh <= 0. { if depth < 8 { foreign(c, (x, y, bw, h), see, depth + 1, out) } continue }
+        if let Some(b) = s.background.filter(|b| b >> 24 != 0) { out.push((see(b), vec![area.clone()])) }
+        for p in s.layout.bg.images.iter().rev() {
+            let css_paint::Picture::Shade(p) = p else { continue };
+            let css_paint::Way::Fan(from, (px, py)) = p.way else { out.push((see(p.middle()), vec![area.clone()])); continue };
+            // En abanico: gajos finos, cada uno de su color, recortados a la caja.
+            let (cx, cy, far) = (x + px.0 + bw * px.1 / 100., y + py.0 + bh * py.1 / 100., bw.hypot(bh) * 1.1);
+            let list = p.along(360.);
+            let tone = |t: f32| {
+                let i = list.iter().position(|g| g.0 > t).unwrap_or(list.len());
+                if i == 0 { return list[0].1 }
+                if i == list.len() { return list[i - 1].1 }
+                let (a, b) = (list[i - 1], list[i]);
+                let k = (t - a.0) / (b.0 - a.0).max(1e-6);
+                [24, 16, 8, 0].iter().fold(0, |c, s| { let v = |c: u32| (c >> s & 255) as f32; c | ((v(a.1) + (v(b.1) - v(a.1)) * k).round() as u32) << s })
+            };
+            out.push((CLIP, vec![area.clone()]));
+            out.push((see(p.middle()), vec![area.clone()]));
+            const PARTS: usize = 120;
+            for i in 0..PARTS {
+                let at = |t: f32| { let (s, c) = (from + t * 360. / PARTS as f32).to_radians().sin_cos(); (cx + far * s, cy - far * c) };
+                // Se pisan un poco para que no se vea la junta.
+                out.push((see(tone((i as f32 + 0.5) / PARTS as f32)), vec![vec![(cx, cy), at(i as f32), at((i as f32 + 4.).min(PARTS as f32 + 0.3))]]));
+            }
+            out.push((UNCLIP, vec![]));
+        }
+        if depth < 8 { foreign(c, (x, y, bw, bh), see, depth + 1, out) }
+    }
+}
+fn figure(el: &Element, mut ink: Ink, tones: &Defs, out: &mut Shapes) {
     if out.len() > 20_000 || matches!(el.tag.as_str(), "defs" | "clippath" | "mask" | "symbol" | "lineargradient" | "radialgradient" | "pattern" | "marker" | "clipPath" | "linearGradient" | "radialGradient") { return }
     let style = el.attr("style").unwrap_or("");
     let get = |k: &str| style.split(';').filter_map(|p| p.split_once(':')).find(|p| p.0.trim().eq_ignore_ascii_case(k)).map(|p| p.1.trim()).or_else(|| el.attr(k).map(str::trim));
@@ -1224,6 +1313,12 @@ fn paths(el: &Element, mut ink: Ink, tones: &HashMap<String, u32>, out: &mut Sha
     let see = |c: u32, k: f32| c & 0xff_ffff | (((c >> 24) as f32 * ink.alpha * k).round() as u32) << 24;
     let n = |k: &str| el.attr(k).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.);
     let round = |cx: f32, cy: f32, rx: f32, ry: f32| -> Vec<(f32, f32)> { (0..48).map(|i| { let a = i as f32 * std::f32::consts::TAU / 48.; (cx + rx * a.cos(), cy + ry * a.sin()) }).collect() };
+    if el.tag.eq_ignore_ascii_case("foreignobject") {
+        foreign(el, (n("x"), n("y"), n("width"), n("height")), &|c| see(c, 1.), 0, out);
+        let m = ink.m;
+        for s in &mut out[first..] { for p in s.1.iter_mut().flatten() { *p = (m[0] * p.0 + m[2] * p.1 + m[4], m[1] * p.0 + m[3] * p.1 + m[5]) } }
+        return;
+    }
     // Cada forma y si se cierra al trazarla.
     let (shape, closed) = match el.tag.as_str() {
         "path" => { let d = el.attr("d").unwrap_or(""); (svg::polygons(d), d.contains(['z', 'Z'])) }
@@ -1786,7 +1881,7 @@ fn render_fresh<'a>(
                     std::sync::Arc::new(s)
                 })
             } else { None };
-            let dressed = if el.tag == "svg" && rules.inks() { dress(el, path, &style.vars, rules, 0) } else { None };
+            let dressed = if el.tag == "svg" && (rules.inks() || lettering(el, 0)) { dress(el, path, &style.vars, rules, 0) } else { None };
             let mut made = Visual::element(
                 dressed.as_ref().unwrap_or(el),
                 path.len() - 1 - builder.boxless,
@@ -2019,7 +2114,7 @@ fn prefetch_css(root: &Node, base: &str) {
     });
     STYLE_CACHE.with_borrow_mut(|c| c.extend(done.into_inner().unwrap()));
 }
-const MOST_SHEETS: usize = 80;
+const MOST_SHEETS: usize = 500;
 
 fn collect_css(
     root: &Node,
@@ -5054,6 +5149,12 @@ mod tests {
     }
 
     #[test]
+    fn toby_says_its_own_name() {
+        for ua in [UA_DESKTOP, UA_MOBILE] { assert!(ua.starts_with("Mozilla/5.0 (") && ua.contains(" Chrome/143.0.0.0 ") && ua.ends_with("Safari/537.36 TobyNav/2.0"), "{ua}") }
+        assert!(UA_MOBILE.contains("Mobile Safari") && !UA_MOBILE.contains("SM-"), "sin teléfonos inventados");
+    }
+
+    #[test]
     fn a_drawing_shows_its_words() {
         let page = render_html("<style>.r{text-anchor:end}</style><svg width=200 height=50 font-size=10 fill-opacity=.5><text x=50 y=20 fill=#ff0000>12<tspan fill=#0000ff dx=5>3</tspan></text><g class=r><text x=100 dy='1em' fill=#00ff00>777</text></g></svg>", "", 800, 1.);
         let list = page.visuals.iter().find_map(|v| match &**v { Visual::Box { tag, polygons, .. } if tag == "svg" => Some(polygons.clone()), _ => None }).unwrap();
@@ -5061,6 +5162,14 @@ mod tests {
         let (red, blue, green) = (span(0x80ff0000), span(0x800000ff), span(0x8000ff00));
         assert!((50. ..52.).contains(&red.0) && (4.5..8.).contains(&(blue.0 - red.1)), "{red:?} {blue:?}");
         assert!((98. ..100.5).contains(&green.1) && green.0 > 80. && (green.2 - 10.).abs() < 0.6, "acaba en su punto: {green:?}");
+    }
+
+    #[test]
+    fn style_sheets_size_the_words_of_a_drawing() {
+        let page = render_html("<html><style>:root{--m:.75rem}.a{font-size:var(--m)!important}text{font-size:40px}</style><svg width=300 height=50><g><text class=a y=20 fill=#ff0000>MMMM</text></g></svg>", "", 800, 1.);
+        let list = page.visuals.iter().find_map(|v| match &**v { Visual::Box { tag, polygons, .. } if tag == "svg" => Some(polygons.clone()), _ => None }).unwrap();
+        let far = list.iter().flat_map(|p| p.1.iter().flatten()).fold(0f32, |r, p| r.max(p.0));
+        assert!((20. ..60.).contains(&far), "a 12 px, no a 40: {far}");
     }
 
     #[test]

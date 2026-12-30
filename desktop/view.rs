@@ -707,6 +707,15 @@ impl View {
         }
     }
 
+    /// Se olvida de lo que no se puede pintar y se queda en blanco.
+    pub fn give_up(&mut self) {
+        self.view = None;
+        self.frags.clear();
+        self.root = 0;
+        self.pick = None;
+        (self.layout_dirty, self.paint_dirty) = (true, true);
+    }
+
     pub fn render_page(&mut self) -> Canvas {
         if self.fields_page == self.page_id || !self.loading {
             if let Some(view) = &mut self.view { view.tree.sync(&self.fields); }

@@ -1,19 +1,70 @@
 <!doctype html>
 <html lang="es">
 <head>
-  <meta charset="utf-8">
-  <title>Toby nav</title>
-  <style>
-    body { background: #f5f8fc; color: #233750; }
-    h1 { color: #173d79; font-size: 22px; }
-    a { color: #1558ac; }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nueva pestaña</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f9f9fb;color:#15141a;font-family:Roboto,sans-serif;font-size:15px}
+main{max-width:920px;margin:0 auto;padding:72px 24px 40px}
+.marca{display:flex;align-items:center;justify-content:center;gap:22px;margin-bottom:44px}
+.marca img{display:block;width:96px;height:96px}
+.marca b{font-size:52px;line-height:1;font-weight:700;letter-spacing:-1px}
+form{display:flex;align-items:center;height:56px;max-width:720px;margin:0 auto 52px;padding:0 6px 0 20px;background:#fff;border:1px solid #e3e3ea;border-radius:16px;box-shadow:0 2px 10px rgba(58,57,68,.16)}
+form:focus-within{border-color:#e07b1f;box-shadow:0 0 0 3px rgba(224,123,31,.25)}
+form svg{flex:none}
+input{flex:1;min-width:0;height:44px;margin:0 8px;padding:0 6px;border:0;outline:0;background:none;color:inherit;font:inherit;font-size:17px}
+button{width:44px;height:44px;border:0;border-radius:12px;background:#e07b1f;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0}
+button:hover{background:#c9660f}
+nav{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:22px 8px}
+nav a{display:block;padding:8px 2px;border-radius:12px;color:inherit;text-decoration:none;text-align:center}
+nav a:hover{background:#ececf1}
+nav i{display:flex;align-items:center;justify-content:center;width:64px;height:64px;margin:0 auto 8px;border-radius:16px;background:#fff;box-shadow:0 2px 8px rgba(58,57,68,.16);font-style:normal}
+nav u{display:flex;align-items:center;justify-content:center;width:40px;height:40px;border-radius:12px;color:#fff;font-size:20px;font-weight:700;text-decoration:none}
+nav span{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:13px}
+/* Teléfono de pie: todo en una columna y con sitio para el dedo. */
+@media (max-width:700px){
+main{padding:48px 20px 40px}
+.marca{flex-direction:column;gap:12px;margin-bottom:28px}
+.marca img{width:104px;height:104px}
+.marca b{font-size:30px;letter-spacing:-.5px}
+form{height:56px;margin-bottom:32px;padding:0 6px 0 18px;border-radius:28px}
+input{height:48px}
+button{width:44px;height:44px;border-radius:22px}
+nav{grid-template-columns:repeat(4,minmax(0,1fr));gap:12px 4px}
+nav a{padding:8px 4px;border-radius:16px}
+nav i{width:60px;height:60px;border-radius:20px}
+nav span{font-size:12px}
+}
+@media (max-width:330px){
+main{padding:32px 12px}
+nav{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+/* Teléfono tumbado: poca altura, así que el nombre va al lado y más pequeño. */
+@media (max-height:520px) and (min-width:560px){
+main{padding:20px 24px}
+.marca{flex-direction:row;gap:14px;margin-bottom:18px}
+.marca img{width:52px;height:52px}
+.marca b{font-size:28px}
+form{height:48px;margin-bottom:18px}
+input{height:40px}
+button{width:36px;height:36px}
+nav{grid-template-columns:repeat(8,minmax(0,1fr));gap:8px 4px}
+nav i{width:48px;height:48px;border-radius:16px}
+nav u{width:32px;height:32px;border-radius:10px;font-size:16px}
+}
+</style>
 </head>
 <body>
-  <h1>Toby nav</h1>
-  <p>Motor integrado · ASTEROID Rust</p>
-  <p><a href="https://es.wikipedia.org/">Wikipedia</a></p>
-  <p><a href="https://www.rust-lang.org/es/">Rust en español</a></p>
-  <p><a href="https://example.org/">Página de ejemplo</a></p>
+<main>
+<div class="marca"><img src="{{toby}}" alt=""><b>Toby nav</b></div>
+<form action="https://html.duckduckgo.com/html/">
+<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="#5b5b66" stroke-width="2" stroke-linecap="round"><circle cx="8.5" cy="8.5" r="6"/><path d="M13 13l4.5 4.5"/></svg>
+<input name="q" type="search" placeholder="Buscar en la web" aria-label="Buscar en la web" autocomplete="off">
+<button aria-label="Buscar"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 10h13M11 4.5l5.5 5.5-5.5 5.5"/></svg></button>
+</form>
+<nav aria-label="Accesos directos">{{accesos}}</nav>
+</main>
 </body>
 </html>

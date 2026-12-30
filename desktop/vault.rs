@@ -264,7 +264,14 @@ mod keys {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+/// La guarda la aplicación, cifrada con el almacén de claves del teléfono.
+#[cfg(target_os = "android")]
+mod keys {
+    pub fn read() -> Result<Option<Vec<u8>>, String> { crate::phone::key().map(Some).ok_or_else(|| "el teléfono no ha dado su clave".into()) }
+    pub fn write(_: &[u8]) -> Result<(), String> { Err("la clave la pone el teléfono".into()) }
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 mod keys {
     //! Secret Service por D-Bus: lo justo para guardar una clave y volver a leerla.
     use std::io::{Read, Write};
