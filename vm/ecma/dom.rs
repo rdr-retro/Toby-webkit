@@ -43,6 +43,11 @@ pub struct Dom {
     pub nodes: Vec<Nodo>,
     /// Sube con cada cambio.
     pub version: u64,
+    /// La versión en que cambió cada documento, y la de lo que afecta a todos.
+    pub edited: HashMap<N, u64>,
+    pub edited_all: u64,
+    /// Veces que ha cambiado un lienzo: no mueve nada, pero hay que verlo.
+    pub painted: u64,
     names: HashMap<String, Rc<str>>,
     /// Alguien observa los cambios.
     pub watched: bool,
@@ -63,6 +68,12 @@ fn svg_name(low: &str) -> &str {
 }
 
 impl Dom {
+    /// Apunta un cambio en el documento de `i`.
+    fn edit(&mut self, i: N) { self.version += 1; let doc = if self.n(i).kind == DOCUMENT { i } else { self.n(i).doc }; self.edited.insert(doc, self.version); }
+    /// Uno que puede notar cualquiera.
+    pub fn edit_all(&mut self) { self.version += 1; self.edited_all = self.version }
+    /// Cuándo cambió por última vez un documento.
+    pub fn state(&self, doc: N) -> u64 { self.edited.get(&doc).copied().unwrap_or(0).max(self.edited_all).max(1) }
     pub fn atom(&mut self, s: &str) -> Rc<str> { if let Some(a) = self.names.get(s) { return a.clone() } let a: Rc<str> = Rc::from(s); self.names.insert(s.to_owned(), a.clone()); a }
     pub fn add(&mut self, kind: u8, name: &str, doc: N) -> N {
         let name = self.atom(name);
@@ -77,7 +88,7 @@ impl Dom {
     pub fn set_attr(&mut self, i: N, k: &str, v: &str) {
         let k = self.atom(k);
         let v: Rc<str> = if v.len() < 40 { self.atom(v) } else { Rc::from(v) };
-        self.version += 1;
+        self.edit(i);
         let svg = self.n(i).svg;
         let old = match self.m(i).attrs.iter_mut().find(|a| a.0 == k || svg && a.0.eq_ignore_ascii_case(&k)) { Some(a) => Some(std::mem::replace(&mut a.1, v)), None => { self.m(i).attrs.push((k.clone(), v)); None } };
         if self.watched { self.changes.push(Change { kind: 0, on: i, added: vec![], gone: vec![], prev: None, next: None, name: k, old: old.map(|o| Str::new(&o)) }) }
@@ -85,12 +96,12 @@ impl Dom {
     pub fn drop_attr(&mut self, i: N, k: &str) {
         let Some(p) = self.n(i).attrs.iter().position(|a| &*a.0 == k || self.n(i).svg && a.0.eq_ignore_ascii_case(k)) else { return };
         let (name, old) = self.m(i).attrs.remove(p);
-        self.version += 1;
+        self.edit(i);
         if self.watched { self.changes.push(Change { kind: 0, on: i, added: vec![], gone: vec![], prev: None, next: None, name, old: Some(Str::new(&old)) }) }
     }
     pub fn set_text(&mut self, i: N, s: Str) {
         let old = std::mem::replace(&mut self.m(i).text, s);
-        self.version += 1;
+        self.edit(i);
         if self.watched { let name = self.atom(""); self.changes.push(Change { kind: 1, on: i, added: vec![], gone: vec![], prev: None, next: None, name, old: Some(old) }) }
     }
     pub fn place(&self, i: N) -> Option<(N, usize)> { let up = self.n(i).up?; self.n(up).kids.iter().position(|k| *k == i).map(|p| (up, p)) }
@@ -98,7 +109,7 @@ impl Dom {
         let Some((up, p)) = self.place(i) else { self.m(i).up = None; return };
         self.m(up).kids.remove(p);
         self.m(i).up = None;
-        self.version += 1;
+        self.edit(up);
         if self.watched { let k = &self.n(up).kids; let (prev, next) = (p.checked_sub(1).and_then(|p| k.get(p).copied()), k.get(p).copied()); let name = self.atom(""); self.changes.push(Change { kind: 2, on: up, added: vec![], gone: vec![i], prev, next, name, old: None }) }
     }
     /// Mete `new` en `up` antes de `before`; un fragmento entra con sus hijos.
@@ -110,7 +121,7 @@ impl Dom {
         for i in &list { self.m(*i).up = Some(up); if self.n(*i).doc != doc { self.adopt(*i, doc) } }
         let prev = at.checked_sub(1).map(|p| self.n(up).kids[p]);
         self.m(up).kids.splice(at..at, list.iter().copied());
-        self.version += 1;
+        self.edit(up);
         if self.watched { let name = self.atom(""); self.changes.push(Change { kind: 2, on: up, added: list, gone: vec![], prev, next: before, name, old: None }) }
     }
     fn adopt(&mut self, i: N, doc: N) { let mut w = vec![i]; while let Some(i) = w.pop() { self.m(i).doc = doc; w.extend(self.n(i).kids.iter().copied()) } }
@@ -118,7 +129,7 @@ impl Dom {
         let old = std::mem::take(&mut self.m(i).kids);
         if old.is_empty() { return }
         for k in &old { self.m(*k).up = None }
-        self.version += 1;
+        self.edit(i);
         if self.watched { let name = self.atom(""); self.changes.push(Change { kind: 2, on: i, added: vec![], gone: old, prev: None, next: None, name, old: None }) }
     }
     pub fn root(&self, mut i: N) -> N { while let Some(u) = self.n(i).up { i = u } i }
@@ -206,7 +217,7 @@ impl Dom {
         self.m(html).kids = vec![head, body];
         self.m(head).up = Some(html);
         self.m(body).up = Some(html);
-        self.version += 1;
+        self.edit(doc);
         doc
     }
     pub fn fragment(&mut self, html: &str, doc: N, around: &str, svg: bool) -> Vec<N> {
@@ -609,7 +620,7 @@ pub fn install(vm: &mut Vm, h: Id) {
         Ok(vm.array(out))
     });
     on!(h, "kids", 2, |vm, c| { let v = c.a(vm, 0); let i = need(vm, &v)?; let all = c.a(vm, 1).truth(); let d = dom(vm); let l = d.n(i).kids.iter().copied().filter(|k| all || d.n(*k).kind == ELEMENT).collect(); Ok(wraps(vm, l)) });
-    on!(h, "inner", 2, |vm, c| { let v = c.a(vm, 0); let i = need(vm, &v)?; if c.n > 1 { let d = c.a(vm, 1); let d = node(vm, &d); dom(vm).m(i).inner = d; dom(vm).version += 1; return Ok(Undef) } let n = dom(vm).n(i).inner; Ok(wrap_opt(vm, n)) });
+    on!(h, "inner", 2, |vm, c| { let v = c.a(vm, 0); let i = need(vm, &v)?; if c.n > 1 { let d = c.a(vm, 1); let d = node(vm, &d); dom(vm).m(i).inner = d; dom(vm).edit_all(); return Ok(Undef) } let n = dom(vm).n(i).inner; Ok(wrap_opt(vm, n)) });
     on!(h, "spent", 2, |vm, c| { let v = c.a(vm, 0); let i = need(vm, &v)?; let old = dom(vm).n(i).spent; if c.n > 1 { let b = c.a(vm, 1).truth(); dom(vm).m(i).spent = b } Ok(Bool(old)) });
     on!(h, "byClass", 2, |vm, c| { let v = c.a(vm, 0); let top = need(vm, &v)?; let s = vm.text(&c.a(vm, 1))?; let want: Vec<&str> = s.split_ascii_whitespace().collect(); let d = dom(vm); let mut out = vec![]; if !want.is_empty() { let mut at = d.after(top, top); while let Some(i) = at { if let Some(a) = d.attr(i, "class") { if want.iter().all(|w| a.split_ascii_whitespace().any(|x| x == *w)) { out.push(i) } } at = d.after(i, top) } } Ok(wraps(vm, out)) });
     on!(h, "byTag", 2, |vm, c| { let v = c.a(vm, 0); let top = need(vm, &v)?; let s = vm.text(&c.a(vm, 1))?; let low = s.to_ascii_lowercase(); let d = dom(vm); let mut out = vec![]; let mut at = d.after(top, top); while let Some(i) = at { let n = d.n(i); if n.kind == ELEMENT && (s == "*" || *n.name == *low || *n.name == *s) { out.push(i) } at = d.after(i, top) } Ok(wraps(vm, out)) });
@@ -714,7 +725,7 @@ fn methods(vm: &mut Vm, [nodep, elem, docp, frag, chars]: [Id; 5]) {
     get!(elem, "namespaceURI", |vm, i| Ok(js(if dom(vm).n(i).svg { "http://www.w3.org/2000/svg" } else { "http://www.w3.org/1999/xhtml" })));
     get!(elem, "id", |vm, i| Ok(js(dom(vm).attr(i, "id").unwrap_or(""))), |vm, i, v| { let s = vm.text(&v)?; dom(vm).set_attr(i, "id", &s); Ok(()) });
     get!(elem, "className", |vm, i| Ok(js(dom(vm).attr(i, "class").unwrap_or(""))), |vm, i, v| { let s = vm.text(&v)?; dom(vm).set_attr(i, "class", &s); Ok(()) });
-    get!(elem, "typed_", |vm, i| Ok(dom(vm).n(i).typed.clone().map_or(Null, |s| js(&s))), |vm, i, v| { let t = if let Null = v { None } else { Some(Rc::from(vm.text(&v)?.as_str())) }; let d = dom(vm); if d.n(i).typed != t { d.m(i).typed = t; d.version += 1 } Ok(()) });
+    get!(elem, "typed_", |vm, i| Ok(dom(vm).n(i).typed.clone().map_or(Null, |s| js(&s))), |vm, i, v| { let t = if let Null = v { None } else { Some(Rc::from(vm.text(&v)?.as_str())) }; let d = dom(vm); if d.n(i).typed != t { d.m(i).typed = t; d.edit(i) } Ok(()) });
     fn name(vm: &mut Vm, i: N, v: &Val) -> Res<String> { let s = vm.text(v)?; Ok(if dom(vm).n(i).svg { s } else { s.to_ascii_lowercase() }) }
     on!(elem, "getAttribute", 1, |vm, i, c| { let k = name(vm, i, &c.a(vm, 0))?; Ok(dom(vm).attr(i, &k).map_or(Null, js)) });
     on!(elem, "hasAttribute", 1, |vm, i, c| { let k = name(vm, i, &c.a(vm, 0))?; Ok(Bool(dom(vm).attr(i, &k).is_some())) });

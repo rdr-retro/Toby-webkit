@@ -3696,7 +3696,7 @@ impl Drop for OpenPage {
 pub(crate) fn open_live(html: String, base: String, viewport: (f32, f32)) -> Option<(Page, Option<OpenPage>)> {
     let (post, inbox) = std::sync::mpsc::channel();
     let (tx, updates) = std::sync::mpsc::channel();
-    let live = live::Live { inbox, post: post.clone(), updates: tx.clone(), show: Box::new(|_, _, _, _, _, _| empty_page("")) };
+    let live = live::Live { inbox, post: post.clone(), updates: tx.clone(), show: Box::new(|_, _, _, _, _, _, _| empty_page("")) };
     std::thread::Builder::new().name("toby-pagina".into()).stack_size(8 << 20).spawn(move || {
         let page = render_with(&html, &base, 1., true, viewport, Some(live));
         // Sin scripts no hay sesión: la página llega entera de una vez.
@@ -3726,11 +3726,10 @@ fn render_with(
     let live = live.map(|mut l| {
         let base = base.to_owned();
         let (first, asked) = ((density, viewport), 1.);
-        l.show = Box::new(move |root, title, scripts, log, size, frames| {
-            let (density, viewport) = size.map_or(first, |s| fit(root, asked, s));
-            STYLE_KEEP.set(true);
-            let mut root = root.clone();
-            let mut page = draw_tree(&mut root, title.to_owned(), scripts, quirks, true, &base, density, viewport);
+        l.show = Box::new(move |root, state, title, scripts, log, size, frames| {
+            let (density, viewport) = size.map_or(first, |s| if s.0 <= 600. { fit(&root(), asked, s) } else { (asked, s) });
+            let mut page = (*drawn("", state, root, &base, quirks, density, viewport)).clone();
+            (page.title, page.scripts) = (title.to_owned(), scripts);
             put_frames(&mut page, frames, density);
             page.script_log = log;
             page
@@ -3780,18 +3779,37 @@ fn quirky(html: &str) -> bool {
 
 thread_local! { static FRAME_SHEETS: std::cell::RefCell<HashMap<String, (u64, css_selectors::Sheet)>> = Default::default(); }
 
+thread_local! {
+    /// Lo último dibujado de cada documento, y para qué versión suya vale.
+    static DRAWINGS: std::cell::RefCell<HashMap<String, (u64, [u32; 3], std::rc::Rc<Page>)>> = Default::default();
+}
+/// Un documento con sus estilos puestos. Si no ha cambiado, el de antes.
+/// `host`: el `<iframe>` que lo tiene; vacío, la página.
+fn drawn(host: &str, state: u64, tree: impl FnOnce() -> Node, base: &str, quirks: bool, density: f32, size: (f32, f32)) -> std::rc::Rc<Page> {
+    let how = [density.to_bits(), size.0.to_bits(), size.1.to_bits()];
+    if let Some(p) = DRAWINGS.with_borrow(|d| d.get(host).filter(|d| d.0 == state && d.1 == how).map(|d| d.2.clone())) { return p }
+    STYLE_KEEP.set(true);
+    let main = if host.is_empty() { None } else { let m = STYLE_SHEET.take(); STYLE_SHEET.set(FRAME_SHEETS.with_borrow_mut(|s| s.remove(host))); m };
+    let page = std::rc::Rc::new(draw_tree(&mut tree(), String::new(), (0, 0), quirks, true, base, density, size));
+    if !host.is_empty() {
+        if let Some(s) = STYLE_SHEET.take() { FRAME_SHEETS.with_borrow_mut(|m| m.insert(host.to_owned(), s)); }
+        STYLE_SHEET.set(main);
+    }
+    DRAWINGS.with_borrow_mut(|d| { if d.len() > 80 { d.clear() } d.insert(host.to_owned(), (state, how, page.clone())); });
+    page
+}
+/// Para saber dónde cae cada cosa sin enseñar nada.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn measure<T>(host: &str, state: u64, tree: Node, base: &str, quirks: bool, size: (f32, f32), f: impl FnOnce(&Page) -> T) -> T { f(&drawn(host, state, || tree, base, quirks, 1., size)) }
+
 /// Dibuja cada marco con sus estilos y su medida y lo mete en la caja de su
 /// `<iframe>`, como si fuera contenido suyo que se desplaza por dentro.
 fn put_frames(page: &mut Page, frames: Vec<live::FrameView>, density: f32) {
     if frames.is_empty() { return }
-    let main = STYLE_SHEET.take();
     for f in frames {
         let Some(at) = page.visuals.iter().position(|v| matches!(v, Visual::Box { tag, handle, style, .. } if tag == "iframe" && *handle == f.handle && !style.layout.hidden && !style.display_none)) else { continue };
-        STYLE_SHEET.set(FRAME_SHEETS.with_borrow_mut(|s| s.remove(&f.handle)));
-        let mut tree = f.tree;
         let size = (f.size.0 / density, f.size.1 / density);
-        let inner = draw_tree(&mut tree, String::new(), (0, 0), f.quirks, true, &f.base, density, size);
-        if let Some(s) = STYLE_SHEET.take() { FRAME_SHEETS.with_borrow_mut(|m| m.insert(f.handle.clone(), s)); }
+        let inner = (*drawn(&f.handle, f.state, || f.tree, &f.base, f.quirks, density, size)).clone();
         let (forms, controls) = (page.sending.len(), page.controls.len());
         let Visual::Box { depth, style, .. } = &mut page.visuals[at] else { continue };
         let deep = *depth + 1;
@@ -3825,7 +3843,6 @@ fn put_frames(page: &mut Page, frames: Vec<live::FrameView>, density: f32) {
         }).collect();
         page.visuals.splice(at + 1..at + 1, list);
     }
-    STYLE_SHEET.set(main);
 }
 
 thread_local! { static FACES: std::cell::RefCell<Vec<(u64, Vec<FontFace>)>> = const { std::cell::RefCell::new(Vec::new()) }; }

@@ -36,7 +36,8 @@ pub enum Act {
     /// Atrás o adelante dentro de la misma página.
     Travel(i32),
     /// Dónde ha quedado cada elemento: izquierda, arriba, ancho y alto.
-    Layout(Vec<(String, [f32; 4])>),
+    /// La ventana ha colocado la página. Lo que se ha desplazado por dentro.
+    Layout(Vec<(String, f32)>),
     /// Imágenes que ya han llegado, con su medida.
     Images(Vec<(String, u32, u32)>),
 }
@@ -75,9 +76,9 @@ pub struct Update {
 }
 
 /// Documento de un `<iframe>`, para dibujarlo dentro de su caja.
-pub struct FrameView { pub handle: String, pub tree: Tree, pub base: String, pub size: (f32, f32), pub quirks: bool, pub still: bool }
+pub struct FrameView { pub handle: String, pub state: u64, pub tree: Tree, pub base: String, pub size: (f32, f32), pub quirks: bool, pub still: bool }
 
-pub type Show = Box<dyn FnMut(&Tree, &str, (usize, usize), Vec<String>, Option<(f32, f32)>, Vec<FrameView>) -> crate::web::Page + Send>;
+pub type Show = Box<dyn FnMut(&dyn Fn() -> Tree, u64, &str, (usize, usize), Vec<String>, Option<(f32, f32)>, Vec<FrameView>) -> crate::web::Page + Send>;
 
 pub struct Live { pub inbox: Receiver<Msg>, pub post: Sender<Msg>, pub updates: Sender<Update>, pub show: Show }
 
@@ -99,6 +100,11 @@ struct World {
     dead: bool,
     /// Es un `Worker`: quién lo ha creado.
     owner: Option<u16>,
+    /// Dónde está cada cosa, desde el principio del documento, y para qué
+    /// versión suya y qué medida vale.
+    rects: HashMap<N, [f32; 4]>, laid: (u64, (f32, f32)),
+    /// La medida que ya saben sus scripts.
+    told: (f32, f32),
 }
 /// La ventana de la página, donde las de los marcos van por su `<iframe>`.
 const TOP: N = N::MAX;
@@ -124,7 +130,9 @@ pub struct Page {
     calls: HashMap<u32, (Val, u16)>,
     flying: usize,
     view: (f32, f32),
-    rects: HashMap<N, [f32; 4]>,
+    /// Lo que se ha tardado en colocar cosas en este suceso.
+    laying: Duration,
+    dims: HashMap<String, (u32, u32)>,
     scrolls: HashMap<N, f32>,
     size: (usize, usize),
     frames: HashMap<N, u16>,
@@ -253,13 +261,13 @@ fn host(vm: &mut Vm, h: Id) {
     on!("scrollPage", 1, |vm, c| { let y = vm.to_num(&c.a(vm, 0))?; page(vm).wishes.push(Wish::ScrollTo(y as f32)); Ok(Undef) });
     on!("jump", 1, |vm, c| { let id = vm.text(&c.a(vm, 0))?; let d = world(vm).doc; if let Some(n) = dom(vm).by_id(d, id.trim_start_matches('#')) { page(vm).wishes.push(Wish::Reveal(dom::handle(n))) } Ok(Undef) });
     on!("scroll", 2, |vm, c| { let n = need(vm, c, 0)?; if c.n > 1 { let v = vm.to_num(&c.a(vm, 1))? as f32; page(vm).scrolls.insert(n, v.max(0.0)); return Ok(Undef) } let v = page(vm).scrolls.get(&n).copied().unwrap_or(0.0); Ok(Num(v as f64)) });
-    on!("laid", 0, |vm, _| Ok(Bool(!page(vm).rects.is_empty())));
+    on!("laid", 0, |vm, _| { let r = vm.realm; lay_out(vm, r); Ok(Bool(!world(vm).rects.is_empty())) });
     // Abierta en una ventana que aún no ha dicho dónde está cada cosa.
     // Esquina del documento dentro de la ventana.
-    on!("corner", 0, |vm, _| { let (x, y) = if vm.realm == 0 { (0.0, 0.0) } else { let y = with(vm, 0, scroll_y); let c = corner(vm); (c.0, c.1 - y) }; Ok(vm.array(vec![Num(x), Num(y)])) });
-    on!("unlaid", 0, |vm, _| { let p = page(vm); Ok(Bool(p.live && p.rects.is_empty())) });
-    on!("rect", 1, |vm, c| { let n = need(vm, c, 0)?; let r = page(vm).rects.get(&n).copied().unwrap_or([0.0; 4]); let (x, y) = corner(vm); Ok(vm.array(vec![Num(r[0] as f64 - x), Num(r[1] as f64 - y), Num(r[2] as f64), Num(r[3] as f64)])) });
-    on!("fromPoint", 2, |vm, c| { let (ox, oy) = corner(vm); let (x, y) = ((vm.to_num(&c.a(vm, 0))? + ox) as f32, (vm.to_num(&c.a(vm, 1))? + oy) as f32); let me = world(vm).doc; let hit: Vec<N> = page(vm).rects.iter().filter(|(_, r)| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]).map(|(n, _)| *n).collect(); let d = dom(vm); let top = hit.into_iter().filter(|n| d.connected(*n) && d.n(*n).doc == me).max_by_key(|n| { let mut k = 0; let mut a = Some(*n); while let Some(x) = a { k += 1; a = d.n(x).up } k }); Ok(top.map_or(Null, |n| wrap(vm, n))) });
+    on!("corner", 0, |vm, _| { let (x, y) = if vm.realm == 0 { (0.0, 0.0) } else { let y = with(vm, 0, scroll_y); let r = vm.realm; let c = corner(vm, r); (c.0, c.1 - y) }; Ok(vm.array(vec![Num(x), Num(y)])) });
+    on!("unlaid", 0, |vm, _| { let r = vm.realm; lay_out(vm, r); let w = world(vm); let none = w.rects.is_empty(); Ok(Bool(page(vm).live && none)) });
+    on!("rect", 1, |vm, c| { let n = need(vm, c, 0)?; let r = box_of(vm, n).unwrap_or([0.0; 4]); let doc = dom(vm).n(n).doc; let y = if doc_realm(vm, doc) == 0 { with(vm, 0, scroll_y) } else { 0.0 }; Ok(vm.array(vec![Num(r[0] as f64), Num(r[1] as f64 - y), Num(r[2] as f64), Num(r[3] as f64)])) });
+    on!("fromPoint", 2, |vm, c| { let oy = if vm.realm == 0 { scroll_y(vm) } else { 0.0 }; let r = vm.realm; lay_out(vm, r); let (x, y) = (vm.to_num(&c.a(vm, 0))? as f32, (vm.to_num(&c.a(vm, 1))? + oy) as f32); let me = world(vm).doc; let hit: Vec<N> = world(vm).rects.iter().filter(|(_, r)| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]).map(|(n, _)| *n).collect(); let d = dom(vm); let top = hit.into_iter().filter(|n| d.connected(*n) && d.n(*n).doc == me).max_by_key(|n| { let mut k = 0; let mut a = Some(*n); while let Some(x) = a { k += 1; a = d.n(x).up } k }); Ok(top.map_or(Null, |n| wrap(vm, n))) });
     on!("computed", 3, |vm, c| {
         let n = need(vm, c, 0)?;
         let (k, side) = (vm.text(&c.a(vm, 1))?, vm.to_num(&c.a(vm, 2))? as usize);
@@ -283,7 +291,7 @@ fn host(vm: &mut Vm, h: Id) {
     });
     super::canvas::install(vm, h);
     on!("canvas", 0, |vm, _| { let code = vm.load(include_str!("canvas.js"), "canvas", Mode::Lib)?; vm.run_code(code, None, None) });
-    on!("shadow", 2, |vm, c| { let (e, r) = (need(vm, c, 0)?, need(vm, c, 1)?); let d = dom(vm); d.m(e).inner = Some(r); d.m(r).host = Some(e); d.version += 1; Ok(Undef) });
+    on!("shadow", 2, |vm, c| { let (e, r) = (need(vm, c, 0)?, need(vm, c, 1)?); let d = dom(vm); d.m(e).inner = Some(r); d.m(r).host = Some(e); d.edit_all(); Ok(Undef) });
     on!("css", 2, |vm, c| { let e = need(vm, c, 0)?; let s = vm.to_str(&c.a(vm, 1))?; let d = dom(vm); d.clear(e); let doc = d.n(e).doc; let t = d.text_node(s, doc); d.insert(e, t, None); Ok(Undef) });
     on!("write", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; write(vm, &s)?; Ok(Undef) });
     on!("timer", 4, |vm, c| {
@@ -372,10 +380,45 @@ fn reply_args(vm: &mut Vm, r: Result<NetReply, String>) -> Vec<Val> {
 
 /// Medida del documento actual: la ventana, o la caja de su marco.
 fn room(vm: &mut Vm) -> (f32, f32) { if vm.realm == 0 { page(vm).view } else { world(vm).size } }
-/// Dónde empieza en la página lo que se ve del documento actual.
-fn corner(vm: &mut Vm) -> (f64, f64) {
-    match world(vm).host { None => (0.0, scroll_y(vm)), Some(h) => { let r = page(vm).rects.get(&h).copied().unwrap_or([0.0; 4]); (r[0] as f64, r[1] as f64) } }
+/// Dónde empieza en la página lo que se ve de un documento.
+fn corner(vm: &mut Vm, r: u16) -> (f64, f64) {
+    let (mut at, mut out, mut deep) = (r, (0.0, 0.0), 0);
+    while let Some(h) = page(vm).worlds[at as usize].host { at = window_parent(vm, at); let b = page(vm).worlds[at as usize].rects.get(&h).copied().unwrap_or([0.0; 4]); out = (out.0 + b[0] as f64, out.1 + b[1] as f64); deep += 1; if deep > 10 { break } }
+    out
 }
+/// Tope de tiempo colocando cosas en un mismo suceso: una página que mide y
+/// cambia sin parar sigue adelante con las últimas medidas.
+const MOST_LAYING: Duration = Duration::from_millis(1500);
+/// Coloca un documento si ha cambiado desde la última vez que se colocó.
+fn lay_out(vm: &mut Vm, r: u16) {
+    if !page(vm).live { return }
+    let w = &page(vm).worlds[r as usize];
+    if w.dead || w.owner.is_some() { return }
+    let (host, doc) = (w.host, w.doc);
+    if let Some(h) = host {
+        let up = window_parent(vm, r);
+        if up != r { lay_out(vm, up) }
+        if !dom(vm).connected(h) { return }
+        let new = frame_size(vm, h);
+        page(vm).worlds[r as usize].size = new;
+    }
+    let size = with(vm, r, room);
+    let state = dom(vm).state(doc);
+    if page(vm).worlds[r as usize].laid == (state, size) || page(vm).laying > MOST_LAYING { return }
+    let t = Instant::now();
+    let Some(tree) = dom(vm).export(doc) else { return };
+    let scrolls: HashMap<String, f32> = page(vm).scrolls.iter().map(|(n, y)| (dom::handle(*n), *y)).collect();
+    let name = host.map(dom::handle).unwrap_or_default();
+    let shown = state + dom(vm).painted;
+    let p = page(vm);
+    let w = &p.worlds[r as usize];
+    let list = crate::web::measure(&name, shown, tree, &w.url, w.quirks, size, |page| crate::android::place(page, &w.url, &p.dims, &scrolls, size));
+    let list = list.into_iter().filter_map(|(h, r)| dom::from_handle(&h).map(|n| (n, r))).collect();
+    let w = &mut p.worlds[r as usize];
+    (w.rects, w.laid) = (list, (state, size));
+    p.laying += t.elapsed();
+}
+fn box_of(vm: &mut Vm, n: N) -> Option<[f32; 4]> { let d = dom(vm).n(n); let doc = if d.kind == DOCUMENT { n } else { d.doc }; let r = doc_realm(vm, doc); lay_out(vm, r); page(vm).worlds[r as usize].rects.get(&n).copied() }
 /// ¿Es del mismo sitio que el mundo actual?
 fn same(vm: &mut Vm, other: u16) -> bool { let me = vm.realm; let w = &page(vm).worlds; let (a, b) = (&w[me as usize], &w[other as usize]); me == other || a.origin == b.origin }
 fn window_id(vm: &mut Vm, r: u16) -> N { page(vm).worlds[r as usize].host.unwrap_or(TOP) }
@@ -548,6 +591,7 @@ fn place_of(vm: &mut Vm, url: &str, host: Option<N>) -> World {
         else { w.opaque = own.is_none(); w.origin = own.unwrap_or_default() }
         if let Some(s) = dom(vm).attr(h, "sandbox") { let s = s.to_ascii_lowercase(); let has = |k: &str| s.split_ascii_whitespace().any(|x| x == k); w.mute = !has("allow-scripts"); w.opaque |= !has("allow-same-origin") }
         w.size = frame_size(vm, h);
+        w.told = w.size;
         if w.opaque && (w.origin.is_empty() || dom(vm).attr(h, "sandbox").is_some()) { w.origin = lonely(vm) }
         if page(vm).live && !w.opaque { w.cookies = crate::android::page_cookies(url) }
     } else { w.opaque = own.is_none(); w.origin = match own { Some(o) => o, None => lonely(vm) }; w.size = page(vm).view; if page(vm).live { w.cookies = crate::android::page_cookies(url) } }
@@ -555,7 +599,9 @@ fn place_of(vm: &mut Vm, url: &str, host: Option<N>) -> World {
 }
 /// Lo que mide la caja de un marco; antes de colocarla, lo que pide.
 fn frame_size(vm: &mut Vm, n: N) -> (f32, f32) {
-    if let Some(r) = page(vm).rects.get(&n) { if r[2] >= 1.0 && r[3] >= 1.0 { return (r[2], r[3]) } }
+    let doc = dom(vm).n(n).doc;
+    let up = doc_realm(vm, doc);
+    if let Some(r) = page(vm).worlds[up as usize].rects.get(&n) { if r[2] >= 1.0 && r[3] >= 1.0 { return (r[2], r[3]) } }
     let d = dom(vm);
     let side = |k: &str, usual: f32| d.attr(n, "style").and_then(|s| s.split(';').filter_map(|p| p.split_once(':')).find(|p| p.0.trim().eq_ignore_ascii_case(k)).and_then(|p| p.1.trim().strip_suffix("px")?.parse().ok())).or_else(|| d.attr(n, k).and_then(|v| v.trim().trim_end_matches("px").parse().ok())).filter(|v: &f32| *v >= 1.0).unwrap_or(usual);
     (side("width", 300.0), side("height", 150.0))
@@ -575,7 +621,7 @@ fn open_world(vm: &mut Vm, w: World) -> u16 {
         // Lo que hubiera antes en el marco se para.
         if let Some(old) = page(vm).frames.insert(e, r) { stop_world(vm, old) }
         dom(vm).m(e).inner = Some(doc);
-        dom(vm).version += 1;
+        dom(vm).edit_all();
     }
     with(vm, r, |vm| {
         vm.nest += 1;
@@ -665,7 +711,8 @@ fn frame_views(vm: &mut Vm) -> Vec<FrameView> {
         let (Some(h), false) = (w.host, w.dead) else { continue };
         let (doc, base, size, quirks) = (w.doc, w.url.clone(), w.size, w.quirks);
         if !dom(vm).connected(h) { continue }
-        if let Some(tree) = dom(vm).export(doc) { let still = dom(vm).attr(h, "scrolling").is_some_and(|v| v.eq_ignore_ascii_case("no")); out.push(FrameView { handle: dom::handle(h), tree, base, size, quirks, still }) }
+        let state = dom(vm).state(doc) + dom(vm).painted;
+        if let Some(tree) = dom(vm).export(doc) { let still = dom(vm).attr(h, "scrolling").is_some_and(|v| v.eq_ignore_ascii_case("no")); out.push(FrameView { handle: dom::handle(h), state, tree, base, size, quirks, still }) }
     }
     out
 }
@@ -886,7 +933,7 @@ fn run_all(vm: &mut Vm, r: u16, done: &mut Vec<(usize, bool)>) -> usize {
     }
     total
 }
-fn budget(vm: &mut Vm) { vm.steps = STEPS; vm.until = Instant::now() + Duration::from_secs(if page(vm).live { 20 } else { 60 }) }
+fn budget(vm: &mut Vm) { page(vm).laying = Duration::ZERO; vm.steps = STEPS; vm.until = Instant::now() + Duration::from_secs(if page(vm).live { 20 } else { 60 }) }
 /// Promesas y avisos de cambios, hasta que no quede nada.
 fn jobs_all(vm: &mut Vm) {
     for _ in 0..200_000 {
@@ -1039,7 +1086,7 @@ fn title_of(vm: &mut Vm, doc: N) -> Option<String> { let d = dom(vm); let mut at
 fn act(vm: &mut Vm, mut a: Act) -> Res<bool> {
     let on = match &a { Act::Click { target, .. } | Act::Down { target, .. } | Act::Up { target, .. } | Act::Enter { target, .. } | Act::Type { target, .. } | Act::Choose { target, .. } | Act::Hover { target, .. } | Act::Focus(target) | Act::Key { target: Some(target), .. } => dom::from_handle(target), Act::Blur | Act::Key { target: None, .. } => data(vm).focus, _ => None };
     let r = on.filter(|n| (*n as usize) < dom(vm).nodes.len()).map_or(0, |n| { let d = dom(vm).n(n).doc; doc_realm(vm, d) });
-    if r != 0 { if let Act::Click { at, .. } | Act::Down { at, .. } | Act::Up { at, .. } | Act::Hover { at, .. } = &mut a { let y = with(vm, 0, scroll_y); let (l, t) = with(vm, r, corner); *at = (at.0 - l as f32, at.1 + (y - t) as f32) } }
+    if r != 0 { if let Act::Click { at, .. } | Act::Down { at, .. } | Act::Up { at, .. } | Act::Hover { at, .. } = &mut a { let y = with(vm, 0, scroll_y); let (l, t) = corner(vm, r); *at = (at.0 - l as f32, at.1 + (y - t) as f32) } }
     page(vm).gesture = matches!(a, Act::Click { .. } | Act::Down { .. } | Act::Enter { .. } | Act::Type { .. } | Act::Choose { .. } | Act::Key { .. });
     if matches!(a, Act::Click { .. } | Act::Down { .. } | Act::Hover { .. }) { cross(vm, r) }
     let out = with(vm, r, |vm| act_in(vm, r, a));
@@ -1058,7 +1105,7 @@ fn cross(vm: &mut Vm, r: u16) {
         if page(vm).worlds[w as usize].dead { return }
         with(vm, w, |vm| {
             let mut args = vec![Null, Num(0.0), Num(0.0)];
-            if let Some(n) = n { let r = page(vm).rects.get(&n).copied().unwrap_or([0.0; 4]); let (x, y) = corner(vm); args = vec![wrap(vm, n), Num(r[0] as f64 - x), Num(r[1] as f64 - y)] }
+            if let Some(n) = n { let r = box_of(vm, n).unwrap_or([0.0; 4]); let y = if w == 0 { scroll_y(vm) } else { 0.0 }; args = vec![wrap(vm, n), Num(r[0] as f64), Num(r[1] as f64 - y)] }
             let x = helper(vm, w, "act").and_then(|h| { let f = vm.prop(&h, "hover")?; vm.call(&f, &h, &args) }).map(|_| ());
             finish(vm, x);
         });
@@ -1084,8 +1131,10 @@ fn act_in(vm: &mut Vm, r: u16, a: Act) -> Res<bool> {
         Act::Resize(s) => { page(vm).view = s; ("resize", vec![Num(s.0 as f64), Num(s.1 as f64)]) }
         Act::Travel(n) => { let f = helper(vm, 0, "travel")?; return Ok(vm.call(&f, &Undef, &[Num(n as f64)])?.truth()) }
         Act::Scroll(y) => ("scroll", vec![Num(y as f64)]),
-        Act::Layout(l) => { page(vm).rects = l.into_iter().filter_map(|(h, r)| dom::from_handle(&h).map(|n| (n, r))).collect(); fit_frames(vm); for r in 0..page(vm).worlds.len() as u16 { if page(vm).worlds[r as usize].dead { continue } with(vm, r, |vm| { let f = helper(vm, r, "look")?; vm.call(&f, &Undef, &[]) })?; } return Ok(true) }
+        Act::Layout(l) => { for (h, y) in l { if let Some(n) = dom::from_handle(&h) { page(vm).scrolls.insert(n, y); } } fit_frames(vm); for r in 0..page(vm).worlds.len() as u16 { if page(vm).worlds[r as usize].dead { continue } with(vm, r, |vm| { let f = helper(vm, r, "look")?; vm.call(&f, &Undef, &[]) })?; } return Ok(true) }
         Act::Images(l) => {
+            for x in &l { page(vm).dims.insert(x.0.clone(), (x.1, x.2)); }
+            for w in &mut page(vm).worlds { w.laid.0 = 0 }
             for r in 0..page(vm).worlds.len() as u16 {
                 let w = &page(vm).worlds[r as usize];
                 if w.dead { continue }
@@ -1110,11 +1159,11 @@ fn act_in(vm: &mut Vm, r: u16, a: Act) -> Res<bool> {
 fn fit_frames(vm: &mut Vm) {
     for r in 1..page(vm).worlds.len() {
         let w = &page(vm).worlds[r];
-        let (Some(h), false, old) = (w.host, w.dead, w.size) else { continue };
-        if !page(vm).rects.contains_key(&h) { continue }
+        let (Some(h), false, old) = (w.host, w.dead, w.told) else { continue };
+        if box_of(vm, h).is_none() { continue }
         let new = frame_size(vm, h);
         if (new.0 - old.0).abs() < 0.5 && (new.1 - old.1).abs() < 0.5 { continue }
-        page(vm).worlds[r].size = new;
+        (page(vm).worlds[r].size, page(vm).worlds[r].told) = (new, new);
         dom(vm).version += 1;
         with(vm, r as u16, |vm| { let x = helper(vm, r as u16, "act").and_then(|h| { let f = vm.prop(&h, "resize")?; vm.call(&f, &h, &[Num(new.0 as f64), Num(new.1 as f64)]) }).map(|_| ()); finish(vm, x); });
     }
@@ -1143,9 +1192,9 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
                 let t = Instant::now();
                 let title = title_of(vm, doc).unwrap_or(had.to_owned());
                 let sz = page(vm).size;
-                let tree = dom(vm).export(doc).unwrap_or(Tree::Text(String::new()));
                 let frames = frame_views(vm);
-                let out = (live.show)(&tree, &title, sz, log.take().unwrap_or_default(), size, frames);
+                let d = &*dom(vm);
+                let out = (live.show)(&|| d.export(doc).unwrap_or(Tree::Text(String::new())), d.state(doc) + d.painted, &title, sz, log.take().unwrap_or_default(), size, frames);
                 cost = t.elapsed();
                 last = Instant::now();
                 shown = Some(ver);

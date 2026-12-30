@@ -379,8 +379,9 @@ impl View {
         let list = layout::boxes(&view.tree, &self.frags, self.root);
         if let Some(y) = self.reveal.take().and_then(|h| list.iter().find(|b| b.0 == h).map(|b| b.1[1])) { self.restore_scroll = Some(y.max(0.0)) }
         if self.open.is_some() && list != self.told_boxes {
-            self.told_boxes = list.clone();
-            self.whisper(web::live::Act::Layout(list));
+            self.told_boxes = list;
+            let moved = view.tree.elems.iter().filter(|e| e.scroll > 0.0 && !e.handle.is_empty()).map(|e| (e.handle.clone(), e.scroll)).collect();
+            self.whisper(web::live::Act::Layout(moved));
         }
     }
 

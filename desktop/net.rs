@@ -1222,10 +1222,30 @@ fn decode_inline_image(raw_src: &str) -> Option<RgbaImage> {
     decode_image(&raw)
 }
 
-/// Letras para dibujarlas en un lienzo. Cada hilo tiene sus fuentes.
+thread_local! {
+    /// Las fuentes de quien mide y dibuja en este hilo, con las de la página
+    /// que ya se han bajado.
+    static BOOK: std::cell::RefCell<crate::fonts::FontBook> = std::cell::RefCell::new(crate::fonts::FontBook::new());
+    static ADDED: std::cell::RefCell<Vec<crate::web::FontFace>> = const { std::cell::RefCell::new(vec![]) };
+}
+/// Dónde cae cada elemento de un documento, desde su principio.
+pub fn place(page: &crate::web::Page, base: &str, dims: &std::collections::HashMap<String, (u32, u32)>, scrolls: &std::collections::HashMap<String, f32>, size: (f32, f32)) -> Vec<(String, [f32; 4])> {
+    use crate::layout;
+    let mut tree = layout::Tree::from_visuals(&page.visuals, base);
+    if !scrolls.is_empty() { for e in &mut tree.elems { if let Some(y) = scrolls.get(&e.handle) { e.scroll = *y } } }
+    if !page.faces.is_empty() {
+        for f in layout::faces_used(&tree, &page.faces) {
+            if ADDED.with_borrow(|a| a.contains(&f)) { continue }
+            let Some(data) = kept_font(&f.url) else { continue };
+            BOOK.with_borrow_mut(|b| b.add(&f, data.to_vec()));
+            ADDED.with_borrow_mut(|a| a.push(f));
+        }
+    }
+    BOOK.with_borrow(|b| { let (frags, root, _) = layout::compute_layout(&tree, b, dims, size); layout::boxes(&tree, &frags, root) })
+}
+/// Letras para dibujarlas en un lienzo.
 pub fn letters(family: u16, px: f32, bold: bool, italic: bool, mono: bool, text: &str) -> crate::web::ecma::canvas::Letters {
-    thread_local! { static BOOK: crate::fonts::FontBook = crate::fonts::FontBook::new(); }
-    BOOK.with(|b| { let (shapes, wide, up, down) = b.shapes_of(crate::fonts::FontKey::new(px, bold, italic, mono).of(family), text); crate::web::ecma::canvas::Letters { shapes, wide, up, down } })
+    BOOK.with_borrow(|b| { let (shapes, wide, up, down) = b.shapes_of(crate::fonts::FontKey::new(px, bold, italic, mono).of(family), text); crate::web::ecma::canvas::Letters { shapes, wide, up, down } })
 }
 /// Una imagen, ya abierta, para un lienzo: medida y RGBA.
 pub fn photo(url: &str) -> Option<(u32, u32, Vec<u8>)> {
@@ -1238,10 +1258,11 @@ pub fn photo(url: &str) -> Option<(u32, u32, Vec<u8>)> {
     Some((img.width(), img.height(), img.into_raw()))
 }
 
+static KEPT_FONTS: std::sync::Mutex<Vec<(String, std::sync::Arc<Vec<u8>>)>> = std::sync::Mutex::new(Vec::new());
+fn kept_font(url: &str) -> Option<std::sync::Arc<Vec<u8>>> { KEPT_FONTS.lock().ok()?.iter().find(|k| k.0 == url).map(|k| k.1.clone()) }
 /// Fuente de una página, ya lista para usar. Se guarda por si la pide otra.
 pub fn fetch_font(url: &str) -> Option<Vec<u8>> {
-    static KEPT: std::sync::Mutex<Vec<(String, std::sync::Arc<Vec<u8>>)>> = std::sync::Mutex::new(Vec::new());
-    if let Some(d) = KEPT.lock().ok()?.iter().find(|k| k.0 == url).map(|k| k.1.clone()) { return Some(d.to_vec()) }
+    if let Some(d) = kept_font(url) { return Some(d.to_vec()) }
     let raw = if let Some((_, b)) = url.strip_prefix("data:").and_then(|u| u.split_once(";base64,")) { base64_decode(b).ok()? } else {
         if !valid(url) { return None }
         let (raw, status, _, _) = transfer(url, None, None, true, false, None).ok()?;
@@ -1249,7 +1270,7 @@ pub fn fetch_font(url: &str) -> Option<Vec<u8>> {
         raw
     };
     let data = crate::woff::open(&raw)?;
-    if let Ok(mut k) = KEPT.lock() { if k.iter().map(|x| x.1.len()).sum::<usize>() > 64 << 20 { k.clear() } k.push((url.to_owned(), std::sync::Arc::new(data.clone()))) }
+    if let Ok(mut k) = KEPT_FONTS.lock() { if k.iter().map(|x| x.1.len()).sum::<usize>() > 64 << 20 { k.clear() } k.push((url.to_owned(), std::sync::Arc::new(data.clone()))) }
     Some(data)
 }
 
