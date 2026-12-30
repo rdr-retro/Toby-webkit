@@ -1662,9 +1662,14 @@ mod tests {
             let state = d.state(doc);
             let kept = crate::web::measure("", state, d.export(doc).unwrap(), "https://e.org/", false, (800.0, 600.0), show);
             // Sin nada guardado: ni copias, ni estilos, ni dibujos.
-            for n in &d.nodes { n.forget() }
-            let fresh = { let t = d.export(doc).unwrap(); std::thread::spawn(move || crate::web::measure("", 1, t, "https://e.org/", false, (800.0, 600.0), show)).join().unwrap() };
+            fn anew(t: &Tree) -> Tree { match t { Tree::Text(s) => Tree::Text(s.clone()), Tree::Element(e) => { let mut e = (**e).clone(); e.children = e.children.iter().map(anew).collect(); Tree::Element(e.into()) } } }
+            let fresh = { let t = anew(&d.export(doc).unwrap()); std::thread::spawn(move || crate::web::measure("", 1, t, "https://e.org/", false, (800.0, 600.0), show)).join().unwrap() };
             assert_eq!(kept, fresh, "paso {step}");
+            if step % 7 == 0 {
+                let old = format!("{:?}", d.export(doc));
+                for n in &d.nodes { n.forget() }
+                assert_eq!(old, format!("{:?}", d.export(doc)), "copia, paso {step}");
+            }
         }
     }
     #[test]
