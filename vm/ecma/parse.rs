@@ -7,6 +7,10 @@ use std::rc::Rc;
 
 type Res<T> = Result<T, Bad>;
 
+#[path = "module.rs"]
+mod module;
+pub use module::{module, Module};
+
 macro_rules! words { ($($w:ident $t:literal)*) => {
     #[derive(Clone, Copy)]
     struct Words { $($w: Key),* }
@@ -36,6 +40,8 @@ pub struct Parser<'a> {
     depth: u32,
     /// Constructor de una clase con `extends`: ahí `this` empieza sin valor.
     pub derived: bool,
+    /// Solo al leer un módulo: lo que hay que cambiar en su texto.
+    notes: Option<Box<module::Notes>>,
 }
 
 pub struct Program { pub body: Vec<Stmt>, pub scope: Scope, pub strict: bool }
@@ -70,7 +76,7 @@ const DEEPEST: u32 = 1500;
 impl<'a> Parser<'a> {
     fn new(src: &'a str, names: &'a mut Names) -> Res<Self> {
         let w = Words::new(names);
-        let mut p = Parser { lx: Lexer::new(src), names, w, t: Tok::End, pos: 0, end: 0, nl: false, scopes: vec![], in_async: false, in_gen: false, strict: false, no_in: false, depth: 0, derived: false };
+        let mut p = Parser { lx: Lexer::new(src), names, w, t: Tok::End, pos: 0, end: 0, nl: false, scopes: vec![], in_async: false, in_gen: false, strict: false, no_in: false, depth: 0, derived: false, notes: None };
         p.next()?;
         Ok(p)
     }
@@ -396,6 +402,7 @@ impl<'a> Parser<'a> {
     fn for_stmt(&mut self) -> Res<Stmt> {
         self.next()?;
         let wait = self.in_async && self.eat_kw(self.w.await_)?;
+        if wait { self.top_wait() }
         self.need(P::LParen)?;
         self.open(false, false);
         let mut init = None;
@@ -793,7 +800,7 @@ impl<'a> Parser<'a> {
             Tok::Word(w, false) => {
                 let w = *w;
                 if w == self.w.typeof_ { Un::TypeOf } else if w == self.w.void { Un::Void } else if w == self.w.delete { Un::Delete }
-                else if w == self.w.await_ && self.in_async { self.next()?; return Ok(Expr::Await(Box::new(self.unary()?))) }
+                else if w == self.w.await_ && self.in_async { self.top_wait(); self.next()?; return Ok(Expr::Await(Box::new(self.unary()?))) }
                 else { return self.postfix() }
             }
             _ => return self.postfix(),
@@ -994,8 +1001,11 @@ impl<'a> Parser<'a> {
                         return self.fail("'super' keyword unexpected here");
                     }
                     if w == ws.import {
+                        let from = self.pos;
                         self.next()?;
-                        if self.eat(P::Dot)? { return if self.eat_kw(self.w.meta)? { Ok(Expr::ImportMeta) } else { self.bad() } }
+                        let end = self.end;
+                        if self.eat(P::Dot)? { return if self.eat_kw(self.w.meta)? { let end = self.end; self.edit(from, end, "__toby_m.meta"); Ok(Expr::ImportMeta) } else { self.bad() } }
+                        self.edit(from, end, "__toby_m.load");
                         let mut a = self.args()?;
                         if a.is_empty() { return self.bad() }
                         return Ok(Expr::Import(Box::new(a.swap_remove(0))));

@@ -2,7 +2,7 @@
 //! red, cookies y marcos, y la mantiene viva mientras está abierta.
 use super::compile::Mode;
 use super::dom::{self, data, dom, node, wrap, Data, Dom, DOCUMENT, ELEMENT, N};
-use super::net;
+use super::{loader, net};
 use super::object::*;
 use super::value::*;
 use super::vm::{Res, Vm};
@@ -46,6 +46,8 @@ pub enum Msg {
     /// Contenido de un marco del mismo sitio.
     Frame(N, u16, String, Option<String>),
     Image(N, u32, u32),
+    /// Módulos que faltaban, y quién los espera: un `<script>` o un `import()`.
+    Modules(u16, Option<N>, u32, String, Vec<loader::Found>),
     Close,
 }
 
@@ -106,17 +108,20 @@ pub struct Page {
     cookies: String,
     tasks: VecDeque<Task>,
     next_port: u64,
+    pub modules: HashMap<u16, loader::Known>,
+    /// Scripts bajados antes de que les toque.
+    early: HashMap<String, Option<String>>,
     failed: bool,
 }
-enum Task { Frame(N, u16), Src(N, u16), Image(N, u16) }
+enum Task { Frame(N, u16), Src(N, u16), Image(N, u16), Load(u16, String, u32) }
 
 const HORIZON: f64 = 1500.0;
 const MOST_FLYING: usize = 8;
 const STEPS: u64 = 60_000_000;
 
-fn page(vm: &mut Vm) -> &mut Page { data(vm).more.downcast_mut().expect("página") }
+pub fn page(vm: &mut Vm) -> &mut Page { data(vm).more.downcast_mut().expect("página") }
 fn world(vm: &mut Vm) -> &mut World { let r = vm.realm as usize; &mut page(vm).worlds[r] }
-fn helper(vm: &mut Vm, realm: u16, name: &str) -> Res { let h = vm.realms[realm as usize].helpers.clone(); vm.prop(&h, name) }
+pub fn helper(vm: &mut Vm, realm: u16, name: &str) -> Res { let h = vm.realms[realm as usize].helpers.clone(); vm.prop(&h, name) }
 fn with<T>(vm: &mut Vm, realm: u16, f: impl FnOnce(&mut Vm) -> T) -> T { let old = std::mem::replace(&mut vm.realm, realm); let r = f(vm); vm.realm = old; r }
 
 fn clock(vm: &mut Vm) -> f64 { let p = page(vm); p.start.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0) + p.skip }
@@ -224,6 +229,8 @@ fn host(vm: &mut Vm, h: Id) {
     on!("unb64", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; Ok(unb64(&s).map_or(Null, |b| Str(Str::latin(&b)))) });
     on!("randomBytes", 1, |vm, c| { let Obj(i) = c.a(vm, 0) else { return Ok(Undef) }; if let Class::Typed(b, k, off, _) = vm.r(i).class { let n = vm.typed_len(i) * k.size(); let r = random(n); if let Some(b) = vm.buffer(b) { b.borrow_mut()[off..off + n].copy_from_slice(&r) } } Ok(Undef) });
     on!("digest", 2, |vm, c| { let (a, v) = (vm.text(&c.a(vm, 0))?, c.a(vm, 1)); let b = bytes_of(vm, &v); Ok(match digest(&a, &b) { Some(d) => bytes_val(vm, d), None => Null }) });
+    on!("moduleUrl", 2, |vm, c| { let (s, b) = (vm.text(&c.a(vm, 0))?, vm.text(&c.a(vm, 1))?); let r = vm.realm; Ok(page(vm).modules.entry(r).or_default().resolve(&s, &b).map_or(Null, |u| js(&u))) });
+    on!("moduleFetch", 2, |vm, c| { let u = vm.text(&c.a(vm, 0))?; let f = c.a(vm, 1); let r = vm.realm; let p = page(vm); p.next += 1; let id = p.next; p.calls.insert(id, (f, r)); p.tasks.push_back(Task::Load(r, u, id)); Ok(Undef) });
     on!("canPlay", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; Ok(js(can_play(&s))) });
     on!("segment", 2, |vm, c| { let (t, v) = (vm.text(&c.a(vm, 0))?, c.a(vm, 1)); let b = bytes_of(vm, &v); let p = page(vm); if p.segments.iter().map(|s| s.1.len()).sum::<usize>() + b.len() < 256 << 20 { p.segments.push((t, b)) } Ok(Undef) });
     on!("stored", 2, |vm, c| {
@@ -471,13 +478,18 @@ fn do_task(vm: &mut Vm, t: Task) {
     let post = page(vm).post.clone().filter(|_| page(vm).live);
     match t {
         Task::Src(n, r) => with(vm, r, |vm| {
-            let module = is_script(dom(vm), n) == Some(true);
+            if is_script(dom(vm), n) == Some(true) {
+                let base = { let d = dom(vm).n(n).doc; base_of(vm, d) };
+                let (key, text) = match url_of(vm, n, "src") { Some(u) => (u, None), None => (format!("{base}#guion-{n}"), Some(dom(vm).content(n).text())) };
+                let known = page(vm).modules.entry(r).or_default().clone();
+                let ask = (key.clone(), base, text);
+                return match post { Some(p) => { std::thread::spawn(move || { let _ = p.send(Msg::Modules(r, Some(n), 0, key, loader::crawl(vec![ask], &known))); }); } None => { let l = loader::crawl(vec![ask], &known); modules_came(vm, Some(n), 0, &key, l) } };
+            }
             let src = url_of(vm, n, "src");
             let base = { let d = dom(vm).n(n).doc; base_of(vm, d) };
-            let inline = if src.is_none() { Some(dom(vm).content(n).text()) } else { None };
             let name = src.clone().unwrap_or(base.clone());
-            let get = move || if module { crate::web::bundle_module_script(&base, src.as_deref(), inline.as_deref()) } else { src.as_deref().and_then(fetch) };
-            match post { Some(p) => { std::thread::spawn(move || { let _ = p.send(Msg::Script(n, r, name, get())); }); } None => { let code = get(); script_came(vm, n, &name, code) } }
+            let get = move || src.as_deref().and_then(fetch);
+            match post { Some(p) => { std::thread::spawn(move || { let _ = p.send(Msg::Script(n, r, name, get())); }); } None => { let code = match page(vm).early.remove(&name) { Some(c) => c, None => get() }; script_came(vm, n, &name, code) } }
         }),
         Task::Frame(n, r) => with(vm, r, |vm| {
             let d = dom(vm);
@@ -490,6 +502,12 @@ fn do_task(vm: &mut Vm, t: Task) {
             if net::origin(&u) != net::origin(&me) { page(vm).blocked.insert(n); dom(vm).version += 1; return }
             match post { Some(p) => { std::thread::spawn(move || { let t = fetch(&u); let _ = p.send(Msg::Frame(n, r, u, t)); }); } None => if let Some(t) = fetch(&u) { load_frame(vm, n, &t, &u) } }
         }),
+        Task::Load(r, key, id) => with(vm, r, |vm| {
+            let known = page(vm).modules.entry(r).or_default().clone();
+            if known.has(&key) { return modules_came(vm, None, id, &key, vec![]) }
+            let ask = (key.clone(), key.clone(), None);
+            match post { Some(p) => { std::thread::spawn(move || { let _ = p.send(Msg::Modules(r, None, id, key, loader::crawl(vec![ask], &known))); }); } None => { let l = loader::crawl(vec![ask], &known); modules_came(vm, None, id, &key, l) } }
+        }),
         Task::Image(n, r) => with(vm, r, |vm| {
             // Las que están en la página las carga quien la dibuja.
             if dom(vm).connected(n) && page(vm).live { return }
@@ -498,7 +516,7 @@ fn do_task(vm: &mut Vm, t: Task) {
         }),
     }
 }
-fn fetch(u: &str) -> Option<String> {
+pub fn fetch(u: &str) -> Option<String> {
     if let Some(d) = u.strip_prefix("data:") { let (m, b) = d.split_once(',')?; let b = super::page::decode_percent(b); return Some(if m.ends_with(";base64") { String::from_utf8_lossy(&unb64(&String::from_utf8_lossy(&b))?).into_owned() } else { String::from_utf8_lossy(&b).into_owned() }) }
     if !(u.starts_with("https://") || u.starts_with("http://")) || u.chars().any(|c| c.is_control() || c == '\\') { return None }
     let r = crate::android::http_request("GET", u, &[], b"", true, 5000, 20000).ok()?;
@@ -511,6 +529,24 @@ fn script_came(vm: &mut Vm, n: N, name: &str, code: Option<String>) {
     fire(vm, n, if ok { "load" } else { "error" });
 }
 
+/// Han llegado módulos: se preparan y sigue quien los esperaba.
+fn modules_came(vm: &mut Vm, n: Option<N>, call: u32, key: &str, found: Vec<loader::Found>) {
+    loader::define(vm, found);
+    let r = vm.realm;
+    if let Some(n) = n { let ok = page(vm).modules.entry(r).or_default().fine(key); start(vm, key); fire(vm, n, if ok { "load" } else { "error" }); }
+    else if let Some((f, realm)) = page(vm).calls.remove(&call) { with(vm, realm, |vm| { let r = vm.call(&f, &Undef, &[]).map(|_| ()); finish(vm, r); }) }
+}
+fn start(vm: &mut Vm, key: &str) -> bool { let r = helper(vm, vm.realm, "start").and_then(|f| vm.call(&f, &Undef, &[js(key)])).map(|_| ()); finish(vm, r) }
+/// `<script type=importmap>`: qué dirección corresponde a cada nombre.
+fn import_maps(vm: &mut Vm, doc: N) {
+    let d = dom(vm);
+    let mut list = vec![];
+    let mut at = Some(doc);
+    while let Some(i) = at { if &*d.n(i).name == "script" && d.attr(i, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("importmap")) { list.push(d.content(i).text()) } at = d.after(i, doc) }
+    let base = base_of(vm, doc);
+    for t in list { let r = loader::map(vm, &t, &base); finish(vm, r); }
+}
+
 /// Todos los scripts de un documento, en el orden que manda el estándar.
 fn run_all(vm: &mut Vm, r: u16, done: &mut Vec<(usize, bool)>) -> usize {
     let doc = page(vm).worlds[r as usize].doc;
@@ -520,15 +556,23 @@ fn run_all(vm: &mut Vm, r: u16, done: &mut Vec<(usize, bool)>) -> usize {
     while let Some(i) = at { if !d.n(i).spent { if let Some(m) = is_script(d, i) { let mut u = d.n(i).up; let mut off = false; while let Some(x) = u { off |= &*d.n(x).name == "noscript"; u = d.n(x).up } if !off && !(d.attr(i, "nomodule").is_some() && !m) { list.push((i, m)) } } } at = d.after(i, doc) }
     let total = list.len();
     // Se descargan todos a la vez; se ejecutan en su orden.
-    let jobs: Vec<(usize, String, bool, Option<String>)> = list.iter().enumerate().filter_map(|(k, (i, m))| { let src = url_of(vm, *i, "src"); if src.is_none() && !m { return None } let inline = src.is_none().then(|| dom(vm).content(*i).text()); Some((k, src.unwrap_or_default(), *m, inline)) }).collect();
+    import_maps(vm, doc);
     let base = base_of(vm, doc);
+    let jobs: Vec<(usize, String)> = list.iter().enumerate().filter(|(_, (_, m))| !m).filter_map(|(k, (i, _))| Some((k, url_of(vm, *i, "src")?))).collect();
+    // Los módulos, con todo lo que piden.
+    let mut keys: HashMap<usize, String> = HashMap::new();
+    let mut asks = vec![];
+    for (k, (i, m)) in list.iter().enumerate() { if *m { let (key, text) = match url_of(vm, *i, "src") { Some(u) => (u, None), None => (format!("{base}#guion-{i}"), Some(dom(vm).content(*i).text())) }; keys.insert(k, key.clone()); asks.push((key, base.clone(), text)) } }
+    let known = page(vm).modules.entry(r).or_default().clone();
+    let crawl = (!asks.is_empty()).then(|| std::thread::spawn(move || loader::crawl(asks, &known)));
     let mut texts: HashMap<usize, Option<String>> = HashMap::new();
     if !jobs.is_empty() {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let out = std::sync::Mutex::new(vec![]);
-        std::thread::scope(|s| { for _ in 0..jobs.len().min(8) { s.spawn(|| while let Some((k, u, m, inline)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) { let t = if *m { crate::web::bundle_module_script(&base, (!u.is_empty()).then_some(u), inline.as_deref()) } else { fetch(u) }; if let Ok(mut o) = out.lock() { o.push((*k, t)) } }); } });
+        std::thread::scope(|s| { for _ in 0..jobs.len().min(8) { s.spawn(|| while let Some((k, u)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) { let t = fetch(u); if let Ok(mut o) = out.lock() { o.push((*k, t)) } }); } });
         texts.extend(out.into_inner().unwrap_or_default());
     }
+    if let Some(found) = crawl.and_then(|c| c.join().ok()) { budget(vm); loader::define(vm, found) }
     let late = |vm: &mut Vm, k: usize| -> bool { let (i, m) = list[k]; let d = dom(vm); m || d.attr(i, "src").is_some() && (d.attr(i, "defer").is_some() || d.attr(i, "async").is_some()) };
     let mut order: Vec<usize> = (0..total).filter(|k| !late(vm, *k)).collect();
     order.extend((0..total).filter(|k| late(vm, *k)));
@@ -540,7 +584,13 @@ fn run_all(vm: &mut Vm, r: u16, done: &mut Vec<(usize, bool)>) -> usize {
         let ext = dom(vm).attr(i, "src").is_some_and(|s| !s.trim().is_empty());
         let file = if ext { url_of(vm, i, "src").unwrap_or_default() } else { page(vm).worlds[r as usize].url.clone() };
         page(vm).failed = false;
-        let ok = if ext || m {
+        let ok = if m {
+            let key = keys.remove(&k).unwrap_or_default();
+            let got = page(vm).modules.entry(r).or_default().fine(&key);
+            let ok = start(vm, &key);
+            if ext { fire(vm, i, if got { "load" } else { "error" }) }
+            ok
+        } else if ext {
             match texts.remove(&k).flatten() { Some(c) => { let ok = run_script(vm, i, &c, &file); if ext { fire(vm, i, "load") } ok } None => { note(vm, format!("script sin descargar: {file}")); if ext { fire(vm, i, "error") } false } }
         } else { let c = dom(vm).content(i).text(); run_script(vm, i, &c, &file) };
         jobs_all(vm);
@@ -596,7 +646,24 @@ fn tick(vm: &mut Vm, limit: f64) -> bool {
     page(vm).depth = 0;
     true
 }
-fn tasks_all(vm: &mut Vm) { for _ in 0..500 { let Some(t) = page(vm).tasks.pop_front() else { break }; budget(vm); do_task(vm, t); jobs_all(vm) } }
+fn tasks_all(vm: &mut Vm) {
+    // Sin ventana no hay quien avise de lo que llega: los scripts añadidos se
+    // bajan todos a la vez antes de ejecutarlos en su orden.
+    if !page(vm).live {
+        let list: Vec<(N, u16)> = page(vm).tasks.iter().filter_map(|t| if let Task::Src(n, r) = t { Some((*n, *r)) } else { None }).collect();
+        let mut urls = vec![];
+        for (n, r) in list { if is_script(dom(vm), n) == Some(false) { if let Some(u) = with(vm, r, |vm| url_of(vm, n, "src")) { if !page(vm).early.contains_key(&u) && !urls.contains(&u) { urls.push(u) } } } }
+        if urls.len() > 1 { let got = fetch_all(&urls); page(vm).early.extend(urls.into_iter().zip(got)) }
+    }
+    for _ in 0..500 { let Some(t) = page(vm).tasks.pop_front() else { break }; budget(vm); do_task(vm, t); jobs_all(vm) }
+}
+/// Baja varias cosas a la vez, y las da en el mismo orden.
+fn fetch_all(urls: &[String]) -> Vec<Option<String>> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out = std::sync::Mutex::new(vec![None; urls.len()]);
+    std::thread::scope(|s| for _ in 0..urls.len().min(8) { s.spawn(|| while let Some((i, u)) = { let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); urls.get(i).map(|u| (i, u)) } { let t = fetch(u); if let Ok(mut o) = out.lock() { o[i] = t } }); });
+    out.into_inner().unwrap_or_default()
+}
 
 fn roots(vm: &Vm, out: &mut Vec<Val>) {
     let Some(d) = vm.data.downcast_ref::<Data>() else { return };
@@ -619,6 +686,7 @@ pub fn run(root: &mut Tree, title: &mut String, log: &mut Vec<String>, base: &st
     let mut vm = Vm::new_bare();
     vm.data = Box::new(Data { dom: Dom::default(), protos: vec![], bases: vec![], focus: None, paths: HashMap::new(), more: Box::new(Page { start: Some(Instant::now()), view: viewport, quirks, live: live.is_some(), post: live.as_ref().map(|l| l.post.clone()), cookies: if live.is_some() { crate::android::page_cookies(base) } else { String::new() }, ..Page::default() }) });
     vm.extra_roots = Some(roots);
+    vm.importer = Some(|vm, v| { let d = world(vm).doc; let base = base_of(vm, d); let f = helper(vm, vm.realm, "load")?; vm.call(&f, &Undef, &[v, js(&base)]) });
     let doc = dom(&mut vm).document(top);
     let had = title.clone();
     new_world(&mut vm, doc, if base.is_empty() { "about:blank" } else { base }, None);
@@ -735,6 +803,7 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
             Some(Msg::Net(id, r)) => { page(vm).flying -= 1; if let Some((f, realm)) = page(vm).calls.remove(&id) { with(vm, realm, |vm| { let h = vm.held.len(); vm.nest += 1; vm.held.push(f.clone()); let a = reply_args(vm, r); let r = vm.call(&f, &Undef, &a).map(|_| ()); vm.nest -= 1; vm.held.truncate(h); finish(vm, r) }); } }
             Some(Msg::Script(n, r, name, code)) => with(vm, r, |vm| script_came(vm, n, &name, code)),
             Some(Msg::Frame(n, r, u, t)) => with(vm, r, |vm| if let Some(t) = t { load_frame(vm, n, &t, &u) }),
+            Some(Msg::Modules(r, n, call, key, found)) => with(vm, r, |vm| modules_came(vm, n, call, &key, found)),
             Some(Msg::Image(n, w, h)) => { let e = wrap(vm, n); let r = helper(vm, 0, "imageDone").and_then(|f| vm.call(&f, &Undef, &[e, Num(w as f64), Num(h as f64)]).map(|_| ())); finish(vm, r); }
             _ => {}
         }

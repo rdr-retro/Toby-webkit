@@ -5,6 +5,7 @@ pub mod big;
 pub mod compile;
 pub mod lex;
 pub mod lib;
+pub mod loader;
 pub mod object;
 pub mod parse;
 pub mod regex;

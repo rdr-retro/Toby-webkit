@@ -38,6 +38,25 @@ fn fold(c: u32) -> u32 {
     if c < 128 { return if (65..=90).contains(&c) { c + 32 } else { c } }
     char::from_u32(c).map_or(c, |c| { let mut l = c.to_lowercase(); match (l.next(), l.next()) { (Some(x), None) if (x as u32) >= 128 => x as u32, _ => c as u32 } })
 }
+/// Clases generales de caracteres. `unicode.txt` las trae seguidas, desde el 0:
+/// cuántos hay (en base 36; nada es uno) y la letra de su clase, en este orden.
+/// Sale de los datos públicos de Unicode 16.
+const CLASSES: &str = "Lu Uppercase_Letter Ll Lowercase_Letter Lt Titlecase_Letter Lm Modifier_Letter Lo Other_Letter Mn Nonspacing_Mark Mc Spacing_Mark Me Enclosing_Mark Nd Decimal_Number Nl Letter_Number No Other_Number Pc Connector_Punctuation Pd Dash_Punctuation Ps Open_Punctuation Pe Close_Punctuation Pi Initial_Punctuation Pf Final_Punctuation Po Other_Punctuation Sm Math_Symbol Sc Currency_Symbol Sk Modifier_Symbol So Other_Symbol Zs Space_Separator Zl Line_Separator Zp Paragraph_Separator Cc Control Cf Format Cs Surrogate Co Private_Use Cn Unassigned";
+fn class(name: &str) -> Option<Vec<(u32, u32)>> {
+    let n = match name.split_once('=') { Some(("gc" | "General_Category", n)) => n, Some(_) => return None, None => name };
+    let n = match n { "Letter" => "L", "Mark" | "Combining_Mark" => "M", "Number" => "N", "Punctuation" | "punct" => "P", "Symbol" => "S", "Separator" => "Z", "Other" => "C", "digit" => "Nd", "cntrl" => "Cc", n => n };
+    let words: Vec<&str> = CLASSES.split(' ').collect();
+    let hit: Vec<bool> = words.chunks(2).map(|w| w[0] == n || w[1] == n || n.len() == 1 && w[0].starts_with(n) || n == "LC" && matches!(w[0], "Lu" | "Ll" | "Lt")).collect();
+    if !hit.contains(&true) { return None }
+    let (mut out, mut at, mut len): (Vec<(u32, u32)>, u32, u32) = (vec![], 0, 0);
+    for b in include_bytes!("unicode.txt") {
+        let which = match b { b'0'..=b'9' => { len = len * 36 + (b - b'0') as u32; continue } b'a'..=b'z' => { len = len * 36 + (b - b'a') as u32 + 10; continue } b'A'..=b'Z' => b - b'A', b'!' => 26, b'#' => 27, b'$' => 28, _ => 29 };
+        let n = len.max(1);
+        if hit.get(which as usize) == Some(&true) { match out.last_mut() { Some(l) if l.1 + 1 == at => l.1 = at + n - 1, _ => out.push((at, at + n - 1)) } }
+        (at, len) = (at + n, 0);
+    }
+    Some(out)
+}
 fn property(name: &str) -> Option<fn(char) -> bool> {
     let n = name.rsplit('=').next().unwrap_or(name);
     Some(match n {
@@ -58,7 +77,30 @@ fn property(name: &str) -> Option<fn(char) -> bool> {
         "Greek" | "Grek" => |c| matches!(c as u32, 0x370..=0x3ff | 0x1f00..=0x1fff), "Cyrillic" | "Cyrl" => |c| matches!(c as u32, 0x400..=0x52f | 0x1c80..=0x1c8f | 0x2de0..=0x2dff | 0xa640..=0xa69f),
         "Han" | "Hani" | "Ideographic" | "Unified_Ideograph" => |c| matches!(c as u32, 0x2e80..=0x2fd5 | 0x3005..=0x3007 | 0x3021..=0x3029 | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x323af),
         "Hiragana" | "Hira" => |c| matches!(c as u32, 0x3041..=0x309f), "Katakana" | "Kana" => |c| matches!(c as u32, 0x30a0..=0x30ff | 0x31f0..=0x31ff | 0xff66..=0xff9f), "Hangul" | "Hang" => |c| matches!(c as u32, 0x1100..=0x11ff | 0x3130..=0x318f | 0xac00..=0xd7af),
-        "Arabic" | "Arab" => |c| matches!(c as u32, 0x600..=0x6ff | 0x750..=0x77f | 0x8a0..=0x8ff | 0xfb50..=0xfdff | 0xfe70..=0xfeff), "Hebrew" | "Hebr" => |c| matches!(c as u32, 0x591..=0x5f4 | 0xfb1d..=0xfb4f), "Thai" => |c| matches!(c as u32, 0xe01..=0xe5b), "Devanagari" | "Deva" => |c| matches!(c as u32, 0x900..=0x97f),
+        "Arabic" | "Arab" => |c| matches!(c as u32, 0x600..=0x6ff | 0x750..=0x77f | 0x8a0..=0x8ff | 0xfb50..=0xfdff | 0xfe70..=0xfeff), "Hebrew" | "Hebr" => |c| matches!(c as u32, 0x591..=0x5f4 | 0xfb1d..=0xfb4f), "Syriac" | "Syrc" => |c| matches!(c as u32, 0x700..=0x74f | 0x860..=0x86a),
+        "Thaana" | "Thaa" => |c| matches!(c as u32, 0x780..=0x7b1),
+        "Mandaic" | "Mand" => |c| matches!(c as u32, 0x840..=0x85e),
+        "Nko" | "Nkoo" => |c| matches!(c as u32, 0x7c0..=0x7ff),
+        "Samaritan" | "Samr" => |c| matches!(c as u32, 0x800..=0x83e),
+        "Adlam" | "Adlm" => |c| matches!(c as u32, 0x1e900..=0x1e95f),
+        "Armenian" | "Armn" => |c| matches!(c as u32, 0x531..=0x58f | 0xfb13..=0xfb17),
+        "Georgian" | "Geor" => |c| matches!(c as u32, 0x10a0..=0x10fa | 0x10fc..=0x10ff | 0x1c90..=0x1cbf | 0x2d00..=0x2d2d),
+        "Bengali" | "Beng" => |c| matches!(c as u32, 0x980..=0x9fe),
+        "Gurmukhi" | "Guru" => |c| matches!(c as u32, 0xa01..=0xa76),
+        "Gujarati" | "Gujr" => |c| matches!(c as u32, 0xa81..=0xaff),
+        "Tamil" | "Taml" => |c| matches!(c as u32, 0xb82..=0xbfa),
+        "Telugu" | "Telu" => |c| matches!(c as u32, 0xc00..=0xc7f),
+        "Kannada" | "Knda" => |c| matches!(c as u32, 0xc80..=0xcf3),
+        "Malayalam" | "Mlym" => |c| matches!(c as u32, 0xd00..=0xd7f),
+        "Sinhala" | "Sinh" => |c| matches!(c as u32, 0xd81..=0xdf4),
+        "Lao" | "Laoo" => |c| matches!(c as u32, 0xe81..=0xedf),
+        "Tibetan" | "Tibt" => |c| matches!(c as u32, 0xf00..=0xfda),
+        "Myanmar" | "Mymr" => |c| matches!(c as u32, 0x1000..=0x109f),
+        "Ethiopic" | "Ethi" => |c| matches!(c as u32, 0x1200..=0x139f | 0x2d80..=0x2dde),
+        "Khmer" | "Khmr" => |c| matches!(c as u32, 0x1780..=0x17f9),
+        "Mongolian" | "Mong" => |c| matches!(c as u32, 0x1820..=0x18aa),
+        "Bopomofo" | "Bopo" => |c| matches!(c as u32, 0x3105..=0x312f | 0x31a0..=0x31bf),
+        "Thai" => |c| matches!(c as u32, 0xe01..=0xe5b), "Devanagari" | "Deva" => |c| matches!(c as u32, 0x900..=0x97f),
         _ => return None,
     })
 }
@@ -182,7 +224,7 @@ impl Reader<'_> {
                 if !self.eat('{') { return Err("Invalid property name".into()) }
                 let mut n = String::new();
                 while let Some(x) = self.peek() { self.at += 1; if x == '}' { break } n.push(x) }
-                let r = ranges_of(property(&n).ok_or("Invalid property name")?);
+                let r = match class(&n) { Some(r) => r, None => ranges_of(property(&n).ok_or("Invalid property name")?) };
                 if c == 'P' { flip(r) } else { r }
             }
             _ => return Ok(None),

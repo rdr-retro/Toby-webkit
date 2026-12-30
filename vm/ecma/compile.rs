@@ -91,14 +91,14 @@ enum Ctl<'a> {
 
 struct Fc<'a> { ops: Vec<Op>, consts: Vec<Val>, fns: Vec<Rc<Code>>, tags: Vec<Vec<(Option<Str>, Str)>>, views: Vec<Rc<Vec<View>>>, at: Vec<(u32, u32)>, free: u16, most: u16, ctl: Vec<Ctl<'a>>, labels: Vec<Key>, is_async: bool, gen: bool, derived: bool, done: Option<u16>, nums: QuickMap<u64, u32> }
 
-pub struct Compiler<'a> { names: &'a mut Names, scopes: Vec<Sc>, fcs: Vec<Fc<'a>>, src: Rc<str>, hidden: bool }
+pub struct Compiler<'a> { names: &'a mut Names, scopes: Vec<Sc>, fcs: Vec<Fc<'a>>, src: Rc<str>, hidden: bool, module: bool }
 
 /// Cómo se compila el nivel de fuera.
-pub enum Mode { Script, Eval(Rc<Vec<View>>), Lib }
+pub enum Mode { Script, Module, Eval(Rc<Vec<View>>), Lib }
 
 pub fn compile(p: &super::parse::Program, src: Rc<str>, names: &mut Names, mode: Mode) -> Rc<Code> {
     let hidden = matches!(mode, Mode::Lib);
-    let mut c = Compiler { names, scopes: vec![], fcs: vec![], src, hidden };
+    let mut c = Compiler { names, scopes: vec![], fcs: vec![], src, hidden, module: matches!(mode, Mode::Module) };
     let eval = matches!(mode, Mode::Eval(_));
     if let Mode::Eval(view) = &mode {
         for v in view.iter() {
@@ -134,7 +134,7 @@ pub fn compile(p: &super::parse::Program, src: Rc<str>, names: &mut Names, mode:
 }
 
 pub fn compile_fn(f: &Rc<Func>, src: Rc<str>, names: &mut Names) -> Rc<Code> {
-    let mut c = Compiler { names, scopes: vec![], fcs: vec![], src, hidden: false };
+    let mut c = Compiler { names, scopes: vec![], fcs: vec![], src, hidden: false, module: false };
     c.function(f)
 }
 
@@ -219,7 +219,8 @@ impl<'a> Compiler<'a> {
             self.op(Op::GetVar(h, 0));
             self.op(Op::HasWith(n));
             let no = self.jump(Op::JmpF);
-            match kind { 2 => self.op_at(Op::GetMethod(n, Cell::new(0)), at), _ => self.op_at(Op::GetProp(n, Cell::new(0)), at) }
+            // Una función importada no recibe `this`.
+            match kind { 2 if self.module => { self.op_at(Op::GetProp(n, Cell::new(0)), at); self.op(Op::Undef) } 2 => self.op_at(Op::GetMethod(n, Cell::new(0)), at), _ => self.op_at(Op::GetProp(n, Cell::new(0)), at) }
             ends.push(self.jump(Op::Jmp));
             self.land(no);
             self.op(Op::Pop);
