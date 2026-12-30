@@ -5,6 +5,19 @@ use super::{
     css_values::{color, length, split},
     Align, Display, Element, Float, Style,
 };
+static FAMILIES: std::sync::Mutex<Vec<std::sync::Arc<[String]>>> = std::sync::Mutex::new(Vec::new());
+/// Número de una lista como `"Google Sans", arial`: así viaja con cada estilo.
+fn family(list: &str) -> u16 {
+    let names: Vec<String> = split(list, ',').iter().map(|n| family_name(n)).filter(|n| !n.is_empty()).collect();
+    let Ok(mut all) = FAMILIES.lock() else { return 0 };
+    if let Some(i) = all.iter().position(|f| f[..] == names[..]) { return i as u16 + 1 }
+    if names.is_empty() || all.len() >= 60_000 { return 0 }
+    all.push(names.into());
+    all.len() as u16
+}
+pub(crate) fn family_name(n: &str) -> String { n.trim().trim_matches(['"', '\'']).split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase() }
+pub(crate) fn families(id: u16) -> std::sync::Arc<[String]> { FAMILIES.lock().ok().and_then(|f| f.get((id as usize).wrapping_sub(1)).cloned()).unwrap_or_else(|| Vec::new().into()) }
+
 #[derive(Clone, Debug)]
 pub(crate) struct Geometry {
     pub width_pct: Option<f32>,
@@ -65,6 +78,8 @@ pub(crate) struct Geometry {
     pub text_transform: u8,
     /// Letra de ancho fijo; se hereda.
     pub mono: bool,
+    /// Lista de familias pedida; ver `families`. 0: ninguna.
+    pub family: u16,
     /// 0 nada, 1 disco, 2 círculo, 3 cuadrado, 4 números, 5 letras, 6 romanos.
     pub list_style: u8,
     pub list_item: bool,
@@ -123,7 +138,7 @@ impl Default for Geometry {
             z_index: 0, z_set: false, shadow: None, translate: (0., 0.),
             translate_pct: (0., 0.), rotate: 0., origin: (0.5, 0.5), wrap: false, min_pct: None, bg_image: String::new(),
             text_transform: 0,
-            mono: false, list_style: 1, list_item: false, contents: false, moves: false,
+            family: 0, mono: false, list_style: 1, list_item: false, contents: false, moves: false,
             pad_pct: [None; 4], margin_pct: [None; 4], row_gap: 0., reverse: false,
             basis: None, basis_pct: None, align_content: 0, justify_items: 0, justify_self: 0,
             clear: 0, break_word: false, columns: Tracks::default(), rows: Tracks::default(),
@@ -406,8 +421,8 @@ impl Style {
             "font-size" => self.size = from.size,
             "font-weight" => self.bold = from.bold,
             "font-style" => g.italic = f.italic,
-            "font-family" => g.mono = f.mono,
-            "font" => (self.size, self.bold, g.italic, g.mono, g.line) = (from.size, from.bold, f.italic, f.mono, f.line),
+            "font-family" => (g.mono, g.family) = (f.mono, f.family),
+            "font" => (self.size, self.bold, g.italic, g.mono, g.family, g.line) = (from.size, from.bold, f.italic, f.mono, f.family, f.line),
             "line-height" => g.line = f.line,
             "text-align" => (self.align, g.moves) = (from.align, f.moves),
             "text-transform" => g.text_transform = f.text_transform,
@@ -505,6 +520,7 @@ impl Style {
             "font-family" => {
                 self.layout.mono = ["monospace", "mono", "courier", "consolas", "menlo"].iter().any(|f| v.contains(f))
                     && !v.starts_with("system-ui");
+                self.layout.family = family(v);
             }
             "list-style" | "list-style-type" => {
                 for w in words() {
@@ -668,6 +684,8 @@ impl Style {
                         self.bold = bold;
                         self.layout.italic = italic;
                         self.line_height(line, d);
+                        // Detrás de la medida va la familia.
+                        if let Some(at) = v.find(part) { let rest = v[at + part.len()..].trim(); if !rest.is_empty() { self.property("font-family", rest, d, parent) } }
                         break;
                     }
                     bold |= part == "bold" || part.parse::<u16>().is_ok_and(|w| w >= 600);

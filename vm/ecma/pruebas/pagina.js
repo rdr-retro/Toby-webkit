@@ -42,6 +42,7 @@ t('script puesto', 'var s=document.createElement("script");s.textContent="window
 t('script con innerHTML', 'window.no=1;zona.innerHTML="<script>window.no=2<\\/script>";return window.no', 1);
 t('listas de palabras', 'var f=document.createElement("iframe");f.sandbox="allow-forms";f.sandbox.add("allow-scripts");zona.classList="a b";var r=f.getAttribute("sandbox")+zona.className;zona.className="";return r', 'allow-forms allow-scriptsa b');
 t('tiempos de carga', 'var n=performance.getEntriesByType("navigation")[0];return [typeof n.connectStart,typeof n.requestStart,n.loadEventEnd,n instanceof PerformanceEntry,Number.isInteger(performance.timing.navigationStart)].join()', 'number,number,0,true,true');
+t('cierres en un dibujo', 'zona.innerHTML="<svg><path d=M0/ /><g><circle/></g><rect/></svg><p/>x";return zona.querySelector("svg").children.length+zona.querySelector("p").textContent', '3x');
 t('historial', 'var l=[],f=history.replaceState;history.replaceState=function(){l.push(1);return f.apply(this,arguments)};history.replaceState({a:1},"","?z");delete history.replaceState;return l+history.state.a+location.search', '11?z');
 t('clases de letras', 'return [/^[\\p{Mn}\\p{Mc}\\p{Me}]$/u.test("\\u0301"),/\\p{Lu}/u.test("ñ"),/^\\p{L}+$/u.test("Ñandú"),/\\p{Sc}/u.test("€"),/\\p{P}/u.test("$"),/\\p{gc=Nd}/u.test("٣"),/^\\p{Script=Syriac}$/u.test("\\u0710")].join()', 'true,false,true,true,false,true,true');
 var pasos = [];

@@ -1,6 +1,6 @@
 //! Portable WebView DOM, computed styles, visual tree and accessible text.
 #[path = "css_box.rs"]
-mod css_box;
+pub(crate) mod css_box;
 pub(crate) mod css_grid;
 #[path = "css_selectors.rs"]
 mod css_selectors;
@@ -55,7 +55,14 @@ pub(crate) struct Page {
     /// Densidad efectiva (px dispositivo por px CSS) tras aplicar
     /// el meta viewport: en móvil, width=850 escala el layout.
     pub density: f32,
+    /// Fuentes que declaran sus estilos.
+    pub faces: Vec<FontFace>,
 }
+
+/// `@font-face`: una familia, para qué letras sirve y dónde está.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FontFace { pub family: String, pub weight: (u16, u16), pub italic: bool, pub ranges: Vec<(u32, u32)>, pub url: String }
+
 
 #[derive(Debug, Clone)]
 struct Element {
@@ -297,6 +304,9 @@ fn parse_document(src: &str) -> Element {
             p.pos += 1;
             let tag = p.read_name().to_ascii_lowercase();
             let attrs = p.read_attrs();
+            // En un dibujo, `/>` cierra de verdad; en HTML no significa nada.
+            let drawn = matches!(tag.as_str(), "svg" | "math") || stack.iter().rev().find(|e| matches!(e.tag.as_str(), "svg" | "math" | "foreignobject")).is_some_and(|e| e.tag != "foreignobject");
+            let shut = drawn && p.pos > 0 && p.chars.get(p.pos - 1) == Some(&'/');
             p.eat('>');
             if is_block(&tag) || tag == "li" {
                 if let Some(i) = stack.iter().rposition(|e| e.tag == "p") {
@@ -323,6 +333,10 @@ fn parse_document(src: &str) -> Element {
                 attrs,
                 children: vec![],
             };
+            if shut {
+                stack.last_mut().unwrap().children.push(Node::Element(el));
+                continue;
+            }
             if matches!(el.tag.as_str(), "style" | "script" | "title" | "textarea") {
                 let mut text = p.take_raw_close(&el.tag);
                 if matches!(el.tag.as_str(), "title" | "textarea") {
@@ -677,6 +691,7 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &css_selectors::Sheet
             nowrap: parent.layout.nowrap,
             text_transform: parent.layout.text_transform,
             mono: parent.layout.mono,
+            family: parent.layout.family,
             list_style: parent.layout.list_style,
             moves: parent.layout.moves,
             hidden: parent.layout.hidden,
@@ -917,26 +932,64 @@ fn visible_text(el: &Element) -> String {
     out
 }
 
-fn paths(el: &Element, inherited: u32, out: &mut Vec<(u32, Vec<Vec<(f32, f32)>>)>) {
-    // fill propio del path o heredado del <g>/<svg>: el logotipo de
-    // Google lleva un color por letra y sin esto sale negro.
-    let fill = el
-        .attr("fill")
-        .and_then(css_values::color)
-        .unwrap_or(inherited);
-    if el.tag == "path" && el.attr("fill") != Some("none") {
-        // Subpaths of one path fill together (even-odd): the inner
-        // contour of a letter like "o" is a hole, not a filled disc.
-        let group = svg::polygons(el.attr("d").unwrap_or(""));
-        if !group.is_empty() {
-            out.push((fill, group));
+type Shapes = Vec<(u32, Vec<Vec<(f32, f32)>>)>;
+/// Color y trazo que un dibujo hereda de los grupos donde está.
+#[derive(Clone, Copy)]
+struct Ink { fill: Option<u32>, stroke: Option<u32>, wide: f32, alpha: f32, text: u32 }
+
+/// Formas de un SVG, cada una con su color. Un trazo sale como polígonos.
+fn paths(el: &Element, mut ink: Ink, out: &mut Shapes) {
+    if out.len() > 20_000 || matches!(el.tag.as_str(), "defs" | "clippath" | "mask" | "symbol" | "lineargradient" | "radialgradient" | "pattern" | "marker") { return }
+    let style = el.attr("style").unwrap_or("");
+    let get = |k: &str| style.split(';').filter_map(|p| p.split_once(':')).find(|p| p.0.trim().eq_ignore_ascii_case(k)).map(|p| p.1.trim()).or_else(|| el.attr(k).map(str::trim));
+    if get("display") == Some("none") { return }
+    let paint = |v: Option<&str>, old: Option<u32>| match v { None | Some("inherit") => old, Some("none" | "transparent") => None, Some(v) if v.eq_ignore_ascii_case("currentcolor") => Some(ink.text), Some(v) => css_values::color(v).or(old) };
+    let part = |k: &str| get(k).and_then(|v| match v.strip_suffix('%') { Some(p) => p.parse::<f32>().ok().map(|p| p / 100.), None => v.parse().ok() }).map_or(1., |v: f32| v.clamp(0., 1.));
+    let (fill, stroke) = (paint(get("fill"), ink.fill), paint(get("stroke"), ink.stroke));
+    if let Some(w) = get("stroke-width").and_then(|v| v.trim_end_matches("px").parse().ok()) { ink.wide = w }
+    (ink.fill, ink.stroke, ink.alpha) = (fill, stroke, ink.alpha * part("opacity"));
+    let see = |c: u32, k: f32| c & 0xff_ffff | (((c >> 24) as f32 * ink.alpha * k).round() as u32) << 24;
+    let n = |k: &str| el.attr(k).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.);
+    let round = |cx: f32, cy: f32, rx: f32, ry: f32| -> Vec<(f32, f32)> { (0..48).map(|i| { let a = i as f32 * std::f32::consts::TAU / 48.; (cx + rx * a.cos(), cy + ry * a.sin()) }).collect() };
+    // Cada forma y si se cierra al trazarla.
+    let (shape, closed) = match el.tag.as_str() {
+        "path" => { let d = el.attr("d").unwrap_or(""); (svg::polygons(d), d.contains(['z', 'Z'])) }
+        "circle" if n("r") > 0. => (vec![round(n("cx"), n("cy"), n("r"), n("r"))], true),
+        "ellipse" if n("rx") > 0. && n("ry") > 0. => (vec![round(n("cx"), n("cy"), n("rx"), n("ry"))], true),
+        "rect" if n("width") > 0. && n("height") > 0. => {
+            let (x, y, w, h) = (n("x"), n("y"), n("width"), n("height"));
+            let rx = if el.attr("rx").is_some() { n("rx") } else { n("ry") }.clamp(0., w / 2.);
+            let ry = if el.attr("ry").is_some() { n("ry") } else { n("rx") }.clamp(0., h / 2.);
+            let corner = |cx: f32, cy: f32, from: f32| (0..=6).map(move |i| { let a = (from + i as f32 / 6.) * std::f32::consts::FRAC_PI_2; (cx + rx * a.cos(), cy + ry * a.sin()) });
+            (vec![if rx <= 0. || ry <= 0. { vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)] } else { corner(x + w - rx, y + h - ry, 0.).chain(corner(x + rx, y + h - ry, 1.)).chain(corner(x + rx, y + ry, 2.)).chain(corner(x + w - rx, y + ry, 3.)).collect() }], true)
         }
+        "line" => (vec![vec![(n("x1"), n("y1")), (n("x2"), n("y2"))]], false),
+        "polygon" | "polyline" => { let v: Vec<f32> = el.attr("points").unwrap_or("").split([' ', ',', '\n', '\t']).filter_map(|x| x.parse().ok()).collect(); (vec![v.chunks_exact(2).map(|p| (p[0], p[1])).collect()], el.tag == "polygon") }
+        _ => (vec![], false),
+    };
+    if !shape.is_empty() || el.tag == "path" {
+        // Los huecos de una letra van con ella: se rellenan juntos.
+        if let Some(c) = fill.filter(|_| el.tag != "line") { let c = see(c, part("fill-opacity")); if c >> 24 != 0 && !shape.is_empty() { out.push((c, shape.clone())) } }
+        if let Some(c) = stroke.filter(|_| ink.wide > 0.) { let c = see(c, part("stroke-opacity")); if c >> 24 != 0 { let lines = if el.tag == "path" { svg::strokes(el.attr("d").unwrap_or("")) } else { shape.clone() }; for line in &lines { trace(line, closed, ink.wide / 2., c, out) } } }
     }
     for child in &el.children {
-        if let Node::Element(c) = child {
-            paths(c, fill, out);
-        }
+        if let Node::Element(c) = child { paths(c, ink, out) }
     }
+}
+/// Una línea con grosor: un rectángulo por tramo y un círculo en cada unión.
+fn trace(line: &[(f32, f32)], closed: bool, half: f32, color: u32, out: &mut Shapes) {
+    let mut pts: Vec<(f32, f32)> = Vec::new();
+    for p in line { if pts.last().is_none_or(|q| (p.0 - q.0).hypot(p.1 - q.1) > half * 0.05) { pts.push(*p) } }
+    if closed && pts.len() > 2 { pts.push(pts[0]) }
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let l = (b.0 - a.0).hypot(b.1 - a.1);
+        if l <= 0. { continue }
+        let (nx, ny) = (-(b.1 - a.1) / l * half, (b.0 - a.0) / l * half);
+        out.push((color, vec![vec![(a.0 + nx, a.1 + ny), (b.0 + nx, b.1 + ny), (b.0 - nx, b.1 - ny), (a.0 - nx, a.1 - ny)]]));
+    }
+    if pts.len() < 3 { return }
+    for p in &pts[1..pts.len() - if closed { 0 } else { 1 }] { out.push((color, vec![(0..12).map(|i| { let a = i as f32 * std::f32::consts::TAU / 12.; (p.0 + half * a.cos(), p.1 + half * a.sin()) }).collect()])) }
 }
 
 impl Visual {
@@ -1015,7 +1068,9 @@ impl Visual {
                 if coords.len() == 4 && coords[2] > 0. && coords[3] > 0. {
                     view.copy_from_slice(&coords);
                 }
-                paths(el, style.layout.fill.unwrap_or(style.color), &mut polygons);
+                // Sin `fill`, la inicial es negra; `currentColor` es la de la letra.
+                let fill = if el.attr("fill") == Some("none") { None } else { Some(style.layout.fill.unwrap_or(style.color)) };
+                paths(el, Ink { fill, stroke: None, wide: 1., alpha: 1., text: style.color }, &mut polygons);
                 String::new()
             }
             _ => attr("placeholder").into(),
@@ -1218,6 +1273,7 @@ impl Builder {
             blocks,
             background: self.background,
             density: 1.,
+            faces: vec![],
         }
     }
 }
@@ -3583,6 +3639,7 @@ fn put_frames(page: &mut Page, frames: Vec<live::FrameView>, density: f32) {
         if g.position == 0 { (g.position, g.inset, g.inset_pct) = (1, [None; 4], [None; 4]) }
         (g.overflow_hidden, g.scrolls) = (true, !f.still);
         if let Some(b) = inner.background { style.background = Some(b) }
+        for f in inner.faces { if !page.faces.contains(&f) { page.faces.push(f) } }
         page.sending.extend(inner.sending);
         page.controls.extend(inner.controls.into_iter().map(|mut c| { c.form = c.form.map(|n| n + forms); c }));
         let list: Vec<Visual> = inner.visuals.into_iter().map(|mut v| {
@@ -3608,6 +3665,45 @@ fn put_frames(page: &mut Page, frames: Vec<live::FrameView>, density: f32) {
     STYLE_SHEET.set(main);
 }
 
+thread_local! { static FACES: std::cell::RefCell<Vec<(u64, Vec<FontFace>)>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
+fn font_faces(css: &str, base: &str) -> Vec<FontFace> {
+    let mut out = Vec::new();
+    for part in css.split("@font-face").skip(1).take(3000) {
+        let Some(body) = part.trim_start().strip_prefix('{').and_then(|b| b.split_once('}')) else { continue };
+        let mut f = FontFace { family: String::new(), weight: (400, 400), italic: false, ranges: vec![], url: String::new() };
+        // Una dirección `data:` lleva puntos y coma dentro.
+        for d in css_values::split(body.0, ';') {
+            let Some((k, v)) = d.split_once(':') else { continue };
+            let v = v.trim();
+            match k.trim().to_ascii_lowercase().as_str() {
+                "family" | "font-family" => f.family = css_box::family_name(v),
+                "font-style" => f.italic = v.starts_with("italic") || v.starts_with("oblique"),
+                "font-weight" => { let w: Vec<u16> = v.split_whitespace().filter_map(|w| match w { "normal" => Some(400), "bold" => Some(700), w => w.parse::<f32>().ok().map(|n| n as u16) }).collect(); if let (Some(a), Some(b)) = (w.first(), w.last()) { f.weight = (*a, *b) } }
+                "unicode-range" => f.ranges = v.split(',').filter_map(|r| {
+                    let r = r.trim().get(2..)?;
+                    let hex = |s: &str| u32::from_str_radix(s, 16).ok();
+                    Some(match r.split_once('-') { Some((a, b)) => (hex(a)?, hex(b)?), None => (hex(&r.replace('?', "0"))?, hex(&r.replace('?', "F"))?) })
+                }).collect(),
+                "src" => {
+                    // La primera que sepamos leer.
+                    for s in css_values::split(v, ',') {
+                        let Some((u, rest)) = s.trim().strip_prefix("url(").and_then(|s| s.split_once(')')) else { continue };
+                        let u = u.trim().trim_matches(['"', '\'']);
+                        let kind = rest.to_ascii_lowercase();
+                        let path = u.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+                        let known = if kind.contains("format") { ["woff2", "truetype", "opentype"].iter().any(|k| kind.contains(k)) } else { ![".woff", ".eot", ".svg"].iter().any(|e| path.ends_with(e)) };
+                        if known { f.url = if u.starts_with("data:") { u.to_owned() } else { resolve_url(base, u) }; break }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !f.family.is_empty() && !f.url.is_empty() { out.push(f) }
+    }
+    out
+}
+
 /// De los elementos, con sus estilos, a lo que hay que dibujar.
 #[allow(clippy::too_many_arguments)]
 fn draw_tree(root: &mut Node, title: String, scripts: (usize, usize), quirks: bool, enabled: bool, base: &str, density: f32, viewport: (f32, f32)) -> Page {
@@ -3624,6 +3720,13 @@ fn draw_tree(root: &mut Node, title: String, scripts: (usize, usize), quirks: bo
     (viewport.0.to_bits(), viewport.1.to_bits()).hash(&mut key);
     for source in &sources { (&source.text, &source.base).hash(&mut key) }
     let key = key.finish();
+    let faces = FACES.with_borrow_mut(|f| {
+        if !f.iter().any(|x| x.0 == key) {
+            if f.len() > 40 { f.clear() }
+            f.push((key, sources.iter().flat_map(|s| font_faces(&s.text, &s.base)).collect()));
+        }
+        f.iter().find(|x| x.0 == key).map(|x| x.1.clone()).unwrap_or_default()
+    });
     let ready = STYLE_SHEET.with_borrow_mut(|s| s.take()).filter(|s| s.0 == key).map(|s| s.1);
     let rules = ready.unwrap_or_else(|| {
         let mut rules = Vec::new();
@@ -3654,6 +3757,7 @@ fn draw_tree(root: &mut Node, title: String, scripts: (usize, usize), quirks: bo
     );
     if STYLE_KEEP.get() { STYLE_SHEET.set(Some((key, rules))) }
     let mut page = builder.finish(title, scripts);
+    page.faces = faces;
     page.density = density;
     page.sending = found.forms;
     page.controls = found.controls;
@@ -3678,6 +3782,7 @@ pub(crate) fn empty_page(title: &str) -> Page {
         links: Vec::new(),
         background: None,
         density: 1.,
+        faces: vec![],
     }
 }
 
@@ -4258,6 +4363,24 @@ mod tests {
         let page = render_with_scripts(html, "", 1., true);
         assert_eq!(page.scripts, (1, 1), "{:?}", page.script_log);
         assert_eq!(page.text, "v=14:ok");
+    }
+
+    #[test]
+    fn svg_shapes_keep_their_ink() {
+        let page = render_html("<div style='color:#00ff00'><svg viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2><circle cx=12 cy=12 r=4 /><path d='M1 1h4' opacity=.5 /><rect width=5 height=5 fill=#ff0000 fill-opacity=.5 stroke=none /><defs><path fill=red d='M0 0h9v9z'/></defs></svg></div>", "", 800, 1.);
+        let list = page.visuals.iter().find_map(|v| match v { Visual::Box { tag, polygons, .. } if tag == "svg" => Some(polygons.clone()), _ => None }).unwrap();
+        assert!(list.iter().filter(|p| p.0 == 0xff00ff00).count() > 40, "el círculo es solo contorno");
+        assert_eq!(list.iter().filter(|p| p.0 == 0x8000ff00).count(), 1);
+        assert_eq!(list.iter().filter(|p| p.0 & 0xffffff == 0xff0000).map(|p| (p.0 >> 24, p.1[0].len())).collect::<Vec<_>>(), [(0x80, 4)]);
+    }
+
+    #[test]
+    fn font_faces_say_what_they_are_for() {
+        let f = font_faces("@font-face{font-family:'Google  Sans';font-style:italic;font-weight:400 700;src:local('x'),url(a.woff) format('woff'),url(//f.org/b.woff2) format('woff2');unicode-range:U+0-7F,U+26?,U+2122}@font-face{font-family:x;src:url(\"data:font/woff2;base64,AA==\")}@font-face{font-family:y;src:url(z.eot)}", "https://e.org/c/d.css");
+        assert_eq!(f.len(), 2);
+        assert_eq!((f[0].family.as_str(), f[0].weight, f[0].italic, f[0].url.as_str()), ("google sans", (400, 700), true, "https://f.org/b.woff2"));
+        assert_eq!(f[0].ranges, [(0, 0x7f), (0x260, 0x26f), (0x2122, 0x2122)]);
+        assert_eq!(f[1].url, "data:font/woff2;base64,AA==");
     }
 
     #[test]

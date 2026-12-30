@@ -91,6 +91,7 @@ impl ElementData {
             self.style.layout.italic,
             self.style.layout.mono,
         )
+        .of(self.style.layout.family)
     }
 }
 
@@ -247,6 +248,29 @@ impl Tree {
     }
 }
 
+/// Fuentes de la página que hacen falta para las letras que se ven.
+pub fn faces_used(tree: &Tree, faces: &[web::FontFace]) -> Vec<web::FontFace> {
+    let mut need: HashMap<(u16, bool, bool), HashSet<char>> = HashMap::new();
+    for e in &tree.elems {
+        let g = &e.style.layout;
+        if g.family == 0 { continue }
+        let set = need.entry((g.family, e.style.bold, g.italic)).or_default();
+        for c in &e.children { if let Child::Text(t) = c { set.extend(t.chars()) } }
+        set.extend(e.label.chars().chain(e.value.chars()));
+    }
+    let mut out: Vec<web::FontFace> = Vec::new();
+    for ((family, bold, italic), letters) in need {
+        for name in web::css_box::families(family).iter() {
+            // De cada letra, la variante más parecida a la pedida.
+            let fits: Vec<&web::FontFace> = faces.iter().filter(|f| f.family == *name).collect();
+            let far = |f: &web::FontFace| { let want = if bold { 700 } else { 400u16 }; (f.italic != italic, if want < f.weight.0 { f.weight.0 - want } else { want.saturating_sub(f.weight.1) }) };
+            let Some(best) = fits.iter().map(|f| far(f)).min() else { continue };
+            for f in fits.iter().filter(|f| far(f) == best && (f.ranges.is_empty() || letters.iter().any(|c| f.ranges.iter().any(|r| (r.0..=r.1).contains(&(*c as u32)))))) { if !letters.is_empty() && !out.contains(f) { out.push((*f).clone()) } }
+        }
+    }
+    out
+}
+
 pub use crate::flow::Fragment;
 
 pub fn compute_layout(
@@ -293,7 +317,6 @@ struct Painter<'a> {
     scrollers: Vec<Scroller>,
     /// Lo que se pinta después, por encima de lo normal.
     layers: Vec<Layer>,
-    turn: usize,
     /// Grupos transparentes que quedan: cada uno cuesta un lienzo.
     veils: usize,
     /// Medida de la caja que contiene a la que se va a pintar.
@@ -302,6 +325,7 @@ struct Painter<'a> {
     bottom: f32,
 }
 
+/// `turn` es su lugar en el documento: a igual número, manda el que va después.
 /// Caja que va en otra capa, con todo lo necesario para pintarla en su turno.
 struct Layer { idx: usize, x: f32, y: f32, shift: f32, z: i32, turn: usize, clips: Clips, around: (f32, f32) }
 const MOST_VEILS: usize = 24;
@@ -331,7 +355,6 @@ pub fn paint_page(
         hits: Vec::new(),
         scrollers: Vec::new(),
         layers: Vec::new(),
-        turn: 0,
         veils: MOST_VEILS,
         around: (0.0, 0.0),
         scroll_y,
@@ -487,8 +510,7 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
 
     if !b.anon && !b.holder && depth > 0 && (g.position != 0 && g.z_index >= 0 || g.position == 3 || g.opacity < 1.0) {
         let (y, shift, clips) = if g.position == 3 { (base_y + shift, 0.0, self.canvas.clips().outer()) } else { (base_y, shift, self.canvas.clips()) };
-        self.turn += 1;
-        self.layers.push(Layer { idx, x: base_x, y, shift, z: if g.position == 0 { 0 } else { g.z_index }, turn: self.turn, clips, around });
+        self.layers.push(Layer { idx, x: base_x, y, shift, z: if g.position == 0 { 0 } else { g.z_index }, turn: b.node, clips, around });
         return;
     }
     // Con número propio, fija o transparente, reparte sus capas ella misma.

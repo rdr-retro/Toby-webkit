@@ -1107,13 +1107,32 @@ fn decode_inline_image(raw_src: &str) -> Option<RgbaImage> {
     decode_image(&raw)
 }
 
+/// Fuente de una página, ya lista para usar. Se guarda por si la pide otra.
+pub fn fetch_font(url: &str) -> Option<Vec<u8>> {
+    static KEPT: std::sync::Mutex<Vec<(String, std::sync::Arc<Vec<u8>>)>> = std::sync::Mutex::new(Vec::new());
+    if let Some(d) = KEPT.lock().ok()?.iter().find(|k| k.0 == url).map(|k| k.1.clone()) { return Some(d.to_vec()) }
+    let raw = if let Some((_, b)) = url.strip_prefix("data:").and_then(|u| u.split_once(";base64,")) { base64_decode(b).ok()? } else {
+        if !valid(url) { return None }
+        let (raw, status, _, _) = transfer(url, None, None, true, false, None).ok()?;
+        if status != "200" { return None }
+        raw
+    };
+    let data = crate::woff::open(&raw)?;
+    if let Ok(mut k) = KEPT.lock() { if k.iter().map(|x| x.1.len()).sum::<usize>() > 64 << 20 { k.clear() } k.push((url.to_owned(), std::sync::Arc::new(data.clone()))) }
+    Some(data)
+}
+
 pub struct ImageLoaded {
     pub page_id: u64,
     pub key: String,
     pub image: RgbaImage,
 }
 
-/// Fetches up to 10 images for a page in background threads.
+/// Cuántas imágenes baja una página, y cuántas a la vez.
+const MOST_IMAGES: usize = 400;
+const IMAGES_AT_ONCE: usize = 8;
+
+/// Fetches the images of a page in background threads.
 /// Never writes to the shared cookie jar: same-origin requests read a temporary
 /// copy and cross-origin requests carry no cookies at all.
 pub fn fetch_images_async(
@@ -1126,7 +1145,7 @@ pub fn fetch_images_async(
     std::thread::spawn(move || {
         let page_origin = origin_of(&page_url);
         let mut list = Vec::new();
-        for key in candidates.into_iter().take(10) {
+        for key in candidates.into_iter().take(MOST_IMAGES) {
             if key.starts_with("data:image/") && key.contains(";base64,") {
                 if let Some(img) = decode_inline_image(&key) {
                     let _ = tx.send(ImageLoaded {
@@ -1161,21 +1180,20 @@ pub fn fetch_images_async(
             }
         });
 
+        // Por orden: las de arriba se ven antes.
+        let queue = std::sync::Mutex::new(list.into_iter());
         std::thread::scope(|scope| {
-            for (key, same_origin) in list {
-                let tx = tx.clone();
-                let jar_ref = if same_origin {
-                    tmp_jar.as_deref()
-                } else {
-                    None
-                };
-                scope.spawn(move || {
+            for _ in 0..IMAGES_AT_ONCE {
+                let (tx, queue, tmp_jar) = (tx.clone(), &queue, &tmp_jar);
+                scope.spawn(move || while let Some((key, same_origin)) = { let next = queue.lock().ok().and_then(|mut q| q.next()); next } {
+                    let jar_ref = if same_origin { tmp_jar.as_deref() } else { None };
                     for attempt in 0..2 {
                         match transfer(&key, jar_ref, None, true, false, None) {
                             Ok((raw, status, _, _)) => {
                                 if status == "200" {
                                     if let Some(image) = decode_image(&raw) {
-                                        let _ = tx.send(ImageLoaded { page_id, key, image });
+                                        // Si nadie escucha, la página se ha cerrado.
+                                        if tx.send(ImageLoaded { page_id, key, image }).is_err() { return }
                                     }
                                 }
                                 break;

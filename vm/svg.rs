@@ -69,6 +69,8 @@ impl Reader<'_> {
 
 #[derive(Default)]
 struct Path {
+    /// Guarda también lo que no encierra nada.
+    thin: bool,
     outlines: Vec<Outline>,
     current: Outline,
     used: usize,
@@ -85,10 +87,10 @@ impl Path {
     }
 
     fn finish(&mut self) {
-        if self.current.first() == self.current.last() {
+        if self.current.len() > 1 && self.current.first() == self.current.last() {
             self.current.pop();
         }
-        if self.current.len() >= 3 {
+        if self.current.len() >= if self.thin { 2 } else { 3 } {
             self.outlines.push(std::mem::take(&mut self.current));
         } else {
             self.current.clear();
@@ -251,6 +253,14 @@ impl Path {
         self.finish();
         Some(())
     }
+}
+
+/// Los tramos de un trazo: valen también los de dos puntos.
+pub(super) fn strokes(d: &str) -> Vec<Vec<(f32, f32)>> {
+    if d.len() > 512 * 1024 { return vec![] }
+    let mut path = Path { thin: true, ..Path::default() };
+    let _ = path.read(Reader(d.as_bytes()));
+    path.outlines
 }
 
 /// Each vector is one filled subpath, implicitly closed by the drawing host.

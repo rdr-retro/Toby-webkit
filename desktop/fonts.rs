@@ -34,9 +34,13 @@ pub struct FontKey {
     pub bold: bool,
     pub italic: bool,
     pub mono: bool,
+    /// Familia que pide la página; 0 si ninguna.
+    family: u16,
 }
 
 impl FontKey {
+    pub fn of(self, family: u16) -> Self { Self { family, ..self } }
+
     pub fn new(size: f32, bold: bool, italic: bool, mono: bool) -> Self {
         let px = if size.is_finite() {
             size.clamp(1.0, 400.0)
@@ -48,6 +52,7 @@ impl FontKey {
             bold,
             italic,
             mono,
+            family: 0,
         }
     }
 
@@ -71,8 +76,14 @@ struct ShapedGlyph {
 
 type Shape = (Rc<[ShapedGlyph]>, f32);
 
+/// Fuente traída por una página, y para qué sirve.
+struct WebFace { font: usize, bold: bool, italic: bool, ranges: Vec<(u32, u32)>, joins: crate::woff::Ligatures }
+
 pub struct FontBook {
     fonts: Vec<FontArc>,
+    web: HashMap<String, Vec<WebFace>>,
+    /// Familias ya buscadas: qué nombres suyos hay.
+    named: RefCell<HashMap<u16, Rc<[String]>>>,
     /// Em-to-pixel scale factor per font at a given CSS px size depends only
     /// on units_per_em; we compute `PxScale` on the fly (cheap arithmetic).
     shapes: RefCell<HashMap<FontKey, HashMap<Box<str>, Shape>>>,
@@ -101,11 +112,49 @@ impl FontBook {
         }
         Self {
             fonts,
+            web: HashMap::new(),
+            named: RefCell::new(HashMap::new()),
             shapes: RefCell::new(HashMap::new()),
             stamps: RefCell::new(HashMap::new()),
             outlines: RefCell::new(HashMap::new()),
         }
     }
+
+    /// Añade una fuente de la página. Lo ya medido deja de valer.
+    pub fn add(&mut self, face: &crate::web::FontFace, data: Vec<u8>) -> bool {
+        let joins = crate::woff::ligatures(&data);
+        let Ok(font) = FontArc::try_from_vec(data) else { return false };
+        self.fonts.push(font);
+        self.web.entry(face.family.clone()).or_default().push(WebFace { font: self.fonts.len() - 1, bold: face.weight.0 >= 600, italic: face.italic, ranges: face.ranges.clone(), joins });
+        self.forget();
+        true
+    }
+    /// Al cambiar de página, las suyas se van con ella.
+    pub fn clear_web(&mut self) {
+        if self.web.is_empty() { return }
+        self.web.clear();
+        self.fonts.truncate(F_SERIF_ITALIC + 1);
+        self.forget();
+    }
+    fn forget(&mut self) {
+        self.named.borrow_mut().clear();
+        self.shapes.borrow_mut().clear();
+        self.stamps.borrow_mut().clear();
+        self.outlines.borrow_mut().clear();
+    }
+    fn names(&self, family: u16) -> Rc<[String]> {
+        self.named.borrow_mut().entry(family).or_insert_with(|| crate::web::css_box::families(family).iter().filter(|n| self.web.contains_key(*n)).cloned().collect::<Vec<_>>().into()).clone()
+    }
+    /// La de la página que mejor sirve para una letra.
+    fn web_face(&self, key: FontKey, ch: Option<char>) -> Option<&WebFace> {
+        if key.family == 0 || self.web.is_empty() { return None }
+        for name in self.names(key.family).iter() {
+            let best = self.web[name].iter().filter(|f| ch.is_none_or(|c| (f.ranges.is_empty() || f.ranges.iter().any(|r| (r.0..=r.1).contains(&(c as u32)))) && self.fonts[f.font].glyph_id(c).0 != 0)).min_by_key(|f| (f.italic != key.italic, f.bold != key.bold));
+            if best.is_some() { return best }
+        }
+        None
+    }
+    fn face_of(&self, font: usize) -> Option<&WebFace> { if font <= F_SERIF_ITALIC { return None } self.web.values().flatten().find(|f| f.font == font) }
 
     #[inline]
     fn units(&self, font: usize) -> f32 {
@@ -126,6 +175,7 @@ impl FontBook {
     }
 
     fn primary(&self, key: FontKey) -> usize {
+        if let Some(f) = self.web_face(key, Some('x')).or_else(|| self.web_face(key, None)) { return f.font }
         if key.mono {
             F_MONO
         } else if key.bold {
@@ -136,6 +186,7 @@ impl FontBook {
     }
 
     fn pick(&self, key: FontKey, ch: char) -> (usize, GlyphId) {
+        if let Some(f) = self.web_face(key, Some(ch)) { return (f.font, self.fonts[f.font].glyph_id(ch)) }
         let order: &[usize] = if key.mono {
             if key.bold {
                 &[F_MONO, F_BOLD, F_DROID_BOLD, F_SYMBOLS, F_SERIF]
@@ -175,11 +226,9 @@ impl FontBook {
         let mut out = Vec::with_capacity(text.len().min(256));
         let mut prev: Option<(usize, GlyphId)> = None;
         let mut x = 0.0f32;
-        for ch in text.chars() {
-            if Self::invisible(ch) {
-                continue;
-            }
-            let (fi, id) = self.pick(key, ch);
+        let mut list: Vec<(usize, GlyphId)> = text.chars().filter(|c| !Self::invisible(*c)).map(|c| self.pick(key, c)).collect();
+        if list.iter().any(|g| g.0 > F_SERIF_ITALIC) { self.join(&mut list) }
+        for (fi, id) in list {
             let sf = self.scaled(fi, px);
             if let Some((pfi, pid)) = prev {
                 if pfi == fi {
@@ -192,6 +241,23 @@ impl FontBook {
             prev = Some((fi, id));
         }
         (out, x)
+    }
+
+    /// Cambia las letras que van juntas por su dibujo: así se piden los iconos.
+    fn join(&self, list: &mut Vec<(usize, GlyphId)>) {
+        let mut at = 0;
+        while at < list.len() {
+            let (font, id) = list[at];
+            if let Some(set) = self.face_of(font).and_then(|f| f.joins.get(&id.0)) {
+                let fits = |rest: &[u16]| rest.len() < list.len() - at && rest.iter().zip(&list[at + 1..]).all(|(r, g)| g.0 == font && g.1 .0 == *r);
+                if let Some((rest, to)) = set.iter().filter(|l| fits(&l.0)).max_by_key(|l| l.0.len()) {
+                    let (n, to) = (rest.len(), *to);
+                    list[at].1 = GlyphId(to);
+                    list.drain(at + 1..at + 1 + n);
+                }
+            }
+            at += 1;
+        }
     }
 
     pub fn measure(&self, key: FontKey, text: &str) -> f32 {
@@ -231,7 +297,7 @@ impl FontBook {
             paint.anti_alias = true;
             let at = Transform::from_translate(-left as f32, -top as f32);
             pm.fill_path(&path, &paint, FillRule::Winding, at, None);
-            if key.bold && font != F_BOLD && font != F_DROID_BOLD {
+            if key.bold && font != F_BOLD && font != F_DROID_BOLD && !self.face_of(font).is_some_and(|f| f.bold) {
                 // Negrita fingida para las fuentes que no la tienen.
                 let stroke = Stroke { width: (key.px() * 0.038).max(0.5), ..Stroke::default() };
                 pm.stroke_path(&path, &paint, &stroke, at, None);
@@ -246,7 +312,7 @@ impl FontBook {
 
     fn place(&self, key: FontKey, font: usize, x: f32, y: f32) -> Transform {
         let s = self.em_scale(font, key.px());
-        Transform::from_row(s, 0.0, if key.italic { 0.21 * s } else { 0.0 }, -s, x, y)
+        Transform::from_row(s, 0.0, if key.italic && !self.face_of(font).is_some_and(|f| f.italic) { 0.21 * s } else { 0.0 }, -s, x, y)
     }
 
     /// Height of one natural line box when `line-height` is normal.

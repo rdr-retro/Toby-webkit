@@ -53,6 +53,7 @@ mod flow;
 mod layout;
 mod paint;
 mod window;
+mod woff;
 
 use chrome::MenuAction;
 use fields::{field_at, FieldRect, Fields, Outcome};
@@ -121,9 +122,15 @@ impl TabState {
     }
 }
 
+type NewFace = (u64, web::FontFace, Option<Vec<u8>>);
+
 struct Browser {
     jar: PathBuf,
     fonts: FontBook,
+    /// Fuentes de la página: las pedidas, y por dónde llegan.
+    faces: Vec<web::FontFace>,
+    asked_faces: Vec<web::FontFace>,
+    face_line: (mpsc::Sender<NewFace>, mpsc::Receiver<NewFace>),
     history: Vec<String>,
     hist_index: usize,
     current_url: String,
@@ -266,6 +273,9 @@ impl Browser {
         Self {
             jar,
             fonts,
+            faces: Vec::new(),
+            asked_faces: Vec::new(),
+            face_line: mpsc::channel(),
             history: Vec::new(),
             hist_index: 0,
             current_url: String::new(),
@@ -748,6 +758,7 @@ impl Browser {
 
     /// Lo que ha cambiado en la página desde la última vez.
     fn handle_open(&mut self, win: Option<&Window>) {
+        self.take_faces();
         self.tell_size();
         self.tell_rest();
         if let Some((wishes, url)) = self.open.as_mut().and_then(|o| o.early.take()) {
@@ -952,6 +963,9 @@ impl Browser {
         self.loading_since = Instant::now();
         self.error = None;
         self.images.clear();
+        self.fonts.clear_web();
+        self.faces.clear();
+        self.asked_faces.clear();
         self.image_dims.clear();
         self.pending_images.clear();
         self.pixmap_cache.clear();
@@ -1044,8 +1058,27 @@ impl Browser {
             page_title: page.title.clone(),
             tree,
         });
+        self.faces = page.faces.clone();
+        self.ask_faces();
         self.layout_dirty = true;
         self.paint_dirty = true;
+    }
+
+    /// Pide las fuentes que hacen falta para el texto que hay.
+    fn ask_faces(&mut self) {
+        let Some(view) = self.view.as_ref().filter(|_| !self.faces.is_empty()) else { return };
+        for f in layout::faces_used(&view.tree, &self.faces) {
+            if self.asked_faces.contains(&f) || self.asked_faces.len() >= 60 { continue }
+            self.asked_faces.push(f.clone());
+            let (tx, id) = (self.face_line.0.clone(), self.page_id);
+            std::thread::spawn(move || { let data = android::fetch_font(&f.url); let _ = tx.send((id, f, data)); });
+        }
+    }
+    fn take_faces(&mut self) {
+        while let Ok((id, face, data)) = self.face_line.1.try_recv() {
+            let Some(data) = data.filter(|_| id == self.page_id) else { continue };
+            if self.fonts.add(&face, data) { (self.layout_dirty, self.paint_dirty) = (true, true) }
+        }
     }
 
     fn handle_worker(&mut self, msg: WorkerMsg, win: &Window) {
@@ -1609,7 +1642,7 @@ fn run_headless_screenshot(
     let mut tree = Tree::from_visuals(&page.visuals, &final_url);
     tree.sync(&filled);
     let candidates = tree.image_candidates();
-    let expected = candidates.len().min(10);
+    let expected = candidates.len().min(60);
     let mut images: HashMap<String, image::RgbaImage> = HashMap::new();
     let mut image_dims: HashMap<String, (u32, u32)> = HashMap::new();
 
@@ -1641,6 +1674,11 @@ fn run_headless_screenshot(
         }
     }
 
+    let mut fonts = fonts;
+    std::thread::scope(|s| {
+        let got: Vec<_> = layout::faces_used(&tree, &page.faces).into_iter().take(60).map(|f| s.spawn(move || { let d = android::fetch_font(&f.url); (f, d) })).collect();
+        for g in got { if let Ok((f, Some(d))) = g.join() { fonts.add(&f, d); } }
+    });
     let mut pixmap_cache = HashMap::new();
     let (frags, root, _) = compute_layout(&tree, &fonts, &image_dims, vp);
     if std::env::var_os("TOBY_REGISTRO").is_some_and(|v| v == "cajas") {
@@ -2546,6 +2584,7 @@ mod tests {
             <div id=a style='position:absolute;z-index:9;left:0;top:0;width:50px;height:50px;background:#ff0000'></div><div style='position:fixed;z-index:5;left:0;top:0;width:100px;height:50px;background:#0000ff'></div>\
             <div style='position:relative;z-index:1;left:200px;top:0;width:50px;height:50px;background:#00ff00'><i style='position:absolute;z-index:99;left:0;top:0;width:20px;height:20px;background:#ff0000'></i></div><div style='position:absolute;z-index:2;left:200px;top:0;width:10px;height:10px;background:#0000ff'></div>\
             <div style='position:relative;left:300px;top:-50px;width:50px;height:50px'><i style='position:absolute;z-index:3;left:0;top:0;width:20px;height:20px;background:#ff0000'></i></div><div style='position:absolute;z-index:2;left:300px;top:0;width:50px;height:50px;background:#0000ff'></div>\
+            <div style='position:absolute;left:500px;top:0'><i style='position:relative;display:block;width:50px;height:50px;background:#ff0000'></i></div><div style='position:absolute;left:500px;top:0;width:50px;height:50px;background:#0000ff'></div>\
             <div style='position:absolute;left:400px;top:0;width:50px;height:50px;background:#000;opacity:.5'><i style='display:block;width:20px;height:20px;background:#fff'></i></div><script>1</script>";
         let (mut b, _rx) = alive(html);
         let c = b.render_frame().to_framebuffer();
@@ -2553,6 +2592,7 @@ mod tests {
         assert_eq!((at(10, 10), at(70, 10)), (0xff0000, 0x0000ff), "más número, más arriba, aunque la otra sea fija");
         assert_eq!((at(205, 5), at(215, 15)), (0x0000ff, 0xff0000), "lo de dentro no sale de su capa");
         assert_eq!((at(305, 5), at(340, 40)), (0xff0000, 0x0000ff), "sin número, sus hijos compiten fuera");
+        assert_eq!(at(510, 10), 0x0000ff, "a igual número, el último del documento");
         assert_eq!(at(410, 10), 0xffffff);
         assert!((0x7f..=0x81).contains(&(at(440, 40) & 0xff)), "{:x}", at(440, 40));
     }
@@ -2566,6 +2606,24 @@ mod tests {
         let at = |x: usize, y: usize| c[(y + chrome::TOP_PAD as usize) * b.win_size.0 as usize + x] & 0xff_ffff;
         assert_eq!((at(25, 25), at(85, 25), at(25, 85)), (0xff0000, 0x00ff00, 0x0000ff));
         until(&mut b, "medida", |b| says(b, "mide 10 0"));
+    }
+
+    #[test]
+    fn a_page_can_bring_its_own_font() {
+        let face = |family: &str, ranges| web::FontFace { family: family.into(), weight: (400, 400), italic: false, ranges, url: String::new() };
+        let mut book = FontBook::new();
+        let page = web::render_viewport("<p style='font:16px/1 \"Mi Letra\", serif'>hola</p><p style='font-family:otra'>hola</p>", "", 1.0, false, (800.0, 600.0));
+        let tree = Tree::from_visuals(&page.visuals, "");
+        let keys: Vec<_> = tree.elems.iter().filter(|e| e.tag == "p").map(|e| e.font_key()).collect();
+        let before = (book.measure(keys[0], "iiii"), book.measure(keys[1], "iiii"));
+        assert_eq!(layout::faces_used(&tree, &[face("mi letra", vec![]), face("nadie", vec![]), face("otra", vec![(0x400, 0x4ff)])]).len(), 1, "solo la que hace falta");
+        // La de ancho fijo se distingue enseguida por la medida.
+        assert!(book.add(&face("mi letra", vec![(0, 0x7f)]), include_bytes!("fonts/DroidSansMono.ttf").to_vec()));
+        assert!(book.measure(keys[0], "iiii") > before.0 * 1.5);
+        assert_eq!(book.measure(keys[1], "iiii"), before.1);
+        book.clear_web();
+        assert_eq!(book.measure(keys[0], "iiii"), before.0);
+        assert!(!book.add(&face("mi letra", vec![]), b"nada".to_vec()));
     }
 
     #[test]
