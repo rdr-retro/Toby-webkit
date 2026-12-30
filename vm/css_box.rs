@@ -274,32 +274,31 @@ impl Style {
                 self.margin = [8. * d, 0., 8. * d, 0.]
             }
             "input" | "button" | "textarea" | "select" => {
-                let btn =
-                    t == "button" || matches!(el.attr("type"), Some("submit" | "button" | "reset"));
+                let kind = el.attr("type").unwrap_or("").to_ascii_lowercase();
+                let btn = t == "button" || matches!(kind.as_str(), "submit" | "button" | "reset");
                 self.display = Display::InlineBlock;
-                self.size = 14. * d;
-                self.color = 0xff202732;
-                self.background = Some(if btn { 0xfff3f5f8 } else { 0xffffffff });
-                self.border_style = true;
-                self.border_width = d;
-                self.border_widths = [d; 4];
-                self.border_color = 0xffc0c8d3;
-                // UA fiel: botón 1px 6px, campo 1px 2px, radio pequeño.
-                self.padding = if btn {
-                    [d, 6. * d, d, 6. * d]
+                // La letra de los controles no es la de la página.
+                (self.size, self.bold, self.color) = (40. / 3. * d, false, 0xff000000);
+                (g.weight, g.letter, g.italic, g.mono, g.family, g.line, g.text_transform) = (0, 0., false, false, 0, None, 0);
+                self.align = if btn { Align::Center } else { Align::Left };
+                if t == "input" && matches!(kind.as_str(), "checkbox" | "radio") {
+                    self.margin = if kind == "radio" { [3. * d, 3. * d, 0., 5. * d] } else { [3. * d, 3. * d, 3. * d, 4. * d] };
+                } else if t == "input" && kind == "range" {
+                    self.margin = [2. * d; 4];
                 } else {
-                    [d, 2. * d, d, 2. * d]
-                };
-                g.radius = 2. * d;
-                g.border_box = btn || el.attr("type") == Some("search");
-                g.line = None;
-                if !btn && t != "select" {
-                    let cols = el
-                        .attr("size")
-                        .or_else(|| el.attr("cols"))
-                        .and_then(|n| n.parse::<u16>().ok())
-                        .unwrap_or(20);
-                    self.width = Some(cols as f32 * self.size * 0.55);
+                    self.background = Some(if btn { 0xffefefef } else { 0xffffffff });
+                    self.border_style = true;
+                    self.border_width = d;
+                    self.border_widths = [d; 4];
+                    self.border_color = 0xff767676;
+                    // Botón 1px 6px, campo 1px 2px.
+                    self.padding = if btn { [2. * d, 7. * d, 2. * d, 7. * d] } else { [2. * d, 3. * d, 2. * d, 3. * d] };
+                    g.radius = if btn { 3. * d } else { 0. };
+                    g.border_box = btn || kind == "search";
+                    if !btn && t != "select" {
+                        let cols = el.attr("size").or_else(|| el.attr("cols")).and_then(|n| n.parse::<u16>().ok()).unwrap_or(20);
+                        self.width = Some(cols as f32 * self.size * 0.55);
+                    }
                 }
             }
             "svg" | "img" => self.display = Display::InlineBlock,

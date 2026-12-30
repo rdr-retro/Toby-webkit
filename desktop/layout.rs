@@ -569,7 +569,7 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
     for sh in g.shadows.iter().rev() { self.canvas.draw_shadow(left, top, w, h, radius, *sh) }
 
     let control = is_control(e);
-    let mark = matches!(e.kind.as_str(), "checkbox" | "radio") && e.tag == "input";
+    let mark = matches!(e.kind.as_str(), "checkbox" | "radio" | "range") && e.tag == "input";
     if !mark { self.canvas.draw_box_frame(left, top, w, h, radius, bg, bws, s.border_color, false); }
     if let Some(i) = e.control.filter(|_| w > 0.0 && h > 0.0) {
         // Solo cuenta lo que se ve dentro de los recortes de sus padres.
@@ -765,7 +765,8 @@ fn paint_static_control(
     let inner_h = (h - bws[0] - bws[2]).max(1.0);
 
     if is_button(e) {
-        let _ = child_count;
+        // Con algo dentro, se pinta como cualquier caja.
+        if e.tag == "button" && child_count > 0 { return }
         let label = if !e.label.is_empty() { &e.label } else { &e.value };
         if label.is_empty() {
             return;
@@ -812,6 +813,17 @@ fn paint_static_control(
 
     if matches!(e.kind.as_str(), "checkbox" | "radio") {
         paint_check(e, canvas, left, top, w, h);
+        return;
+    }
+    if e.kind == "range" {
+        let (lo, hi) = (e.view[0], e.view[1].max(e.view[0]));
+        let at = e.value.trim().parse::<f32>().unwrap_or((lo + hi) / 2.0).clamp(lo, hi);
+        let part = if hi > lo { (at - lo) / (hi - lo) } else { 0.0 };
+        let (r, mid) = (8.0f32.min(w / 2.0), top + h / 2.0);
+        let x = left + r + (w - 2.0 * r) * part;
+        canvas.fill_round_rect(left, mid - 2.5, w, 5.0, 2.5, 0xffd3_d7dd);
+        canvas.fill_round_rect(left, mid - 2.5, x - left, 5.0, 2.5, 0xff17_62df);
+        canvas.fill_round_rect(x - r, mid - r, 2.0 * r, 2.0 * r, r, 0xff17_62df);
         return;
     }
     if e.kind == "file" { return }

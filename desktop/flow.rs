@@ -190,6 +190,7 @@ impl<'a> Flow<'a> {
             // `view` trae sus columnas y sus filas.
             "textarea" => (8.5 * e.view[2], e.style.layout.line.filter(|l| *l > 0.0).unwrap_or(line) * e.view[3]),
             "input" if matches!(e.kind.as_str(), "checkbox" | "radio") => (13.0, 13.0),
+            "input" if e.kind == "range" => (129.0, 16.0),
             _ if matches!(e.kind.as_str(), "button" | "submit" | "reset") || e.tag == "button" => {
                 (self.fonts.measure(f, if e.label.is_empty() { &e.value } else { &e.label }), line)
             }

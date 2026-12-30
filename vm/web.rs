@@ -778,8 +778,6 @@ fn content_of(v: &str, el: &Element) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn beside(el: &Element, path: &[&Element], builder: &mut Builder, own: &Style, rules: &css_selectors::Sheet, base: &str, density: f32, side: usize) {
     if matches!(el.tag.as_str(), "svg" | "img" | "input" | "select" | "textarea" | "br" | "hr" | "video" | "audio" | "iframe" | "canvas") { return }
-    // La etiqueta de un botón de solo texto la pinta el propio botón.
-    if el.tag == "button" && !el.children.iter().any(|c| matches!(c, Node::Element(_))) { return }
     let found = rules.beside(path, side);
     if found.is_empty() { return }
     let mut style = inherit(own);
@@ -1253,6 +1251,11 @@ impl Visual {
                 view = [0., 0., count("cols", 20), count("rows", 2)];
                 attr("placeholder").into()
             }
+            "input" if kind == "range" => {
+                let n = |k, or: f32| el.attr(k).and_then(|v| v.trim().parse::<f32>().ok()).filter(|n| n.is_finite()).unwrap_or(or);
+                view = [n("min", 0.), n("max", 100.), 0., 0.];
+                String::new()
+            }
             "canvas" => {
                 let side = |k, or| el.attr(k).and_then(|v| v.trim().parse::<u32>().ok()).map_or(or, |n| n as f32);
                 view = [0., 0., side("width", 300.), side("height", 150.)];
@@ -1665,14 +1668,13 @@ fn render_fresh<'a>(
                         }
                         builder.push_text(&format!("[ {label} ] "), &style);
                     }
-                    // Un botón puede llevar iconos (svg/img dentro de
-                    // span): sin renderizar sus hijos elemento, el
-                    // botón + y el micrófono de Google salen vacíos.
-                    // El texto ya va en la etiqueta, no se duplica.
+                    // Un botón es una caja como otra: sus letras y sus iconos se
+                    // colocan juntos. La etiqueta queda para encontrarlo.
                     if el.tag == "button" {
                         for child in &el.children {
-                            if matches!(child, Node::Element(_)) {
-                                render_node(child, path, builder, &style, rules, base, density);
+                            match child {
+                                Node::Text(t) => builder.visuals.push(Visual::Text(path.len() - builder.boxless, transform_text(t, style.layout.text_transform)).into()),
+                                Node::Element(_) => render_node(child, path, builder, &style, rules, base, density),
                             }
                         }
                     }
@@ -2157,6 +2159,8 @@ pub(crate) fn resolve_url(base: &str, href: &str) -> String {
     {
         return href.to_string();
     }
+    // `pagina.html#/seccion/`: lo de detrás no es parte del camino.
+    let base = base.split(['?', '#']).next().unwrap_or(base);
     let Some(scheme_end) = base.find("://") else {
         return href.to_string();
     };
