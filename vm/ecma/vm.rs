@@ -47,6 +47,8 @@ pub struct Vm {
     /// Lo que tienen entre manos las funciones del motor: no se puede limpiar.
     pub held: Vec<Val>, pub nest: usize,
     pub data: Box<dyn std::any::Any>, pub extra_roots: Option<fn(&Vm, &mut Vec<Val>)>,
+    /// Sitios de mundos que ya no existen.
+    pub vacant: Vec<u16>,
     /// Promesas rechazadas sin que nadie las atienda.
     pub lost: Vec<Id>,
     pub files: QuickMap<usize, (String, Vec<u32>)>,
@@ -76,7 +78,7 @@ impl Vm {
     pub fn new_bare() -> Self {
         let mut heap = Heap::default();
         heap.limit = 60_000;
-        Vm { heap, names: Names::new(), stack: Vec::with_capacity(4096), frames: vec![], realms: vec![], realm: 0, jobs: VecDeque::new(), steps: u64::MAX, until: Instant::now() + Duration::from_secs(3600), held: vec![], nest: 0, data: Box::new(()), extra_roots: None, lost: vec![], files: Default::default(), importer: None, named: None, tag_cache: Default::default(), empty: Str::latin(b""), raw: false, zone: super::lib::madrid, zone_name: "Europe/Madrid", missing: MISSING.get_or_init(|| std::env::var_os("TOBY_REGISTRO").is_some_and(|v| v == "faltas")).then(Default::default), seed: 0 }
+        Vm { heap, names: Names::new(), stack: Vec::with_capacity(4096), frames: vec![], realms: vec![], vacant: vec![], realm: 0, jobs: VecDeque::new(), steps: u64::MAX, until: Instant::now() + Duration::from_secs(3600), held: vec![], nest: 0, data: Box::new(()), extra_roots: None, lost: vec![], files: Default::default(), importer: None, named: None, tag_cache: Default::default(), empty: Str::latin(b""), raw: false, zone: super::lib::madrid, zone_name: "Europe/Madrid", missing: MISSING.get_or_init(|| std::env::var_os("TOBY_REGISTRO").is_some_and(|v| v == "faltas")).then(Default::default), seed: 0 }
     }
 
     /// Número al azar entre 0 y 1.
@@ -842,12 +844,13 @@ impl Vm {
         r
     }
 
-    pub fn clean(&mut self) {
+    /// De dónde cuelga todo lo que se usa. `gone`: mundos que no cuentan.
+    fn roots(&self, gone: &[u16]) -> (Vec<Val>, Vec<Id>) {
         let mut roots = self.stack.clone();
         roots.extend(self.held.iter().cloned());
         let mut scopes = vec![];
         for f in &self.frames { f.roots(&mut |v| roots.push(v.clone()), &mut scopes) }
-        for r in &self.realms {
+        for (_, r) in self.realms.iter().enumerate().filter(|(i, _)| !gone.contains(&(*i as u16))) {
             roots.push(Obj(r.global));
             roots.extend(r.lex.values().map(|v| v.0.clone()));
             roots.extend(r.protos.iter().map(|i| Obj(*i)));
@@ -856,8 +859,27 @@ impl Vm {
         for j in &self.jobs { match j { Job::React(r, _, v) => { roots.push(v.clone()); match r { React::Call { good, bad, next } => { roots.push(good.clone()); roots.push(bad.clone()); roots.extend(next.map(Obj)) } React::Resume(i) | React::Pipe(i) => roots.push(Obj(*i)) } } Job::Then(i, a, b) => { roots.push(Obj(*i)); roots.push(a.clone()); roots.push(b.clone()) } Job::Call(f, a) => { roots.push(f.clone()); roots.extend(a.iter().cloned()) } } }
         roots.extend(self.lost.iter().map(|i| Obj(*i)));
         roots.extend(self.tag_cache.values().map(|i| Obj(*i)));
+        (roots, scopes)
+    }
+    pub fn clean(&mut self) {
+        let (mut roots, scopes) = self.roots(&[]);
         if let Some(f) = self.extra_roots { f(self, &mut roots) }
         self.heap.collect(roots, scopes, &mut |_, _| false);
+    }
+    /// Como `clean`, para quien sabe más: `also` añade lo que vive porque vive
+    /// otra cosa. Solo entre sucesos, cuando nadie tiene nada entre manos.
+    pub fn clean_with(&mut self, gone: &[u16], more: Vec<Val>, also: impl Fn(&dyn std::any::Any, &[Realm], &dyn Fn(Id) -> bool, &mut Vec<Val>) -> bool) {
+        let (mut roots, scopes) = self.roots(gone);
+        roots.extend(more);
+        let (data, realms) = (&*self.data, &self.realms[..]);
+        self.heap.collect(roots, scopes, &mut |marked, work| also(data, realms, marked, work));
+    }
+    /// Todo lo de un mundo, para que viva entero o no viva.
+    pub fn whole(r: &Realm) -> Vec<Val> {
+        let mut l: Vec<Val> = r.lex.values().map(|v| v.0.clone()).collect();
+        l.extend(r.protos.iter().map(|i| Obj(*i)));
+        l.extend([Obj(r.global), r.walk_next.clone(), r.array_iter.clone(), Obj(r.eval), r.helpers.clone()]);
+        l
     }
 
     // --- Operaciones ------------------------------------------------------

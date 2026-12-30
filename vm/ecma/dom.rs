@@ -59,6 +59,12 @@ pub struct Dom {
     pub drawn: HashMap<N, u32>,
     /// Imágenes ya traídas para dibujarlas en un lienzo.
     pub photos: HashMap<String, u32>,
+    /// Sitios de nodos que ya no usa nadie, y los que aún no se pueden repetir:
+    /// puede venir de camino algo que los nombre.
+    free: Vec<N>,
+    resting: Vec<N>,
+    /// Cuántos había tras la última limpieza.
+    pub kept: usize,
     pub kept_path: Vec<Box<dyn std::any::Any>>,
 }
 
@@ -71,6 +77,36 @@ fn svg_name(low: &str) -> &str {
 impl Dom {
     /// Apunta un cambio en el documento de `i`.
     fn edit(&mut self, i: N) { self.version += 1; let doc = if self.n(i).kind == DOCUMENT { i } else { self.n(i).doc }; self.edited.insert(doc, self.version); }
+    pub fn used(&self) -> usize { self.nodes.len() - self.free.len() - self.resting.len() }
+    /// De qué cuelga cada nodo, contando la sombra o el contenido con su dueño:
+    /// o viven todos juntos o ninguno.
+    pub fn groups(&self) -> Vec<N> {
+        let mut top: Vec<N> = self.nodes.iter().enumerate().map(|(i, n)| n.up.unwrap_or(i as N)).collect();
+        for (i, n) in self.nodes.iter().enumerate() { if let Some(f) = n.inner { if self.n(f).up.is_none() { top[f as usize] = i as N } } }
+        for i in 0..top.len() {
+            let (mut at, mut deep) = (i as N, 0);
+            while top[at as usize] != at { at = top[at as usize]; deep += 1; if deep > 1_000_000 { break } }
+            let mut k = i as N;
+            while top[k as usize] != at && k != at { k = std::mem::replace(&mut top[k as usize], at) }
+        }
+        top
+    }
+    /// Deja libres los nodos de estos grupos muertos.
+    pub fn bury(&mut self, top: &[N], dead: impl Fn(N) -> bool) -> Vec<N> {
+        self.free.append(&mut self.resting);
+        let idle: std::collections::HashSet<N> = self.free.iter().copied().collect();
+        let name = self.atom("");
+        let gone: Vec<N> = (0..top.len() as N).filter(|i| dead(top[*i as usize]) && !idle.contains(i)).collect();
+        for &i in &gone {
+            if let Some(v) = self.n(i).attrs.iter().find(|a| &*a.0 == "id").map(|a| a.1.clone()) { self.known(i, &v, false) }
+            self.edited.remove(&i);
+            if let Some(e) = self.drawn.remove(&i) { self.easels.remove(&e); }
+            self.nodes[i as usize] = Nodo { kind: 0, name: name.clone(), attrs: vec![], text: Str::latin(b""), up: None, kids: vec![], wrap: None, inner: None, host: None, svg: false, doc: N::MAX, spent: true, typed: None };
+        }
+        self.resting = gone.clone();
+        self.kept = self.used();
+        gone
+    }
     /// Uno que puede notar cualquiera.
     pub fn edit_all(&mut self) { self.version += 1; self.edited_all = self.version }
     /// Cuándo cambió por última vez un documento.
@@ -78,7 +114,9 @@ impl Dom {
     pub fn atom(&mut self, s: &str) -> Rc<str> { if let Some(a) = self.names.get(s) { return a.clone() } let a: Rc<str> = Rc::from(s); self.names.insert(s.to_owned(), a.clone()); a }
     pub fn add(&mut self, kind: u8, name: &str, doc: N) -> N {
         let name = self.atom(name);
-        self.nodes.push(Nodo { kind, name, attrs: vec![], text: Str::latin(b""), up: None, kids: vec![], wrap: None, inner: None, host: None, svg: false, doc, spent: false, typed: None });
+        let new = Nodo { kind, name, attrs: vec![], text: Str::latin(b""), up: None, kids: vec![], wrap: None, inner: None, host: None, svg: false, doc, spent: false, typed: None };
+        if let Some(i) = self.free.pop() { self.nodes[i as usize] = new; return i }
+        self.nodes.push(new);
         self.nodes.len() as N - 1
     }
     pub fn n(&self, i: N) -> &Nodo { &self.nodes[i as usize] }

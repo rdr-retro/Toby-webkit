@@ -3836,6 +3836,8 @@ fn drawn(host: &str, state: u64, tree: impl FnOnce() -> Node, base: &str, quirks
     DRAWINGS.with_borrow_mut(|d| { if d.len() > 80 { d.clear() } d.insert(host.to_owned(), (state, how, page.clone())); });
     page
 }
+/// Un marco que ya no existe no deja nada guardado.
+pub(crate) fn forget(gone: impl Fn(&str) -> bool) { DRAWINGS.with_borrow_mut(|d| d.retain(|k, _| !gone(k))); FRAME_SHEETS.with_borrow_mut(|d| d.retain(|k, _| !gone(k))); }
 /// Para saber dónde cae cada cosa sin enseñar nada.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn measure<T>(host: &str, state: u64, tree: Node, base: &str, quirks: bool, size: (f32, f32), f: impl FnOnce(&Page) -> T) -> T { f(&drawn(host, state, || tree, base, quirks, 1., size)) }

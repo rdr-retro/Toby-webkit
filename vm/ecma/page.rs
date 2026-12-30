@@ -109,6 +109,7 @@ struct World {
 /// La ventana de la página, donde las de los marcos van por su `<iframe>`.
 const TOP: N = N::MAX;
 const MOST_WORLDS: usize = 60;
+fn crowded(vm: &mut Vm) -> bool { page(vm).worlds.iter().filter(|w| !w.dead).count() >= MOST_WORLDS || page(vm).worlds.len() >= MOST_WORLDS * 20 }
 
 #[derive(Default)]
 pub struct Page {
@@ -155,6 +156,9 @@ pub struct Page {
     /// Scripts bajados antes de que les toque.
     early: HashMap<String, Option<String>>,
     failed: bool,
+    /// Han acabado mundos desde la última limpieza a fondo.
+    ended: bool,
+    resting: Vec<u16>,
 }
 enum Task { Frame(N, u16), Go(N, String, Option<(String, Vec<u8>)>), Src(N, u16), Image(N, u16), Load(u16, String, u32), Worker(u16, u64, String, Option<String>) }
 
@@ -228,7 +232,7 @@ fn host(vm: &mut Vm, h: Id) {
         let (u, name) = (vm.text(&c.a(vm, 0))?, vm.text(&c.a(vm, 2))?);
         let text = c.a(vm, 1);
         let text = if text.nullish() { None } else { Some(vm.text(&text)?) };
-        if page(vm).worlds.len() >= MOST_WORLDS { return Ok(Num(0.0)) }
+        if crowded(vm) { return Ok(Num(0.0)) }
         let me = vm.realm;
         let doc = dom(vm).document(&crate::web::parse_document(""));
         let w = world(vm);
@@ -614,9 +618,14 @@ fn open_world(vm: &mut Vm, w: World) -> u16 {
     let (doc, host_el, inside) = (w.doc, w.host, w.owner.is_none());
     let r = super::lib::realm(vm);
     let d = data(vm);
-    d.protos.push(HashMap::new());
-    d.bases.push([None; 12]);
-    page(vm).worlds.push(w);
+    if (r as usize) < d.protos.len() {
+        (d.protos[r as usize], d.bases[r as usize]) = (HashMap::new(), [None; 12]);
+        page(vm).worlds[r as usize] = w;
+    } else {
+        d.protos.push(HashMap::new());
+        d.bases.push([None; 12]);
+        page(vm).worlds.push(w);
+    }
     if let Some(e) = host_el {
         // Lo que hubiera antes en el marco se para.
         if let Some(old) = page(vm).frames.insert(e, r) { stop_world(vm, old) }
@@ -648,6 +657,7 @@ fn open_world(vm: &mut Vm, w: World) -> u16 {
 fn stop_world(vm: &mut Vm, r: u16) {
     let p = page(vm);
     p.worlds[r as usize].dead = true;
+    p.ended = true;
     p.timers.retain(|t| t.realm != r);
     p.calls.retain(|_, c| c.1 != r);
     let doc = p.worlds[r as usize].doc;
@@ -683,7 +693,7 @@ fn frame_window(vm: &mut Vm, n: N) -> Res {
         let w = world(vm);
         if w.opaque || net::origin(&u).as_ref() != Some(&w.origin) { let f = helper(vm, vm.realm, "far")?; return vm.call(&f, &Undef, &[Num(n as f64)]) }
     }
-    if page(vm).worlds.len() >= MOST_WORLDS { return Ok(Null) }
+    if crowded(vm) { return Ok(Null) }
     let doc = dom(vm).document(&crate::web::parse_document(""));
     let r = new_world(vm, doc, "about:blank", Some(n), true);
     page(vm).worlds[r as usize].phase = "complete";
@@ -694,7 +704,7 @@ fn load_frame(vm: &mut Vm, n: N, html: &str, url: &str) {
     // Un marco dentro de sí mismo no puede seguir para siempre.
     let (mut deep, mut at) = (0, Some(n));
     while let Some(h) = at { deep += 1; let d = dom(vm).n(h).doc; let r = doc_realm(vm, d); at = page(vm).worlds[r as usize].host }
-    if page(vm).worlds.len() >= MOST_WORLDS || deep > 5 { return note(vm, "marcos: demasiados".into()) }
+    if crowded(vm) || deep > 5 { return note(vm, "marcos: demasiados".into()) }
     let doc = dom(vm).document(&crate::web::parse_noted(html));
     let r = new_world(vm, doc, url, Some(n), crate::web::quirky(html));
     if std::env::var_os("TOBY_REGISTRO").is_some() { let z = page(vm).worlds[r as usize].size; eprintln!("  [marco] n{n} {}x{}, {} bytes, sandbox {:?}: {}", z.0, z.1, html.len(), dom(vm).attr(n, "sandbox"), url.chars().take(160).collect::<String>()) }
@@ -975,7 +985,7 @@ fn ready(vm: &mut Vm, r: u16, all: bool) {
 /// Un temporizador que ya toca. Falso si no hay ninguno antes de `limit`.
 fn tick(vm: &mut Vm, limit: f64) -> bool {
     // Un marco que ya no está en la página no sigue contando.
-    for r in 1..page(vm).worlds.len() { let w = &page(vm).worlds[r]; if let (Some(h), false) = (w.host, w.dead) { if !dom(vm).connected(h) { stop_world(vm, r as u16); page(vm).frames.remove(&h); } } let w = &page(vm).worlds; if let (Some(o), false) = (w[r].owner, w[r].dead) { if w[o as usize].dead { stop_world(vm, r as u16) } } }
+    for r in 1..page(vm).worlds.len() { let w = &page(vm).worlds[r]; if let (Some(h), false) = (w.host, w.dead) { if !dom(vm).connected(h) { stop_world(vm, r as u16); page(vm).frames.remove(&h); let up = window_parent(vm, r as u16); let me = vm.realms[up as usize].global; for i in 0..60u32 { if vm.r(me).props.get(Key::at(i)).is_none() { break } vm.o(me).props.remove(Key::at(i)); } name_frames(vm, up) } } let w = &page(vm).worlds; if let (Some(o), false) = (w[r].owner, w[r].dead) { if w[o as usize].dead { stop_world(vm, r as u16) } } }
     let p = page(vm);
     let Some(k) = p.timers.iter().enumerate().filter(|(_, t)| t.at <= limit).min_by(|a, b| a.1.at.total_cmp(&b.1.at).then(a.1.seq.cmp(&b.1.seq))).map(|x| x.0) else { return false };
     let t = p.timers.remove(k);
@@ -1029,6 +1039,72 @@ fn roots(vm: &Vm, out: &mut Vec<Val>) {
     }
 }
 
+/// Limpieza a fondo: se van también los nodos que nadie puede volver a ver y
+/// los mundos de los marcos cerrados, si nadie guarda nada suyo.
+fn sweep(vm: &mut Vm) {
+    // Los sitios libres se repiten una limpieza después: puede venir de camino
+    // algo para quien los tenía.
+    let old = std::mem::take(&mut page(vm).resting);
+    vm.vacant.extend(old);
+    let none = N::MAX;
+    let ended: Vec<u16> = page(vm).worlds.iter().enumerate().filter(|(_, w)| w.dead && w.doc != none).map(|w| w.0 as u16).collect();
+    let docs: Vec<N> = page(vm).worlds.iter().map(|w| w.doc).collect();
+    let top = dom(vm).groups();
+    let mut groups: HashMap<N, Vec<Id>> = HashMap::new();
+    for (i, n) in dom(vm).nodes.iter().enumerate() { if let Some(w) = n.wrap { groups.entry(top[i]).or_default().push(w) } }
+    // Lo que se usa sin pasar por ningún objeto.
+    let mut native: Vec<N> = docs.iter().enumerate().filter(|(r, d)| **d != none && !ended.contains(&(*r as u16))).map(|x| *x.1).collect();
+    native.extend(data(vm).focus);
+    for c in &dom(vm).changes { native.push(c.on); native.extend(c.added.iter().chain(&c.gone).copied()); native.extend(c.prev.iter().chain(&c.next)) }
+    let p = page(vm);
+    native.extend(p.worlds.iter().filter(|w| !w.dead).filter_map(|w| w.host));
+    native.extend(p.line.iter().map(|l| l.0));
+    for t in &p.tasks { match t { Task::Frame(n, _) | Task::Go(n, ..) | Task::Src(n, _) | Task::Image(n, _) => native.push(*n), Task::Load(..) | Task::Worker(..) => {} } }
+    let alive = std::cell::RefCell::new(native.into_iter().map(|n| top[n as usize]).collect::<HashSet<N>>());
+    let back = std::cell::RefCell::new(HashSet::<u16>::new());
+    let mut more: Vec<Val> = alive.borrow().iter().filter_map(|t| groups.get(t)).flatten().map(|i| Obj(*i)).collect();
+    let p = page(vm);
+    for t in &p.timers { more.push(t.f.clone()); more.extend(t.args.iter().cloned()) }
+    more.extend(p.calls.values().map(|c| c.0.clone()));
+    for r in 0..docs.len() { if !ended.contains(&(r as u16)) { let d = data(vm); more.extend(d.protos[r].values().map(|i| Obj(*i))); more.extend(d.bases[r].iter().flatten().map(|i| Obj(*i))) } }
+    vm.clean_with(&ended, more, |any, realms, marked, work| {
+        let Some(d) = any.downcast_ref::<Data>() else { return false };
+        let (mut alive, mut back, mut new) = (alive.borrow_mut(), back.borrow_mut(), false);
+        for r in &ended {
+            if back.contains(r) { continue }
+            let w = &realms[*r as usize];
+            let lives = alive.contains(&top[docs[*r as usize] as usize]) || marked(w.global) || w.protos.iter().any(|i| marked(*i)) || matches!(&w.helpers, Obj(h) if marked(*h)) || d.protos[*r as usize].values().chain(d.bases[*r as usize].iter().flatten()).any(|i| marked(*i));
+            if !lives { continue }
+            back.insert(*r);
+            new = true;
+            work.extend(Vm::whole(w));
+            work.extend(d.protos[*r as usize].values().chain(d.bases[*r as usize].iter().flatten()).map(|i| Obj(*i)));
+            let t = top[docs[*r as usize] as usize];
+            if alive.insert(t) { work.extend(groups.get(&t).into_iter().flatten().map(|i| Obj(*i))) }
+        }
+        for (t, l) in &groups { if !alive.contains(t) && l.iter().any(|i| marked(*i)) { alive.insert(*t); new = true; work.extend(l.iter().map(|i| Obj(*i))) } }
+        new
+    });
+    let (alive, back) = (alive.into_inner(), back.into_inner());
+    for r in ended.into_iter().filter(|r| !back.contains(r)) {
+        let global = vm.realms[0].global;
+        vm.realms[r as usize] = super::vm::Realm { global, lex: Default::default(), protos: vm.realms[0].protos.clone(), walk_next: Undef, array_iter: Undef, eval: vm.realms[0].eval, helpers: Undef };
+        let d = data(vm);
+        (d.protos[r as usize], d.bases[r as usize]) = (HashMap::new(), [None; 12]);
+        d.watching.remove(&r);
+        let p = page(vm);
+        p.modules.remove(&r);
+        p.worlds[r as usize] = World { doc: none, dead: true, ..World::default() };
+        page(vm).resting.push(r);
+    }
+    let gone = dom(vm).bury(&top, |t| !alive.contains(&t));
+    let p = page(vm);
+    for n in &gone { p.scrolls.remove(n); p.ordered.remove(n); p.frames.remove(n); }
+    let gone: HashSet<N> = gone.into_iter().collect();
+    crate::web::forget(|h| dom::from_handle(h).is_some_and(|n| gone.contains(&n)));
+    if std::env::var_os("TOBY_REGISTRO").is_some() { let left = page(vm).worlds.iter().filter(|w| w.doc != none).count(); eprintln!("  [limpieza] {} nodos fuera, {} dentro, {left} mundos, {} objetos", gone.len(), dom(vm).used(), vm.heap.count) }
+}
+
 // --- De fuera -------------------------------------------------------------
 
 /// Ejecuta los scripts de una página. Si trae `live`, no vuelve hasta que se
@@ -1061,7 +1137,7 @@ pub fn run(root: &mut Tree, title: &mut String, log: &mut Vec<String>, base: &st
     let mut n = 0;
     let most = if live.is_some() { 1500 } else { 4096 };
     let stop = Instant::now() + Duration::from_secs(if live.is_some() { 6 } else { 60 });
-    while n < most && Instant::now() < stop && tick(&mut vm, if live.is_some() { HORIZON } else { f64::INFINITY }) { n += 1; tasks_all(&mut vm) }
+    while n < most && Instant::now() < stop && tick(&mut vm, if live.is_some() { HORIZON } else { f64::INFINITY }) { n += 1; tasks_all(&mut vm); tidy(&mut vm) }
     let good: Vec<usize> = done.iter().filter(|d| d.1).map(|d| d.0).collect();
     page(&mut vm).size = (good.len(), total);
     let mut lines = std::mem::take(&mut page(&mut vm).log);
@@ -1243,8 +1319,14 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
         let turn = Instant::now();
         let limit = clock(vm) + if allowed.is_some() { 20.0 } else { 0.0 };
         for _ in 0..2000 { if !tick(vm, limit) { break } tasks_all(vm); if turn.elapsed() > Duration::from_millis(400) { break } }
-        if vm.heap.fresh > vm.heap.limit { vm.clean() }
+        tidy(vm);
     }
+}
+/// Entre un suceso y otro: limpia si hace falta.
+fn tidy(vm: &mut Vm) {
+    let used = dom(vm).used();
+    let many = used > 100_000 && used > dom(vm).kept * 2;
+    if std::mem::take(&mut page(vm).ended) || many { sweep(vm) } else if vm.heap.fresh > vm.heap.limit { vm.clean() }
 }
 
 // --- Direcciones ----------------------------------------------------------
@@ -1548,6 +1630,12 @@ mod tests {
         let html = "<!doctype html><title>x</title><body><iframe id=f srcdoc=\"<div id=d><b id=b></b></div><script>var l=[];d.addEventListener('x',function(e){l.push('d'+e.eventPhase+e.target.id+e.detail)});b.onclick=function(e){l.push('clic',e instanceof parent.MouseEvent)};addEventListener('x',function(){l.push('w')})</script>\"></iframe><script>document.getElementById('f').onload=function(){var w=this.contentWindow,b=w.document.getElementById('b');b.dispatchEvent(new CustomEvent('x',{bubbles:true,detail:7}));b.dispatchEvent(new MouseEvent('click',{bubbles:true}));try{b.dispatchEvent({})}catch(e){w.l.push(e.name)}document.title=w.l.join()}</script>";
         let page = crate::web::render_with_scripts(html, "https://e.org/a", 1., true);
         assert_eq!(page.title, "d3b7,w,clic,true,TypeError", "{:#?}", page.script_log);
+    }
+    #[test]
+    fn closed_frames_leave_nothing_behind() {
+        let html = "<!doctype html><title>x</title><body><div id=z></div><script>var n=0,viejo;function otro(){var f=document.createElement('iframe');f.srcdoc='<p id=p>'+n+'</p><scr'+'ipt>window.v=new Array(50).fill({})</scr'+'ipt>';f.onload=function(){if(n===3)viejo=f.contentDocument.getElementById('p');n++;f.remove();if(n<150)setTimeout(otro,0);else setTimeout(function(){document.title=[n,viejo.textContent,viejo.ownerDocument.body.children.length>0,window.length].join()},9)};document.body.append(f)}otro()</script>";
+        let page = crate::web::render_with_scripts(html, "https://e.org/a", 1., true);
+        assert_eq!(page.title, "150,3,true,0", "{:#?}", page.script_log);
     }
     #[test]
     fn a_clock_can_keep_ticking() {

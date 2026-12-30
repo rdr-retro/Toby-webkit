@@ -30,7 +30,8 @@ pub fn realm(vm: &mut Vm) -> u16 {
     let op = plain(vm, None, Class::Plain);
     let mut protos = vec![op; p::COUNT];
     fn nothing(_: &mut Vm, _: &Cx) -> Res { Ok(Undef) }
-    let r = vm.realms.len() as u16;
+    let place = vm.vacant.pop();
+    let r = place.unwrap_or(vm.realms.len() as u16);
     protos[p::Function] = plain(vm, Some(op), Class::Native(nothing, k::empty, 0, false, r));
     for i in 2..p::COUNT { protos[i] = plain(vm, Some(op), Class::Plain) }
     vm.o(protos[p::Array]).class = Class::Array(vec![]);
@@ -43,7 +44,8 @@ pub fn realm(vm: &mut Vm) -> u16 {
     for i in 0..12 { vm.o(protos[p::Typed0 + i]).proto = Some(protos[p::Typed]) }
     for i in [p::GenFunction, p::AsyncFunction, p::AsyncGenFunction] { vm.o(protos[i]).proto = Some(protos[p::Function]) }
     let global = plain(vm, Some(op), Class::Plain);
-    vm.realms.push(Realm { global, lex: Default::default(), protos, walk_next: Undef, array_iter: Undef, eval: 0, helpers: Undef });
+    let new = Realm { global, lex: Default::default(), protos, walk_next: Undef, array_iter: Undef, eval: 0, helpers: Undef };
+    if place.is_some() { vm.realms[r as usize] = new } else { vm.realms.push(new) }
     let old = std::mem::replace(&mut vm.realm, r);
     vm.nest += 1;
     vm.hide(global, k::globalThis, Obj(global));
