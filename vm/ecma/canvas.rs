@@ -499,6 +499,7 @@ pub fn install(vm: &mut Vm, h: Id) {
     path!("arcTo", 5, |e, a| e.arc_to(a[0], a[1], a[2], a[3], a[4]));
     path!("rect", 4, |e, a| e.rect(a[0] as f32, a[1] as f32, a[2] as f32, a[3] as f32));
     on!("svg", 2, |vm, c| { let id = c.a(vm, 0); let t = vm.text(&c.a(vm, 1))?; if let Some(e) = easel(vm, &id) { for l in svg::strokes(&t) { for (i, p) in l.iter().enumerate() { if i == 0 { e.move_to(p.0, p.1) } else { e.line_to(p.0, p.1) } } if l.len() > 2 && l.first() == l.last() { e.close() } } } Ok(Undef) });
+    on!("bounds", 1, |vm, c| { let id = c.a(vm, 0); let Some(b) = easel(vm, &id).and_then(|e| e.built()).map(|p| p.bounds()) else { return Ok(Null) }; Ok(vm.array([b.left(), b.top(), b.right(), b.bottom()].iter().map(|n| Num(*n as f64)).collect())) });
     // Guarda y repone el camino: un `Path2D` no toca el que hay a medias.
     on!("keep", 1, |vm, c| { let id = c.a(vm, 0); if let Some(e) = easel(vm, &id) { let old = (std::mem::take(&mut e.path), e.start, e.at.take()); dom(vm).kept_path.push(Box::new(old)) } Ok(Undef) });
     on!("back", 1, |vm, c| { let id = c.a(vm, 0); let old = dom(vm).kept_path.pop().and_then(|b| b.downcast::<(Vec<Seg>, (f32, f32), Option<(f32, f32)>)>().ok()); if let (Some(old), Some(e)) = (old, easel(vm, &id)) { (e.path, e.start, e.at) = *old } Ok(Undef) });

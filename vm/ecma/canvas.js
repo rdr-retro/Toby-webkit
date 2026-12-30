@@ -102,6 +102,8 @@ H.context = function(c, k, o){ k = String(k); if (k !== '2d' && k !== 'bitmapren
 H.resized = function(c){ var x = c[S]; if (!x) return; D.size(x.id, c.width, c.height); if (x.ctx && x.kind === '2d') { x.ctx[F].s = fresh(); x.ctx[F].stack = []; } };
 H.dataUrl = function(c, t, q){ if (!c.width || !c.height) return 'data:,'; t = kind(t); var b = bytes(c, t, q); return b ? 'data:' + t + ';base64,' + btoa(H.binary(b)) : 'data:,'; };
 H.blobOf = blob;
+// Lo que ocupa un dibujo escrito como en un `<path>`.
+H.extent = function(c, d){ var id = c[F].id; D.begin(id); D.svg(id, d); return D.bounds(id); };
 function createImageBitmap(i, x, y, w, h){ var n = arguments.length; return new Promise(function(ok, no){ function cut(id, W, Q){ ok(n >= 5 ? bitmap(id, x, y, w, h) : bitmap(id, 0, 0, W, Q)); } if (i instanceof ImageData) { var id = D.open(null, i.width, i.height); D.write(id, i.data, i.width, 0, 0, 0, 0, i.width, i.height); return cut(id, i.width, i.height); } if (i instanceof Blob) return i.arrayBuffer().then(function(b){ var p = D.photo('data:' + (i.type || 'image/png') + ';base64,' + btoa(H.binary(new Uint8Array(b))), false); if (!p) throw new DOMException('The source image could not be decoded.', 'InvalidStateError'); cut(p[0], p[1], p[2]); }).catch(no); var s = source(i); if (!s) throw new DOMException('The provided element is not ready.', 'InvalidStateError'); cut(s[0], s[1], s[2]); }); }
 var all = { DOMPointReadOnly, DOMPoint, DOMMatrixReadOnly, DOMMatrix, ImageData, CanvasGradient, CanvasPattern, TextMetrics, Path2D, CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D, OffscreenCanvas, ImageBitmap, ImageBitmapRenderingContext };
 Object.keys(all).forEach(function(k){ tag(all[k]); });
