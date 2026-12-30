@@ -393,7 +393,10 @@ impl Canvas {
         }
 
         if !skip_bg && alpha_of(bg) > 0 {
-            self.fill_round_rect(x, y, w, h, radius, bg);
+            // Bajo un borde opaco el fondo no se ve: se queda a la mitad, para
+            // que no asome por fuera al suavizar las esquinas.
+            let k = if uniform && alpha_of(border_color) == 255 { t * 0.5 } else { 0.0 };
+            self.fill_round_rect(x + k, y + k, w - 2.0 * k, h - 2.0 * k, (radius - k).max(0.0), bg);
         }
         if uniform {
             let iw = w - 2.0 * t;
@@ -415,58 +418,49 @@ impl Canvas {
         }
     }
 
-    pub fn draw_shadow(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        radius: f32,
-        shadow: (f32, f32, f32, u32),
-    ) {
-        let (dx, dy, blur, color) = shadow;
-        let a_total = alpha_of(color);
-        if a_total == 0 || w <= 0.0 || h <= 0.0 || !self.intersects(x + dx, y + dy, w, h) {
-            return;
-        }
-        let steps = (blur.round() as i32).clamp(1, 8).max(1) as usize;
-        let target = a_total as f32 / 255.0;
-        // Choose per-layer alpha so compositing N SourceOver layers gives target alpha.
-        let per_layer = 1.0 - (1.0 - target).powf(1.0 / steps as f32);
-        // Alfa según lo lejos que se esté del borde, en octavos de píxel.
-        let table: Vec<u32> = (0..=steps * 8 + 8).map(|d| {
-            let layers = (steps as f32 + 0.5 - d as f32 / 8.0).clamp(0.0, steps as f32);
-            ((1.0 - (1.0 - per_layer).powf(layers)) * 255.0 + 0.5) as u32
-        }).collect();
-        let (l, t, r, b) = (x + dx, y + dy, x + dx + w, y + dy + h);
-        let rad = radius.min(w * 0.5).min(h * 0.5).max(0.0);
-        let out = steps as f32 + 1.0;
+    /// Pone encima un lienzo girado y escalado alrededor de un punto.
+    pub fn turn(&mut self, top: &Canvas, alpha: f32, degrees: f32, scale: (f32, f32), (x, y): (f32, f32)) {
+        if scale.0 == 0.0 || scale.1 == 0.0 { return }
+        let t = Transform::from_translate(x, y).pre_concat(Transform::from_rotate(degrees)).pre_concat(Transform::from_scale(scale.0, scale.1)).pre_concat(Transform::from_translate(-x, -y));
+        let Some(all) = Rect::from_xywh(0.0, 0.0, self.width() as f32, self.height() as f32) else { return };
+        let mask = self.mask_for(all);
+        let paint = tiny_skia::PixmapPaint { opacity: alpha.clamp(0.0, 1.0), quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+        self.pixmap.draw_pixmap(0, 0, top.pixmap.as_ref(), &paint, t, mask.as_deref());
+    }
+
+    /// Sombra de una caja: dx, dy, borroso, lo que crece y color. Debajo de la
+    /// caja no se pinta, por si es transparente.
+    pub fn draw_shadow(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, (dx, dy, blur, grow, color): (f32, f32, f32, f32, u32)) {
+        let full = alpha_of(color) as f32;
+        let (l, t, r, b) = (x + dx - grow, y + dy - grow, x + dx + w + grow, y + dy + h + grow);
+        let out = blur + 1.0;
+        if full == 0.0 || r <= l || b <= t || !self.intersects(l - out, t - out, r - l + 2.0 * out, b - t + 2.0 * out) { return }
+        // Lejos del borde, `d`: una campana de la mitad de ancho que el borroso.
+        let soft = |d: f32| if blur < 0.5 { (0.5 - d).clamp(0.0, 1.0) } else { 1.0 / (1.0 + (1.702 * d / (blur / 2.0)).exp()) };
+        let table: Vec<u32> = (0..=(out as usize * 2 + 2) * 8).map(|i| (soft(i as f32 / 8.0 - out - 1.0) * full + 0.5) as u32).collect();
+        let look = |d: f32| if d < -out { full as u32 } else { table.get(((d + out + 1.0) * 8.0) as usize).copied().unwrap_or(0) };
+        let far = |px: f32, py: f32, (l, t, r, b): (f32, f32, f32, f32), rad: f32| {
+            let (qx, qy) = ((l + rad - px).max(px - (r - rad)), (t + rad - py).max(py - (b - rad)));
+            qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad
+        };
+        let own = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+        let rad = if own > 0.0 { (own + grow).max(0.0) } else { 0.0 }.min((r - l) * 0.5).min((b - t) * 0.5);
+        let round = self.round();
         let c = self.pixels();
         let (x0, x1) = (((l - out).floor() as i32).max(c.0), ((r + out).ceil() as i32).min(c.2));
         let (y0, y1) = (((t - out).floor() as i32).max(c.1), ((b + out).ceil() as i32).min(c.3));
-        // Entre las esquinas, la distancia solo depende de la fila.
-        let (flat0, flat1) = (((l + rad).ceil() as i32).clamp(x0, x1.max(x0)), ((r - rad).floor() as i32).clamp(x0, x1.max(x0)));
-        let round = self.round();
         let color = color | 0xff00_0000;
         for row in y0..y1 {
             let py = row as f32 + 0.5;
-            let vy = (t + rad - py).max(py - (b - rad)).max(0.0);
-            let at = |p: i32| {
-                let px = p as f32 + 0.5;
-                let vx = (l + rad - px).max(px - (r - rad)).max(0.0);
-                let d = if vx == 0.0 { vy } else if vy == 0.0 { vx } else { vx.hypot(vy) } - rad;
-                table.get((d.max(0.0) * 8.0) as usize).copied().unwrap_or(0)
-            };
-            if flat0 < flat1 {
-                let same = table.get(((vy - rad).max(0.0) * 8.0) as usize).copied().unwrap_or(0);
-                self.row(row, x0, flat0, color, round.as_deref(), at);
-                if same > 0 { self.row(row, flat0, flat1, color, round.as_deref(), |_| same) }
-                self.row(row, flat1, x1, color, round.as_deref(), at);
-            } else if x0 < x1 {
-                self.row(row, x0, x1, color, round.as_deref(), at);
-            }
+            let at = |p: i32| { let px = p as f32 + 0.5; if far(px, py, (x, y, x + w, y + h), own) < -0.5 { 0 } else { look(far(px, py, (l, t, r, b), rad)) } };
+            // De la parte recta de la caja no se ve nada: se salta.
+            let inside = py > y + own + 1.0 && py < y + h - own - 1.0;
+            let (a, z) = if inside { ((x.ceil() as i32 + 1).clamp(x0, x1.max(x0)), ((x + w).floor() as i32 - 1).clamp(x0, x1.max(x0))) } else { (x1, x1) };
+            self.row(row, x0, a.max(x0), color, round.as_deref(), at);
+            if z > a { self.row(row, z, x1, color, round.as_deref(), at) } else if inside { self.row(row, a.max(x0), x1, color, round.as_deref(), at) }
         }
     }
+
 
     #[allow(clippy::too_many_arguments)]
     pub fn draw_image(

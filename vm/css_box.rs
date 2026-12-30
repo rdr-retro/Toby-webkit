@@ -5,6 +5,26 @@ use super::{
     css_values::{color, length, split},
     Align, Display, Element, Float, Style,
 };
+/// La dirección de `url(…)` que empieza en `at`, sin comillas ni escapes, y
+/// dónde acaba. Entre comillas puede llevar paréntesis.
+pub(crate) fn css_url(s: &str, at: usize) -> Option<(String, usize)> {
+    let rest = s.get(at + 4..)?;
+    let skip = rest.len() - rest.trim_start().len();
+    let quote = rest[skip..].chars().next().filter(|c| matches!(c, '"' | '\''));
+    let from = skip + quote.map_or(0, char::len_utf8);
+    let (mut out, mut end) = (String::new(), None);
+    let mut it = rest[from..].char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        if quote.map_or(c == ')', |q| c == q) { end = Some(from + i + c.len_utf8()); break }
+        if c != '\\' { out.push(c); continue }
+        let mut hex = String::new();
+        while hex.len() < 6 { match it.next_if(|x| x.1.is_ascii_hexdigit()) { Some(h) => hex.push(h.1), None => break } }
+        if hex.is_empty() { out.extend(it.next().map(|x| x.1)) } else { it.next_if(|x| x.1.is_ascii_whitespace()); out.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)) }
+    }
+    let end = end?;
+    let end = if quote.is_some() { end + rest[end..].find(')')? + 1 } else { end };
+    Some((if quote.is_some() { out } else { out.trim_end().to_owned() }, at + 4 + end))
+}
 static FAMILIES: std::sync::Mutex<Vec<std::sync::Arc<[String]>>> = std::sync::Mutex::new(Vec::new());
 /// Número de una lista como `"Google Sans", arial`: así viaja con cada estilo.
 pub(crate) fn family(list: &str) -> u16 {
@@ -65,11 +85,14 @@ pub(crate) struct Geometry {
     pub z_set: bool,
     /// dx, dy, blur, color de la primera sombra.
     pub shadow: Option<(f32, f32, f32, u32)>,
+    /// Todas las sombras de fuera: dx, dy, borroso, lo que crece y color.
+    pub shadows: Vec<(f32, f32, f32, f32, u32)>,
     /// translate en px y en % del propio tamaño.
     pub translate: (f32, f32),
     pub translate_pct: (f32, f32),
     /// rotate en grados y origen como fracción del propio tamaño.
     pub rotate: f32,
+    pub scale: (f32, f32),
     pub origin: (f32, f32),
     pub wrap: bool,
     pub min_pct: Option<f32>,
@@ -80,6 +103,10 @@ pub(crate) struct Geometry {
     pub mono: bool,
     /// Lista de familias pedida; ver `families`. 0: ninguna.
     pub family: u16,
+    /// Grosor pedido con número; 0, el que diga `bold`.
+    pub weight: u16,
+    /// `letter-spacing`.
+    pub letter: f32,
     /// 0 nada, 1 disco, 2 círculo, 3 cuadrado, 4 números, 5 letras, 6 romanos.
     pub list_style: u8,
     pub list_item: bool,
@@ -136,7 +163,7 @@ impl Default for Geometry {
             hidden: false, overflow_hidden: false, scrolls: false, untouchable: false, pointer: false, max_height: None,
             flex_grow: 0., flex_shrink: 1., align_self: 0, order: 0,
             z_index: 0, z_set: false, shadow: None, translate: (0., 0.),
-            translate_pct: (0., 0.), rotate: 0., origin: (0.5, 0.5), wrap: false, min_pct: None, bg_image: String::new(),
+            translate_pct: (0., 0.), weight: 0, letter: 0., rotate: 0., scale: (1., 1.), shadows: Vec::new(), origin: (0.5, 0.5), wrap: false, min_pct: None, bg_image: String::new(),
             text_transform: 0,
             family: 0, mono: false, list_style: 1, list_item: false, contents: false, moves: false,
             pad_pct: [None; 4], margin_pct: [None; 4], row_gap: 0., reverse: false,
@@ -282,7 +309,7 @@ impl Style {
                 self.display = Display::Cell;
                 self.padding = [d; 4];
                 if t == "th" {
-                    self.bold = true;
+                    (self.bold, g.weight) = (true, 0);
                 }
             }
             _ => {}
@@ -410,7 +437,7 @@ impl Style {
     pub(super) fn keyword(&mut self, k: &str, v: &str, parent: &Style) -> bool {
         let same = v.eq_ignore_ascii_case("inherit");
         // Las que se heredan solas vuelven a lo del padre también con `unset`.
-        let flows = matches!(k, "color" | "font-size" | "font-weight" | "font-style" | "font" | "font-family" | "line-height" | "text-align" | "text-transform" | "white-space" | "visibility" | "pointer-events" | "cursor" | "list-style" | "list-style-type" | "fill");
+        let flows = matches!(k, "color" | "font-size" | "font-weight" | "font-style" | "font" | "font-family" | "line-height" | "letter-spacing" | "text-align" | "text-transform" | "white-space" | "visibility" | "pointer-events" | "cursor" | "list-style" | "list-style-type" | "fill");
         let from = if same || flows && matches!(v, "unset" | "revert" | "revert-layer") { parent.clone() }
             else if matches!(v, "initial" | "unset" | "revert" | "revert-layer") { Style { size: self.size, viewport: self.viewport, ..Style::default() } }
             else { return false };
@@ -419,7 +446,8 @@ impl Style {
             "color" => self.color = from.color,
             "fill" => g.fill = f.fill,
             "font-size" => self.size = from.size,
-            "font-weight" => self.bold = from.bold,
+            "font-weight" => (self.bold, g.weight) = (from.bold, f.weight),
+            "letter-spacing" => g.letter = f.letter,
             "font-style" => g.italic = f.italic,
             "font-family" => (g.mono, g.family) = (f.mono, f.family),
             "font" => (self.size, self.bold, g.italic, g.mono, g.family, g.line) = (from.size, from.bold, f.italic, f.mono, f.family, f.line),
@@ -619,6 +647,14 @@ impl Style {
             "mask" | "mask-image" | "-webkit-mask" | "-webkit-mask-image" => self.layout.masked = v.contains("url("),
             "background-size" => self.background_size(v, d),
             "background-position" => self.background_position(v, d),
+            "background-position-x" | "background-position-y" => {
+                let (at, pct) = (self.layout.bg_at, self.layout.bg_at_pct);
+                self.background_position(v, d);
+                let g = &mut self.layout;
+                // Con una sola palabra, la medida cae en su eje: `left` y `top` valen lo mismo.
+                let one = if matches!(v, "top" | "bottom") || g.bg_at_pct.1 != Some(50.) && g.bg_at_pct.0 == Some(50.) { (g.bg_at.1, g.bg_at_pct.1) } else { (g.bg_at.0, g.bg_at_pct.0) };
+                (g.bg_at, g.bg_at_pct) = if k.ends_with('x') { ((one.0, at.1), (one.1, pct.1)) } else { ((at.0, one.0), (pct.0, one.1)) };
+            }
             "background-repeat" => self.background_repeat(v),
             "color" => {
                 if let Some(c) = color(v) {
@@ -633,29 +669,22 @@ impl Style {
                 }
             }
             "background" | "background-color" | "background-image" => {
-                if let Some(start) = v.find("url(") {
-                    let rest = &original[start + 4..];
-                    if let Some(end) = rest.find(')') {
-                        self.layout.bg_image = rest[..end]
-                            .trim()
-                            .trim_matches(|c| c == '"' || c == '\'')
-                            .to_owned();
-                    }
+                if let Some((url, _)) = v.find("url(").and_then(|at| css_url(original, at)) {
+                    self.layout.bg_image = url;
                 } else if k == "background-image" {
                     self.layout.bg_image.clear();
                 }
                 if k == "background" {
                     // La primera capa, sin la dirección, trae sitio, medida y repetición.
-                    let layer = split(v, ',').first().map(|s| s.to_string()).unwrap_or_default();
-                    let plain = match (layer.find("url("), layer.find(')')) {
-                        (Some(a), Some(b)) if b > a => format!("{} {}", &layer[..a], &layer[b + 1..]),
-                        _ => layer,
+                    let plain = match v.find("url(").and_then(|a| Some((a, css_url(v, a)?.1))) {
+                        Some((a, b)) if !v[..a].contains(',') => format!("{} {}", &v[..a], split(&v[b..], ',').first().map_or("", |s| *s)),
+                        _ => split(v, ',').first().map(|s| s.to_string()).unwrap_or_default(),
                     };
                     let (at, size) = plain.split_once('/').unwrap_or((&plain, ""));
                     self.layout.bg_repeat = (true, true);
                     self.background_repeat(&plain);
                     self.background_position(at, d);
-                    self.background_size(size.split_whitespace().take(2).collect::<Vec<_>>().join(" ").as_str(), d);
+                    self.background_size(size.split_whitespace().take_while(|w| !w.contains("repeat") && !w.ends_with("-box") && !matches!(*w, "scroll" | "fixed" | "local" | "space" | "round") && color(w).is_none()).take(2).collect::<Vec<_>>().join(" ").as_str(), d);
                 }
                 if let Some(c) = words().find_map(color) {
                     self.background = Some(c)
@@ -671,10 +700,12 @@ impl Style {
             "font-style" => self.layout.italic = matches!(v, "italic" | "oblique"),
             "line-height" => self.line_height(v, d),
             "font-weight" => {
-                self.bold =
-                    matches!(v, "bold" | "bolder") || v.parse::<u16>().is_ok_and(|w| w >= 600)
+                self.layout.weight = v.parse::<f32>().ok().filter(|w| (1. ..=1000.).contains(w)).map_or(0, |w| w as u16);
+                self.bold = matches!(v, "bold" | "bolder") || self.layout.weight >= 600
             }
+            "letter-spacing" => self.layout.letter = if v == "normal" { 0. } else { px(v).unwrap_or(self.layout.letter) },
             "font" => {
+                let mut weight = 0;
                 let mut bold = false;
                 let mut italic = false;
                 for part in words() {
@@ -682,13 +713,15 @@ impl Style {
                     if let Some(n) = self.px(sz, parent, d, parent).filter(|n| *n >= 0.) {
                         self.size = n;
                         self.bold = bold;
+                        self.layout.weight = weight;
                         self.layout.italic = italic;
                         self.line_height(line, d);
                         // Detrás de la medida va la familia.
                         if let Some(at) = v.find(part) { let rest = v[at + part.len()..].trim(); if !rest.is_empty() { self.property("font-family", rest, d, parent) } }
                         break;
                     }
-                    bold |= part == "bold" || part.parse::<u16>().is_ok_and(|w| w >= 600);
+                    if let Ok(w) = part.parse::<u16>() { weight = w }
+                    bold |= part == "bold" || weight >= 600;
                     italic |= matches!(part, "italic" | "oblique");
                 }
             }
@@ -952,18 +985,22 @@ impl Style {
             "order" => self.layout.order = v.parse().unwrap_or(0),
             "z-index" => { let n = v.parse::<f64>().ok().map(|n| n.clamp(-2147483648., 2147483647.) as i32); (self.layout.z_index, self.layout.z_set) = (n.unwrap_or(0), n.is_some()) }
             "box-shadow" => {
-                if v != "none" {
-                    let nums: Vec<f32> = words().filter_map(|w| positive(w).or_else(|| px(w))).collect();
-                    let col = words().find_map(color).unwrap_or(0x40000000);
-                    if nums.len() >= 2 {
-                        self.layout.shadow = Some((nums[0], nums[1], nums.get(2).copied().unwrap_or(0.), col));
-                    }
+                let mut list = Vec::new();
+                for one in split(v, ',') {
+                    let parts: Vec<&str> = split(one, ' ').into_iter().map(str::trim).filter(|w| !w.is_empty()).collect();
+                    if parts.contains(&"inset") { continue }
+                    let nums: Vec<f32> = parts.iter().filter_map(|w| if *w == "0" { Some(0.) } else { positive(w).or_else(|| px(w)) }).collect();
+                    let col = parts.iter().find_map(|w| color(w)).unwrap_or(self.color);
+                    if nums.len() >= 2 && col >> 24 != 0 { list.push((nums[0], nums[1], nums.get(2).copied().unwrap_or(0.).max(0.), nums.get(3).copied().unwrap_or(0.), col)) }
                 }
+                self.layout.shadows = list;
+                self.layout.shadow = self.layout.shadows.first().map(|s| (s.0, s.1, s.2, s.4));
             }
             "transform" => {
                 // Solo translate/translateX/translateY: lo que usa el
                 // layout de portadas (centrados y desplazamientos).
                 let mut rest = v;
+                { let g = &mut self.layout; (g.translate, g.translate_pct, g.rotate, g.scale) = ((0., 0.), (0., 0.), 0., (1., 1.)) }
                 while let Some(open) = rest.find('(') {
                     let name = rest[..open].trim().rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '-').next().unwrap_or("");
                     let Some(close) = rest[open..].find(')') else { break };
@@ -978,13 +1015,17 @@ impl Style {
                         }
                     };
                     match name {
-                        "translate" => {
+                        "translate" | "translate3d" => {
                             if let Some(a) = vals.first() { set(&mut self.layout, 0, a, self.size, self.viewport); }
                             if let Some(a) = vals.get(1) { set(&mut self.layout, 1, a, self.size, self.viewport); }
                         }
                         "translatex" => if let Some(a) = vals.first() { set(&mut self.layout, 0, a, self.size, self.viewport); },
                         "translatey" => if let Some(a) = vals.first() { set(&mut self.layout, 1, a, self.size, self.viewport); },
-                        "rotate" => {
+                        "scale" | "scalex" | "scaley" | "scale3d" => {
+                            let n: Vec<f32> = vals.iter().filter_map(|v| v.strip_suffix('%').map_or_else(|| v.parse().ok(), |p| p.parse::<f32>().ok().map(|p| p / 100.))).filter(|n: &f32| n.is_finite()).collect();
+                            if let Some(a) = n.first().copied() { let k = &mut self.layout.scale; match name { "scalex" => k.0 *= a, "scaley" => k.1 *= a, _ => *k = (k.0 * a, k.1 * n.get(1).copied().unwrap_or(a)) } }
+                        }
+                        "rotate" | "rotatez" => {
                             if let Some(a) = vals.first() {
                                 let a = a.trim();
                                 let deg = if let Some(n) = a.strip_suffix("deg") {

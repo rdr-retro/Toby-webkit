@@ -84,6 +84,10 @@ Speedometer 3.1 es la medida. El 30 de diciembre de 2026 pasó de no acabar a co
 
 Lo siguiente: el intérprete (más de la mitad del tiempo) y colocar solo lo que cambia.
 
+## Comparar con otro navegador
+
+Para Google se descarga la página una sola vez, se guarda fuera del repositorio con sus hojas y sin sus scripts, y se abre en local en Firefox (`--headless --screenshot`) y en Toby. Así salió lo del 30 de diciembre: `height: 100%` de la ventana, `rows` de los textos, `currentColor`, sombras con `rgba()`, giros y escalas, `letter-spacing`, grosores de las fuentes variables y direcciones entre comillas con dibujos dentro. Falta comprobar los scripts de Google con esa página: eso lo prueba Raúl.
+
 ## Avisos
 
 `desktop/notice.rs` hace la página que se ve cuando un sitio no se puede abrir. En el teléfono la enseña `WebActivity.showNotice`.

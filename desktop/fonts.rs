@@ -3,7 +3,7 @@
 //! No OS font rasterizer is used, so glyph shapes, advances and hinting-free
 //! outlines are identical on Windows, macOS, Linux and FreeBSD.
 
-use ab_glyph::{Font, FontArc, GlyphId, OutlineCurve, PxScale, ScaleFont};
+use ab_glyph::{VariableFont, Font, FontArc, GlyphId, OutlineCurve, PxScale, ScaleFont};
 use crate::paint::{blend, div255};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -36,10 +36,15 @@ pub struct FontKey {
     pub mono: bool,
     /// Familia que pide la página; 0 si ninguna.
     family: u16,
+    weight: u16,
+    /// Hueco de más tras cada letra.
+    gap_bits: u32,
 }
 
 impl FontKey {
     pub fn of(self, family: u16) -> Self { Self { family, ..self } }
+    /// Grosor con número (0, el de siempre) y separación entre letras.
+    pub fn tuned(self, weight: u16, gap: f32) -> Self { Self { weight: if weight == 0 { self.weight } else { weight }, gap_bits: if gap.is_finite() { gap.to_bits() } else { 0 }, ..self } }
 
     pub fn new(size: f32, bold: bool, italic: bool, mono: bool) -> Self {
         let px = if size.is_finite() {
@@ -53,6 +58,8 @@ impl FontKey {
             italic,
             mono,
             family: 0,
+            weight: if bold { 700 } else { 400 },
+            gap_bits: 0,
         }
     }
 
@@ -77,7 +84,7 @@ struct ShapedGlyph {
 type Shape = (Rc<[ShapedGlyph]>, f32);
 
 /// Fuente traída por una página, y para qué sirve.
-struct WebFace { font: usize, bold: bool, italic: bool, ranges: Vec<(u32, u32)>, joins: crate::woff::Ligatures }
+struct WebFace { font: usize, weight: u16, bold: bool, italic: bool, ranges: Vec<(u32, u32)>, joins: crate::woff::Ligatures }
 
 pub struct FontBook {
     fonts: Vec<FontArc>,
@@ -123,9 +130,18 @@ impl FontBook {
     /// Añade una fuente de la página. Lo ya medido deja de valer.
     pub fn add(&mut self, face: &crate::web::FontFace, data: Vec<u8>) -> bool {
         let joins = crate::woff::ligatures(&data);
-        let Ok(font) = FontArc::try_from_vec(data) else { return false };
-        self.fonts.push(font);
-        self.web.entry(face.family.clone()).or_default().push(WebFace { font: self.fonts.len() - 1, bold: face.weight.0 >= 600, italic: face.italic, ranges: face.ranges.clone(), joins });
+        // Una fuente variable trae todos los grosores: se sacan los corrientes.
+        let varies = ab_glyph::FontRef::try_from_slice(&data).is_ok_and(|f| f.variations().iter().any(|a| &a.tag == b"wght"));
+        let steps: Vec<u16> = if varies { [300, 400, 500, 600, 700, 800].into_iter().filter(|w| (face.weight.0..=face.weight.1).contains(w)).collect() } else { vec![] };
+        let mut made = false;
+        for w in if steps.is_empty() { vec![face.weight.0] } else { steps } {
+            let Ok(mut font) = ab_glyph::FontVec::try_from_vec(data.clone()) else { return false };
+            if varies { font.set_variation(b"wght", w as f32); }
+            self.fonts.push(FontArc::new(font));
+            self.web.entry(face.family.clone()).or_default().push(WebFace { font: self.fonts.len() - 1, weight: w, bold: w >= 600, italic: face.italic, ranges: face.ranges.clone(), joins: joins.clone() });
+            made = true;
+        }
+        if !made { return false }
         self.forget();
         true
     }
@@ -149,7 +165,7 @@ impl FontBook {
     fn web_face(&self, key: FontKey, ch: Option<char>) -> Option<&WebFace> {
         if key.family == 0 || self.web.is_empty() { return None }
         for name in self.names(key.family).iter() {
-            let best = self.web[name].iter().filter(|f| ch.is_none_or(|c| (f.ranges.is_empty() || f.ranges.iter().any(|r| (r.0..=r.1).contains(&(c as u32)))) && self.fonts[f.font].glyph_id(c).0 != 0)).min_by_key(|f| (f.italic != key.italic, f.bold != key.bold));
+            let best = self.web[name].iter().filter(|f| ch.is_none_or(|c| (f.ranges.is_empty() || f.ranges.iter().any(|r| (r.0..=r.1).contains(&(c as u32)))) && self.fonts[f.font].glyph_id(c).0 != 0)).min_by_key(|f| (f.italic != key.italic, f.bold != key.bold, f.weight.abs_diff(key.weight)));
             if best.is_some() { return best }
         }
         None
@@ -235,7 +251,7 @@ impl FontBook {
                     x += sf.kern(pid, id);
                 }
             }
-            let advance = sf.h_advance(id).max(0.0);
+            let advance = sf.h_advance(id).max(0.0) + f32::from_bits(key.gap_bits);
             out.push(ShapedGlyph { font: fi, id, x });
             x += advance;
             prev = Some((fi, id));

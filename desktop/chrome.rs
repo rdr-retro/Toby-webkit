@@ -474,7 +474,7 @@ pub fn draw_address_pill(
         r.2,
         r.3,
         ADDR_RADIUS,
-        (0.0, 3.0, 6.0, 0x2e << 24),
+        (0.0, 3.0, 6.0, 0.0, 0x2e << 24),
     );
     canvas.draw_box_frame(
         r.0,
@@ -945,7 +945,7 @@ fn draw_circle_shell(canvas: &mut Canvas, r: Rect4, hover: bool, shadow_alpha: u
         r.2,
         r.3,
         r.2 * 0.5,
-        (0.0, 3.0, 6.0, (shadow_alpha as u32) << 24),
+        (0.0, 3.0, 6.0, 0.0, (shadow_alpha as u32) << 24),
     );
     let bg = if hover { 0xfff4_f7fb } else { 0xffff_ffff };
     canvas.draw_box_frame(r.0, r.1, r.2, r.3, r.2 * 0.5, bg, [1.0; 4], BORDER, false);
@@ -1286,7 +1286,7 @@ pub fn draw_tab_bar(
             0xffe9_eff8
         };
         if *active {
-            canvas.draw_shadow(r.0, r.1, r.2, r.3, TAB_PILL_R, (0.0, 1.0, 3.0, 0x14 << 24));
+            canvas.draw_shadow(r.0, r.1, r.2, r.3, TAB_PILL_R, (0.0, 1.0, 3.0, 0.0, 0x14 << 24));
         }
         canvas.draw_box_frame(
             r.0,
@@ -1750,7 +1750,9 @@ mod tests {
         draw_address_pill(&mut c, &fonts, &pill, 0.0, 400.0);
         let fb = c.to_framebuffer();
         // Outside pill corner remains green; interior is white; hint draws gray pixels (#616975).
-        assert_eq!(fb[(45 * 400 + 182) as usize], 0xff12_ab34);
+        // Verde, o casi: a esa distancia aún llega algo de sombra.
+        let green = fb[(45 * 400 + 182) as usize];
+        assert!(green >> 8 & 0xff >= 0xa8 && green >> 16 & 0xff <= 0x13, "{green:x}");
         assert_eq!(fb[(47 * 400 + 250) as usize], 0xffff_ffff);
         let hint_ink = (46..72)
             .flat_map(|y| (194..380).map(move |x| (y * 400 + x) as usize))

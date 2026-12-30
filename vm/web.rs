@@ -728,6 +728,8 @@ fn inherit(parent: &Style) -> Style {
             text_transform: parent.layout.text_transform,
             mono: parent.layout.mono,
             family: parent.layout.family,
+            weight: parent.layout.weight,
+            letter: parent.layout.letter,
             list_style: parent.layout.list_style,
             moves: parent.layout.moves,
             hidden: parent.layout.hidden,
@@ -845,7 +847,7 @@ fn fresh_style(path: &[&Element], parent: &Style, matching: &[&Rule], density: f
     let mut style = inherit(parent);
     let is_heading = (1..=6).any(|n| tag == format!("h{n}"));
     if is_heading {
-        style.bold = true;
+        (style.bold, style.layout.weight) = (true, 0);
         style.display = Display::Block;
         style.size = match tag {
             "h1" => 32.0,
@@ -858,7 +860,7 @@ fn fresh_style(path: &[&Element], parent: &Style, matching: &[&Rule], density: f
         } * density;
     }
     if matches!(tag, "b" | "strong") {
-        style.bold = true;
+        (style.bold, style.layout.weight) = (true, 0);
     }
     if tag == "u" {
         style.underline = true;
@@ -887,6 +889,14 @@ fn fresh_style(path: &[&Element], parent: &Style, matching: &[&Rule], density: f
     }
     let inline = parse_decls(el.attr("style").unwrap_or(""));
     take_vars(&mut style, matching.iter().flat_map(|r| r.declarations.iter()).chain(&inline));
+    // La letra y el color van antes: `em` y `currentcolor` de las demás
+    // propiedades son los del propio elemento, estén donde estén escritas.
+    let first = |k: &str| matches!(k, "color" | "font-size" | "font");
+    for priority in [false, true] {
+        for list in matching.iter().map(|r| &r.declarations[..]).chain([&inline[..]]) {
+            for d in list.iter().filter(|d| d.2 == priority && first(&d.0)) { apply_decls(&mut style, std::slice::from_ref(d), density, parent, priority) }
+        }
+    }
     for priority in [false, true] {
         for rule in matching {
             apply_decls(
@@ -1238,6 +1248,11 @@ impl Visual {
                 el.attr("value").unwrap_or("Submit").into()
             }
             "img" => attr("alt").into(),
+            "textarea" => {
+                let count = |k, or| el.attr(k).and_then(|v| v.trim().parse::<u16>().ok()).filter(|n| *n > 0).unwrap_or(or) as f32;
+                view = [0., 0., count("cols", 20), count("rows", 2)];
+                attr("placeholder").into()
+            }
             "canvas" => {
                 let side = |k, or| el.attr(k).and_then(|v| v.trim().parse::<u32>().ok()).map_or(or, |n| n as f32);
                 view = [0., 0., side("width", 300.), side("height", 150.)];
@@ -4133,6 +4148,7 @@ impl Look {
             "background-color" => tone(s.background.unwrap_or(0)),
             "background-image" => if g.bg_image.is_empty() { return self.said.get(k).cloned().or(Some("none".into())) } else { format!("url(\"{}\")", g.bg_image) },
             "font-size" => px(s.size),
+            "letter-spacing" => if g.letter == 0. { "normal".into() } else { px(g.letter) },
             "font-weight" => self.said.get(k).filter(|v| v.parse::<u16>().is_ok()).cloned().unwrap_or(if s.bold { "700" } else { "400" }.into()),
             "font-style" => if g.italic { "italic" } else { "normal" }.into(),
             "font-family" => { let f = css_box::families(g.family); if f.is_empty() { if g.mono { "monospace".into() } else { "Roboto, sans-serif".into() } } else { self.said.get(k).cloned().unwrap_or_else(|| f.iter().map(|n| if n.contains(' ') { format!("\"{n}\"") } else { n.clone() }).collect::<Vec<_>>().join(", ")) } }
@@ -4163,7 +4179,7 @@ impl Look {
             "max-height" => hold(g.max_height, None, "none"),
             "column-gap" => px(g.gap),
             "row-gap" => px(g.row_gap),
-            "transform" => if g.translate == (0., 0.) && g.translate_pct == (0., 0.) && g.rotate == 0. { return self.said.get(k).filter(|v| *v == "none" || v.starts_with("matrix")).cloned().or(Some("none".into())) } else { let (c, n) = (g.rotate.to_radians().cos(), g.rotate.to_radians().sin()); format!("matrix({}, {}, {}, {}, {}, {})", num(c), num(n), num(-n), num(c), num(g.translate.0), num(g.translate.1)) },
+            "transform" => if g.translate == (0., 0.) && g.translate_pct == (0., 0.) && g.rotate == 0. && g.scale == (1., 1.) { return self.said.get(k).filter(|v| *v == "none" || v.starts_with("matrix")).cloned().or(Some("none".into())) } else { let (c, n) = (g.rotate.to_radians().cos(), g.rotate.to_radians().sin()); format!("matrix({}, {}, {}, {}, {}, {})", num(c * g.scale.0), num(n * g.scale.0), num(-n * g.scale.1), num(c * g.scale.1), num(g.translate.0), num(g.translate.1)) },
             "overflow" | "overflow-x" | "overflow-y" => self.said.get(k).or(self.said.get("overflow")).cloned().unwrap_or("visible".into()),
             // La medida la sabe quien coloca la página.
             "width" | "height" => return None,
@@ -4965,6 +4981,23 @@ mod tests {
         assert_eq!(area.border_color >> 24, 0);
     }
 
+    #[test]
+    fn keywords_and_shorthands_mean_what_they_say() {
+        let page = render_with_scripts("<!doctype html><style>p{fill:currentColor;color:#123456;padding:2em;font-size:10px;box-shadow:0 1px 2px 3px rgba(1, 2, 3, .5),inset 0 0 1px red,0 0 9px;background:url(a.png) 50%/contain no-repeat;transform:rotate(45deg) scale(2)}</style><p>x", "https://e.org/", 1., false);
+        let s = page.visuals.iter().find_map(|v| match &**v { Visual::Box { tag, style, .. } if tag == "p" => Some(style.clone()), _ => None }).unwrap();
+        let g = &s.layout;
+        assert_eq!((g.fill, s.padding[0], g.bg_fit, g.bg_repeat, g.rotate, g.scale), (Some(0xff123456), 20., 2, (false, false), 45., (2., 2.)));
+        assert_eq!(g.shadows, [(0., 1., 2., 3., 0x80010203), (0., 0., 9., 0., 0xff123456)]);
+    }
+    #[test]
+    fn a_quoted_address_can_carry_a_whole_drawing() {
+        let css = r#"p{background-image:url("data:image/svg+xml,\\00003csvg a='b)'>\\00003c/svg>");background-position-x:left;background-position-y:center;letter-spacing:.2px;font-weight:500}b{font-weight:bold}"#.replace("\\\\", "\\");
+        let page = render_with_scripts(&format!("<!doctype html><style>{css}</style><p>x<b>y"), "https://e.org/", 1., false);
+        let of = |t: &str| page.visuals.iter().find_map(|v| match &**v { Visual::Box { tag, style, .. } if tag == t => Some(style.clone()), _ => None }).unwrap();
+        let (p, b) = (of("p"), of("b"));
+        assert_eq!(p.layout.bg_image, "data:image/svg+xml,<svg a='b)'></svg>");
+        assert_eq!((p.layout.bg_at_pct, p.layout.letter, p.layout.weight, b.layout.weight, b.bold, b.layout.letter), ((Some(0.), Some(50.)), 0.2, 500, 0, true, 0.2));
+    }
     #[test]
     fn blanks_do_not_count_as_text() {
         let html = format!("<!doctype html><meta property=og:title content=Resumen><meta property=og:image content=https://e.org/a.png><meta property=og:description content=reserva><body><p>a{}</p><p>Aquí está la página de verdad, con su texto.</p>", " ".repeat(300));

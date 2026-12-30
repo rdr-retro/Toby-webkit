@@ -92,6 +92,7 @@ impl ElementData {
             self.style.layout.mono,
         )
         .of(self.style.layout.family)
+        .tuned(self.style.layout.weight, self.style.layout.letter)
     }
 }
 
@@ -254,20 +255,20 @@ impl Tree {
 
 /// Fuentes de la página que hacen falta para las letras que se ven.
 pub fn faces_used(tree: &Tree, faces: &[web::FontFace]) -> Vec<web::FontFace> {
-    let mut need: HashMap<(u16, bool, bool), HashSet<char>> = HashMap::new();
+    let mut need: HashMap<(u16, u16, bool), HashSet<char>> = HashMap::new();
     for e in &tree.elems {
         let g = &e.style.layout;
         if g.family == 0 { continue }
-        let set = need.entry((g.family, e.style.bold, g.italic)).or_default();
+        let set = need.entry((g.family, if g.weight != 0 { g.weight } else if e.style.bold { 700 } else { 400 }, g.italic)).or_default();
         for c in &e.children { if let Child::Text(t) = c { set.extend(t.chars()) } }
         set.extend(e.label.chars().chain(e.value.chars()));
     }
     let mut out: Vec<web::FontFace> = Vec::new();
-    for ((family, bold, italic), letters) in need {
+    for ((family, want, italic), letters) in need {
         for name in web::css_box::families(family).iter() {
             // De cada letra, la variante más parecida a la pedida.
             let fits: Vec<&web::FontFace> = faces.iter().filter(|f| f.family == *name).collect();
-            let far = |f: &web::FontFace| { let want = if bold { 700 } else { 400u16 }; (f.italic != italic, if want < f.weight.0 { f.weight.0 - want } else { want.saturating_sub(f.weight.1) }) };
+            let far = |f: &web::FontFace| { (f.italic != italic, if want < f.weight.0 { f.weight.0 - want } else { want.saturating_sub(f.weight.1) }) };
             let Some(best) = fits.iter().map(|f| far(f)).min() else { continue };
             for f in fits.iter().filter(|f| far(f) == best && (f.ranges.is_empty() || letters.iter().any(|c| f.ranges.iter().any(|r| (r.0..=r.1).contains(&(*c as u32)))))) { if !letters.is_empty() && !out.contains(f) { out.push((*f).clone()) } }
         }
@@ -402,6 +403,9 @@ pub fn top_of(tree: &Tree, frags: &[Fragment], root: usize, id: &str) -> Option<
     find(&tree.elems, frags, root, 0.0, id, 0)
 }
 
+/// Se ve girada o con otra escala.
+fn turned(g: &web::css_box::Geometry) -> bool { g.rotate % 360.0 != 0.0 || g.scale != (1.0, 1.0) }
+
 /// Cuánto se aparta una caja de su sitio sin mover a las demás. `around` es la
 /// medida de quien la contiene, para lo que va en %.
 fn drift(e: &ElementData, b: &Fragment, around: (f32, f32)) -> (f32, f32) {
@@ -459,7 +463,21 @@ fn stack(&mut self, from: usize) {
         let (inside, bottom) = (l.clips.inside() || g.position == 3, self.bottom);
         self.around = l.around;
         let old = self.canvas.use_clips(l.clips);
-        if g.opacity < 1.0 && self.veils > 0 {
+        if turned(g) && self.veils > 0 {
+            // Se pinta derecho en un lienzo aparte y se pone ya girado.
+            self.veils -= 1;
+            let b = &self.frags[l.idx];
+            let d = drift(&self.elems[b.node], b, l.around);
+            let (x, y) = (l.x + b.x + d.0 + b.m[3], l.y + b.y + d.1 + b.m[0]);
+            let (x, y) = (x + (b.w - b.m[1] - b.m[3]) * g.origin.0, y + (b.h - b.m[0] - b.m[2]) * g.origin.1);
+            let mut top = self.canvas.clear_twin();
+            let whole = top.clips().outer();
+            top.use_clips(whole);
+            let under = std::mem::replace(&mut self.canvas, top);
+            self.paint(l.idx, l.x, l.y, l.shift, 0);
+            let top = std::mem::replace(&mut self.canvas, under);
+            self.canvas.turn(&top, g.opacity, g.rotate, g.scale, (x, y));
+        } else if g.opacity < 1.0 && self.veils > 0 {
             self.veils -= 1;
             let top = self.canvas.clear_twin();
             let under = std::mem::replace(&mut self.canvas, top);
@@ -512,13 +530,13 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
         return;
     }
 
-    if !b.anon && !b.holder && depth > 0 && (g.position != 0 && g.z_index >= 0 || g.position == 3 || g.opacity < 1.0) {
+    if !b.anon && !b.holder && depth > 0 && (g.position != 0 && g.z_index >= 0 || g.position == 3 || g.opacity < 1.0 || turned(g)) {
         let (y, shift, clips) = if g.position == 3 { (base_y + shift, 0.0, self.canvas.clips().outer()) } else { (base_y, shift, self.canvas.clips()) };
         self.layers.push(Layer { idx, x: base_x, y, shift, z: if g.position == 0 { 0 } else { g.z_index }, turn: b.node, clips, around });
         return;
     }
     // Con número propio, fija o transparente, reparte sus capas ella misma.
-    let own = !b.anon && !b.holder && depth == 0 && (g.position != 0 && g.z_set || matches!(g.position, 3 | 4) || g.opacity < 1.0);
+    let own = !b.anon && !b.holder && depth == 0 && (g.position != 0 && g.z_set || matches!(g.position, 3 | 4) || g.opacity < 1.0 || turned(g));
     let first = self.layers.len();
     let mut bx = base_x + b.x;
     let mut by = base_y + b.y;
@@ -547,9 +565,8 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
     let bws = e.bws();
     let radius = g.radius.max(0.0);
 
-    if let Some(sh) = g.shadow {
-        self.canvas.draw_shadow(left, top, w, h, radius, sh);
-    }
+    // La primera escrita queda encima.
+    for sh in g.shadows.iter().rev() { self.canvas.draw_shadow(left, top, w, h, radius, *sh) }
 
     let control = is_control(e);
     let mark = matches!(e.kind.as_str(), "checkbox" | "radio") && e.tag == "input";
@@ -595,7 +612,16 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
         self.canvas.draw_image(self.cache, images, &e.url, cx, cy, b.cw, b.ch, radius);
     } else if e.tag == "img" {
         if b.cw > 0.0 && b.ch > 0.0 {
-            let drew = self.canvas.draw_image(self.cache, images, &e.url, cx, cy, b.cw, b.ch, radius);
+            // `object-fit`: cómo se ajusta a una caja de otra forma.
+            let (iw, ih) = images.get(&e.url).map_or((0.0, 0.0), |i| (i.width() as f32, i.height() as f32));
+            let k = if iw < 1.0 || ih < 1.0 { 0.0 } else { let (a, b) = (b.cw / iw, b.ch / ih); match g.object_fit { 1 => a.min(b), 2 => a.max(b), 3 => 1.0, 4 => a.min(b).min(1.0), _ => 0.0 } };
+            let drew = if k > 0.0 {
+                self.canvas.push_clip(cx, cy, b.cw, b.ch, radius);
+                let (w, h) = (iw * k, ih * k);
+                let drew = self.canvas.draw_image(self.cache, images, &e.url, cx + (b.cw - w) / 2.0, cy + (b.ch - h) / 2.0, w, h, 0.0);
+                self.canvas.pop_clip();
+                drew
+            } else { self.canvas.draw_image(self.cache, images, &e.url, cx, cy, b.cw, b.ch, radius) };
             if !drew && !e.label.is_empty() {
                 let tw = fonts.measure(key, &e.label);
                 let lh = fonts.linespace(key);

@@ -314,7 +314,7 @@ impl Fields {
     pub fn paint_popup(&self, canvas: &mut Canvas, fonts: &FontBook, win: (u32, u32), mouse: (f32, f32)) {
         let (Some((x, y, w, h, n)), Some(p)) = (self.popup_box(win), &self.popup) else { return };
         let key = crate::fonts::FontKey::new(14.0, false, false, false);
-        canvas.draw_shadow(x, y, w, h, 8.0, (0.0, 3.0, 8.0, 0x40 << 24));
+        canvas.draw_shadow(x, y, w, h, 8.0, (0.0, 3.0, 8.0, 0.0, 0x40 << 24));
         canvas.draw_box_frame(x, y, w, h, 8.0, 0xffff_ffff, [1.0; 4], 0xffc0_c8d3, false);
         let over = self.popup_row(win, mouse.0, mouse.1);
         for (row, (label, _, on)) in self.controls[p.control].choices.iter().enumerate().skip(p.first).take(n) {

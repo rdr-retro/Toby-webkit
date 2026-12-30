@@ -187,7 +187,8 @@ impl<'a> Flow<'a> {
             "canvas" => (e.view[2], e.view[3]),
             "iframe" => (300.0, 150.0),
             "select" => (e.choices.iter().map(|c| self.fonts.measure(f, &c.0)).fold(0.0, f32::max) + 28.0, line.max(18.0)),
-            "textarea" => (170.0, line * 2.0),
+            // `view` trae sus columnas y sus filas.
+            "textarea" => (8.5 * e.view[2], e.style.layout.line.filter(|l| *l > 0.0).unwrap_or(line) * e.view[3]),
             "input" if matches!(e.kind.as_str(), "checkbox" | "radio") => (13.0, 13.0),
             _ if matches!(e.kind.as_str(), "button" | "submit" | "reset") || e.tag == "button" => {
                 (self.fonts.measure(f, if e.label.is_empty() { &e.value } else { &e.label }), line)
@@ -366,6 +367,9 @@ impl<'a> Flow<'a> {
         };
         if height.is_none() && !replaced { height = s.layout.ratio.map(|r| width / r); }
         let mut tail = (0.0, 0.0);
+        // El documento mide lo que su contenido, pero `height: 100%` dentro de él es
+        // el alto de la ventana.
+        let height_in = if n == 0 { tall } else { height };
         let content = if replaced {
             self.natural_box(n, Some(width), height).1
         } else {
@@ -374,7 +378,8 @@ impl<'a> Flow<'a> {
                 Display::Grid => self.grid(mark, n, width, height),
                 Display::Table => self.lay_table(mark, n, width, height),
                 _ => {
-                    let own = self.own_context(n);
+                    // Un elemento de flex, rejilla o tabla también: sus márgenes no salen.
+                    let own = at.is_none() || self.own_context(n);
                     let mut mine = Floats::default();
                     let (floats, ox, oy) = match at {
                         Some((f, x, y)) if !own => (f, x + e.m[3] + e.b[3] + e.p[3], y + e.m[0] + e.b[0] + e.p[0]),
@@ -382,7 +387,7 @@ impl<'a> Flow<'a> {
                     };
                     let open_top = !own && e.p[0] == 0.0 && e.b[0] == 0.0;
                     let open_low = !own && e.p[2] == 0.0 && e.b[2] == 0.0 && height.is_none() && s.layout.min_height <= 0.0;
-                    let (mut h, low) = self.flow(mark, n, &elems[n].children, width, height, floats, (ox, oy), open_top);
+                    let (mut h, low) = self.flow(mark, n, &elems[n].children, width, height_in, floats, (ox, oy), open_top);
                     if own { h = h.max(floats.below(0.0, 3) - oy) }
                     if open_low { tail = low } else { h += size(low).max(-h) }
                     h
@@ -1087,5 +1092,18 @@ mod tests {
         let lines = b["1"].3 / 20.0;
         assert!((2.5..5.5).contains(&lines) && lines.fract() < 0.01, "{lines} líneas");
         at(&b, 2, (0.0, b["1"].3, 50.0, 20.0));
+    }
+
+    #[test]
+    fn a_percentage_of_the_window_height_is_its_height() {
+        let all = boxes("<style>html,body{height:100%}main{height:100%;display:flex;flex-direction:column;z-index:1}i{display:block;flex-grow:1;z-index:2}b{display:block;height:50px;z-index:3}</style><main><i></i><b></b></main>", 400.0);
+        at(&all, 1, (0.0, 0.0, 400.0, 600.0));
+        at(&all, 2, (0.0, 0.0, 400.0, 550.0));
+        at(&all, 3, (0.0, 550.0, 400.0, 50.0));
+    }
+    #[test]
+    fn a_text_area_measures_its_rows() {
+        let all = boxes("<textarea rows=1 style='border:0;padding:0;line-height:22px;display:block;z-index:1'></textarea><textarea style='border:0;padding:0;line-height:22px;display:block;z-index:2'></textarea>", 400.0);
+        assert_eq!((all["1"].3, all["2"].3), (22.0, 44.0));
     }
 }
