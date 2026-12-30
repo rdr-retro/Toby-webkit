@@ -4033,17 +4033,18 @@ impl Drop for OpenPage {
 }
 
 /// Abre la página y la deja viva si tiene scripts.
-pub(crate) fn open_live(html: String, base: String, viewport: (f32, f32)) -> Option<(Page, Option<OpenPage>)> {
+pub(crate) fn open_live(html: String, base: String, viewport: (f32, f32), seat: live::Seat) -> Option<(Page, Option<OpenPage>)> {
     let (post, inbox) = std::sync::mpsc::channel();
     let (tx, updates) = std::sync::mpsc::channel();
-    let live = live::Live { inbox, post: post.clone(), updates: tx.clone(), show: Box::new(|_, _, _, _, _, _, _| empty_page("")) };
+    let live = live::Live { seat, inbox, post: post.clone(), updates: tx.clone(), show: Box::new(|_, _, _, _, _, _, _| empty_page("")) };
     std::thread::Builder::new().name("toby-pagina".into()).stack_size(8 << 20).spawn(move || {
         let page = render_with(&html, &base, 1., true, viewport, Some(live));
         // Sin scripts no hay sesión: la página llega entera de una vez.
         let effects = page.effects.clone();
         let _ = tx.send(live::Update { page: Some(page), effects, live: false, seq: 0, allowed: None, wishes: vec![] });
     }).ok()?;
-    let first = updates.recv().ok()?;
+    // Al cargar aún no hay dónde preguntar: lo que se pregunte queda sin contestar.
+    let first = loop { let u: live::Update = updates.recv().ok()?; if u.page.is_some() || !u.wishes.iter().any(|w| matches!(w, live::Wish::Ask(_))) { break u } };
     let mut page = first.page?;
     page.effects = first.effects;
     Some((page, first.live.then_some(OpenPage { post, updates, early: Some(first.wishes), seq: 0 })))

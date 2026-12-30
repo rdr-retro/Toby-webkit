@@ -46,6 +46,7 @@ mod gui {
 mod android;
 
 mod chrome;
+mod dialog;
 mod edit;
 mod keys;
 mod marks;
@@ -97,13 +98,22 @@ enum WorkerMsg {
     },
 }
 
-#[derive(Clone)]
 struct TabState {
     url: String,
     history: Vec<String>,
     hist_index: usize,
     title: String,
     scroll_y: f32,
+    /// Su página, viva, mientras se mira otra pestaña.
+    kept: Option<Box<View>>,
+    /// Es la que se deja: al cambiar, su página se guarda.
+    leaving: bool,
+    /// Adónde ha pedido ir mientras no se veía.
+    pending: Option<android::Ask>,
+    /// Qué ventana es, y quién la abrió.
+    seat: web::live::Seat,
+    /// Cuándo se miró por última vez.
+    seen: Instant,
 }
 
 impl TabState {
@@ -114,6 +124,11 @@ impl TabState {
             hist_index: 0,
             title: String::new(),
             scroll_y: 0.0,
+            kept: None,
+            leaving: false,
+            pending: None,
+            seat: web::live::Seat { window: web::live::new_window(), ..Default::default() },
+            seen: Instant::now(),
         }
     }
 }
@@ -213,18 +228,85 @@ impl Browser {
     }
     /// Hace lo que la vista ha pedido.
     fn attend(&mut self, win: Option<&Window>) {
+        let (id, here) = (self.v.page_id, self.tabs[self.current_tab].seat.window);
         for o in std::mem::take(&mut self.v.out) {
+            // Si ya se mira otra página, de esta solo queda lo que diga a otras ventanas.
+            if (self.v.page_id, self.tabs[self.current_tab].seat.window) != (id, here) && !matches!(o, Out::Window(_)) { continue }
             match o {
                 // Con otra página en camino, lo que pidiera esta ya no cuenta.
-                Out::Go(ask) => return self.open(ask, true, win),
+                Out::Go(ask) => self.open(ask, true, win),
                 Out::Moved(url, step) => self.renamed(url, step),
                 Out::Back(n) => { let to = self.hist_index as i64 + n as i64; if n != 0 && to >= 0 { self.go_to(to as usize, win) } }
                 Out::Copy(s) => if let Some(w) = win { w.set_clipboard(&s) },
+                Out::Window(w) => self.window(w, win),
                 Out::Title => self.update_title(win),
             }
         }
     }
-    fn handle_open(&mut self, win: Option<&Window>) { self.sync(); self.v.handle_open(); self.attend(win) }
+    fn handle_open(&mut self, win: Option<&Window>) { self.sync(); self.v.handle_open(); self.attend(win); self.attend_kept(win) }
+    /// Las páginas de las otras pestañas siguen atendiendo, sin pintarse.
+    fn attend_kept(&mut self, win: Option<&Window>) {
+        for i in 0..self.tabs.len() {
+            let Some(t) = self.tabs.get_mut(i) else { return };
+            let Some(v) = t.kept.as_mut() else { continue };
+            v.handle_open();
+            let id = t.seat.window;
+            for o in std::mem::take(&mut v.out) {
+                if let Out::Window(w) = o { self.window(w, win); continue }
+                let Some(t) = self.tabs.get_mut(i).filter(|t| t.seat.window == id && t.kept.is_some()) else { continue };
+                match o {
+                    Out::Go(ask) => { t.url = ask.url.clone(); t.pending = Some(ask); t.kept = None }
+                    Out::Moved(url, _) => { if let Some(s) = t.history.get_mut(t.hist_index) { *s = url.clone() } t.url = url }
+                    _ => {}
+                }
+            }
+            if self.tabs.get(i).is_none_or(|t| t.seat.window != id) { return }
+        }
+    }
+    fn tab_of(&self, window: u64) -> Option<usize> { self.tabs.iter().position(|t| t.seat.window == window) }
+    /// Cuenta algo a la página de una pestaña, se vea o no.
+    fn tell_tab(&mut self, window: u64, act: web::live::Act) {
+        let Some(i) = self.tab_of(window) else { return };
+        if i == self.current_tab { self.v.whisper(act) } else if let Some(v) = &mut self.tabs[i].kept { v.whisper(act) }
+    }
+    /// Lo que una página pide de otra ventana.
+    fn window(&mut self, word: web::live::Word, win: Option<&Window>) {
+        use web::live::{Act, Seat, Word};
+        match word {
+            Word::Open { to, url, name, from, base } => {
+                if self.tabs.len() >= 60 || url != "about:blank" && !android::valid(&url) { return }
+                self.remember_tab();
+                let seat = Seat { window: to, opener: from.map(|f| (f, base.clone())), name, from: String::new() };
+                // Al lado de la que la abre.
+                let at = self.current_tab + 1;
+                self.tabs.insert(at, TabState { url: url.clone(), history: vec![url.clone()], pending: Some(android::Ask { url, from: base, ..Default::default() }), seat, ..TabState::fresh() });
+                self.switch_tab(at, win);
+            }
+            Word::Say { to, .. } | Word::Call { to, .. } => self.tell_tab(to.window, Act::Window(word)),
+            Word::Go { to, url, base } => {
+                if to.realm != 0 || !android::valid(&url) { return }
+                let ask = android::Ask { url: url.clone(), from: base, ..Default::default() };
+                match self.tab_of(to.window) {
+                    Some(i) if i == self.current_tab => self.open(ask, true, win),
+                    Some(i) => { let t = &mut self.tabs[i]; t.history.truncate(t.hist_index + 1); t.history.push(url.clone()); t.hist_index = t.history.len() - 1; t.url = url; t.pending = Some(ask); t.kept = None }
+                    None => {}
+                }
+            }
+            // Solo se cierra lo que abrió una página, y solo lo cierra quien lo abrió o ella misma.
+            Word::Close { to, by } => if let Some(i) = self.tab_of(to) {
+                let seat = &self.tabs[i].seat;
+                if seat.opener.as_ref().is_some_and(|o| to == by || o.0.window == by) { self.close_tab_from_bar(i, win) }
+            },
+        }
+    }
+    /// Una ventana abierta por otra dice a esta dónde está, o que se ha cerrado.
+    fn tell_opener(&mut self, seat: &web::live::Seat, url: Option<String>) {
+        if let Some((o, _)) = &seat.opener { self.tell_tab(o.window, web::live::Act::Other(*o, web::live::Spot { window: seat.window, realm: 0 }, url)) }
+    }
+    fn handle_image(&mut self, m: android::ImageLoaded) {
+        if m.page_id == self.v.page_id { return self.v.handle_image(m) }
+        if let Some(v) = self.tabs.iter_mut().filter_map(|t| t.kept.as_mut()).find(|v| v.page_id == m.page_id) { v.handle_image(m) }
+    }
     fn click(&mut self, x: f32, y: f32, pressed: Option<usize>, win: Option<&Window>) { self.sync(); self.v.click(x, y, pressed); self.attend(win) }
     fn settle(&mut self, outcome: Outcome, win: Option<&Window>) { self.v.settle(outcome); self.attend(win) }
     fn tell(&mut self, act: web::live::Act, after: After, win: Option<&Window>) { self.v.tell(act, after); self.attend(win) }
@@ -291,6 +373,8 @@ impl Browser {
             t.hist_index = self.hist_index;
             t.scroll_y = self.v.scroll_y;
             t.title = title;
+            t.leaving = true;
+            t.seen = Instant::now();
         }
     }
 
@@ -303,7 +387,42 @@ impl Browser {
         }
         self.menu.close();
         self.current_tab = index;
-        let tab = self.tabs[index].clone();
+        // Cada pestaña tiene su página: la que se deja sigue viva donde estaba.
+        let next = self.tabs[index].kept.take();
+        let alive = next.is_some();
+        let mut v = next.map_or_else(|| View::new(self.v.jar.clone(), FontBook::new(), self.v.img_tx.clone(), self.v.size), |b| *b);
+        (v.top, v.low) = (self.v.top, self.v.low);
+        let old = std::mem::replace(&mut self.v, v);
+        for (i, t) in self.tabs.iter_mut().enumerate() { if std::mem::take(&mut t.leaving) && i != index && !old.loading && old.open.is_some() { t.kept = Some(Box::new(old)); break } }
+        // Las que hace más que no se miran se vuelven a cargar al volver, salvo
+        // que alguna ventana abierta desde ellas las necesite.
+        let needed: Vec<u64> = self.tabs.iter().filter_map(|t| t.seat.opener.as_ref().map(|o| o.0.window)).collect();
+        while self.tabs.iter().filter(|t| t.kept.is_some()).count() > 12 {
+            let Some(t) = self.tabs.iter_mut().filter(|t| t.kept.is_some() && !needed.contains(&t.seat.window)).min_by_key(|t| t.seen) else { break };
+            t.kept = None;
+        }
+        self.page_layer = None;
+        let t = &mut self.tabs[index];
+        let tab = TabState { url: t.url.clone(), history: t.history.clone(), hist_index: t.hist_index, scroll_y: t.scroll_y, pending: t.pending.take(), ..TabState::fresh() };
+        if alive {
+            self.history = tab.history;
+            self.hist_index = tab.hist_index;
+            // Solo se sabe qué página puso el paso en el que está.
+            self.docs = vec![0; self.history.len()];
+            let id = self.v.page_id;
+            if let Some(d) = self.docs.get_mut(self.hist_index) { *d = id }
+            self.sync();
+            (self.v.layout_dirty, self.v.paint_dirty) = (true, true);
+            let url = self.v.current_url.clone();
+            self.addr.unfocus();
+            self.addr.set_url_display(&url);
+            self.update_title(win);
+            return;
+        }
+        if let Some(ask) = tab.pending {
+            (self.history, self.hist_index) = (tab.history, tab.hist_index);
+            return self.open(ask, false, win);
+        }
         if tab.history.is_empty() || tab.url.is_empty() {
             self.history.clear();
             self.hist_index = 0;
@@ -359,7 +478,8 @@ impl Browser {
         if index != self.current_tab {
             self.remember_tab();
         }
-        self.tabs.remove(index);
+        let gone = self.tabs.remove(index).seat;
+        self.tell_opener(&gone, None);
         if self.tabs.is_empty() {
             self.tabs.push(TabState {
                 url: String::new(),
@@ -368,7 +488,8 @@ impl Browser {
             });
         }
         if index == self.current_tab {
-            let target = index.min(self.tabs.len() - 1);
+            // Al cerrar una ventana se vuelve a la que la abrió.
+            let target = gone.opener.as_ref().and_then(|o| self.tab_of(o.0.window)).unwrap_or(index.min(self.tabs.len() - 1));
             self.switch_tab(target, win);
         } else {
             if index < self.current_tab {
@@ -577,6 +698,7 @@ impl Browser {
         };
         if !resolved.starts_with("data:")
             && !chrome::is_local_about(&resolved)
+            && resolved != "about:blank"
             && !android::valid(&resolved)
         {
             self.error = Some(format!("Direccion no admitida: {resolved}"));
@@ -611,7 +733,7 @@ impl Browser {
         if let Some(w) = win {
             w.set_title(&format!("Cargando {resolved} — Toby nav"));
         }
-        let _ = self.req_tx.send((page_id, android::Ask { url: resolved, ..ask }, vp));
+        let _ = self.req_tx.send((page_id, android::Ask { url: resolved, seat: self.tabs[self.current_tab].seat.clone(), ..ask }, vp));
     }
 
     fn go_back(&mut self, win: Option<&Window>) {
@@ -675,6 +797,8 @@ impl Browser {
                         }
                         // WebActivity.java line 610: only update if field is not focused.
                         self.sync_address_loaded(&final_url);
+                        let seat = self.tabs[self.current_tab].seat.clone();
+                        self.tell_opener(&seat, Some(final_url.clone()));
                         self.apply_page(&page, &final_url);
                         if !self.addr.focused && self.scroll_y == 0.0 {
                             self.fields.autofocus();
@@ -1010,7 +1134,7 @@ fn run_headless_screenshot(
         for c in text.chars() { press(Key::Char(c)); }
         match press(Key::Return) {
             Outcome::Send(r) => {
-                let ask = android::Ask { url: r.url, body: r.body, from: final_url.clone() };
+                let ask = android::Ask { url: r.url, body: r.body, from: final_url.clone(), ..Default::default() };
                 (page, final_url) = android::load_from(&ask, &jar, vp, |_, _| {})?;
                 filled = Fields::new(&page.sending, &page.controls);
             }
@@ -1820,7 +1944,7 @@ mod tests {
         b.req_tx = tx;
         b.navigate("https://e.org/dir/", true, None);
         let _ = rx.try_recv();
-        let (page, open) = web::open_live(html.to_owned(), "https://e.org/dir/".to_owned(), (1000.0, 620.0)).unwrap();
+        let (page, open) = web::open_live(html.to_owned(), "https://e.org/dir/".to_owned(), (1000.0, 620.0), Default::default()).unwrap();
         b.open = open;
         assert!(b.open.is_some());
         b.apply_page(&page, "https://e.org/dir/");
@@ -2516,5 +2640,171 @@ mod tests {
         assert_eq!(parse_size("1024x768").unwrap(), (1024, 768));
         assert!(parse_size("10x10").is_err());
         assert!(parse_size("abc").is_err());
+    }
+
+    // --- Iniciar sesión, con un sitio y un proveedor de verdad en este equipo ---
+    // Van aparte y de una en una: las cookies son del programa entero.
+    // `cargo test -- --ignored acceso --test-threads=1`
+
+    /// Un servidor mínimo. `f`: ruta, cookies y cuerpo → estado, cabeceras y página.
+    fn site(f: impl Fn(&str, &str, &str) -> (&'static str, String, String) + Send + 'static) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+            let (head, body) = loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got).into_owned();
+                if let Some((h, b)) = text.split_once("\r\n\r\n") {
+                    let len = h.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                    if b.len() >= len { break (h.to_owned(), b.to_owned()) }
+                }
+                if n == 0 { break (text, String::new()) }
+            };
+            let path = head.split(' ').nth(1).unwrap_or("/").to_owned();
+            let cookies = head.lines().find_map(|l| l.strip_prefix("Cookie: ")).unwrap_or("").to_owned();
+            let (state, more, page) = f(&path, &cookies, &body);
+            let _ = write!(s, "HTTP/1.1 {state}\r\nContent-Type: text/html; charset=utf-8\r\n{more}Content-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+        });
+        at
+    }
+    struct Person { b: Browser, stage: mpsc::Receiver<WorkerMsg>, img: mpsc::Receiver<android::ImageLoaded> }
+    impl Person {
+        fn new() -> Person {
+            let jar = prepare_jar();
+            let (stage_tx, stage) = mpsc::channel();
+            let (img_tx, img) = mpsc::channel();
+            let latest = Arc::new(AtomicU64::new(0));
+            let req = spawn_worker(jar.clone(), Arc::clone(&latest), stage_tx);
+            Person { b: Browser::new(jar, FontBook::new(), latest, req, img_tx, (1000, 700)), stage, img }
+        }
+        fn turn(&mut self) {
+            for m in self.stage.try_iter().collect::<Vec<_>>() { self.b.take_worker(m, None) }
+            self.b.handle_open(None);
+            for m in self.img.try_iter().collect::<Vec<_>>() { self.b.handle_image(m) }
+            if self.b.layout_dirty || self.b.paint_dirty { self.b.render_frame(); }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fn wait(&mut self, what: &str, done: impl Fn(&Browser) -> bool) {
+            let start = Instant::now();
+            while self.b.loading || !done(&self.b) {
+                assert!(start.elapsed() < Duration::from_secs(12), "no llega: {what}. Se ve en {}: {}", self.b.current_url, self.text());
+                self.turn();
+            }
+        }
+        fn text(&self) -> String { self.b.view.as_ref().map_or(String::new(), |v| v.tree.elems.iter().flat_map(|e| e.children.iter()).filter_map(|c| if let layout::Child::Text(t) = c { Some(t.as_str()) } else { None }).collect::<Vec<_>>().join(" ")) }
+        fn go(&mut self, url: &str, sees: &str) { self.b.navigate(url, true, None); self.sees(sees) }
+        fn sees(&mut self, t: &str) { let t = t.to_owned(); self.wait(&t.clone(), move |b| b.view.as_ref().is_some_and(|v| v.tree.elems.iter().any(|e| e.children.iter().any(|c| matches!(c, layout::Child::Text(x) if x.contains(&t))))) ) }
+        fn press(&mut self, id: &str) {
+            self.b.render_frame();
+            let n = self.b.view.as_ref().unwrap().tree.elems.iter().position(|e| e.id == id).unwrap_or_else(|| panic!("no está {id}"));
+            let r = self.b.hits.iter().find(|h| h.1 == n).unwrap_or_else(|| panic!("no se ve {id}")).0;
+            let (x, y) = ((r.0 + r.2) / 2.0, (r.1 + r.3) / 2.0);
+            self.b.handle_mouse_down(x, y);
+            self.b.handle_mouse_up(x, y, None);
+            self.turn();
+        }
+        fn write(&mut self, id: &str, t: &str) { self.press(id); for c in t.chars() { self.b.field_key(Key::Char(c), false, false, false, None); self.turn() } }
+    }
+
+    #[test]
+    #[ignore]
+    fn acceso_con_formulario_y_con_script() {
+        let at = site(|path, cookies, body| {
+            let inside = cookies.contains("sesion=ana");
+            match path {
+                "/" => ("200 OK", "Set-Cookie: ficha=f77; HttpOnly; Path=/; SameSite=Lax\r\n".into(), "<!doctype html><form method=post action=/entrar><input type=hidden name=ficha value=f77><input id=u name=usuario><input id=c name=clave type=password><label><input type=checkbox name=seguir id=s>Seguir</label><button id=e>Entrar</button></form>".into()),
+                "/entrar" if body == "ficha=f77&usuario=ana&clave=se%2Bcreta&seguir=on" && cookies.contains("ficha=f77") => ("303 See Other", "Location: /cuenta\r\nSet-Cookie: sesion=ana; HttpOnly; Path=/; Max-Age=3600\r\n".into(), String::new()),
+                "/entrar" => ("403 No", String::new(), format!("rechazado: {body} | {cookies}")),
+                "/cuenta" if inside => ("200 OK", String::new(), "<!doctype html><p>Hola, ana</p><a id=salir href=/salir>Salir</a><script>document.title=document.cookie||'sin ver la sesion'</script>".into()),
+                "/cuenta" => ("302 Found", "Location: /\r\n".into(), String::new()),
+                "/salir" => ("302 Found", "Location: /js\r\nSet-Cookie: sesion=; Path=/; Max-Age=0\r\n".into(), String::new()),
+                "/js" => ("200 OK", String::new(), "<!doctype html><input id=u><input id=c type=password><button id=e>Entrar</button><p id=o>fuera</p><script>e.onclick=async()=>{let r=await fetch('/api/entrar',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({u:document.getElementById('u').value,c:document.getElementById('c').value})});let j=await r.json();localStorage.setItem('quien',j.quien);if(confirm('¿Entrar como '+j.quien+'?'))location.href='/cuenta'}</script>".into()),
+                "/api/entrar" if body == r#"{"u":"ana","c":"clave"}"# => ("200 OK", "Set-Cookie: sesion=ana; HttpOnly; Path=/\r\n".into(), r#"{"quien":"ana"}"#.into()),
+                _ => ("404 No", String::new(), format!("nada en {path}: {body}")),
+            }
+        });
+        let mut p = Person::new();
+        p.go(&format!("{at}/cuenta"), "Seguir");
+        p.write("u", "ana");
+        p.write("c", "se+creta");
+        p.press("s");
+        p.press("e");
+        p.sees("Hola, ana");
+        assert_eq!(p.b.live_title(), "sin ver la sesion", "una cookie de servidor no se enseña a los scripts");
+        p.press("salir");
+        p.sees("fuera");
+        p.write("u", "ana");
+        p.write("c", "clave");
+        p.press("e");
+        p.wait("la pregunta", |b| b.asking.is_some());
+        assert_eq!(p.b.asking.as_ref().unwrap().q.text, "¿Entrar como ana?");
+        p.b.render_frame();
+        p.b.field_key(Key::Return, false, false, false, None);
+        p.sees("Hola, ana");
+    }
+
+    #[test]
+    #[ignore]
+    fn acceso_con_ventana_de_otro_sitio() {
+        let other = site(|path, _, body| match path.split('?').next().unwrap() {
+            "/auth" => ("200 OK", String::new(), format!("<!doctype html><p id=q></p><form method=post action='/ok'><input type=hidden name=para value='{}'><input id=c name=clave type=password><button id=e>Permitir</button></form><script>q.textContent='nombre '+name+(opener?' abierta':' suelta');try{{opener.location.href;q.textContent+=' espia'}}catch(e){{q.textContent+=' '+e.name}}</script>", path.split("para=").nth(1).unwrap_or(""))),
+            "/ok" => { let to = String::from_utf8(android::percent_decode(body.split("para=").nth(1).unwrap().split('&').next().unwrap())).unwrap(); ("200 OK", String::new(), format!("<!doctype html><p>Listo</p><script>opener.postMessage({{codigo:'no'}},'https://otro.example');opener.postMessage({{codigo:'abc',l:[1,{{a:new Date(5)}}]}},'{to}');setTimeout(()=>close(),50)</script>")) }
+            "/ida" => ("302 Found", format!("Location: {}/vuelta?codigo=abc\r\n", path.split("para=").nth(1).unwrap()), String::new()),
+            _ => ("404 No", String::new(), String::new()),
+        });
+        let from = other.clone();
+        let at = site(move |path, cookies, _| match path {
+            "/" => ("200 OK", String::new(), format!("<!doctype html><button id=b>Continuar con Otro</button><a id=r href='{from}/ida?para='>Ir</a><input id=n><p id=o>espera</p><script>r.href+=location.origin;var w=open('{from}/auth','x');o.textContent=w===null?'sin permiso':'colada';b.onclick=()=>{{w=open('{from}/auth?para='+location.origin,'acceso','width=500');o.textContent+=' '+w.closed}};onmessage=e=>{{if(e.origin!=='{from}'||e.source!==w)return;o.textContent='codigo '+e.data.codigo+' '+(+e.data.l[1].a);var t=setInterval(()=>{{if(w.closed){{clearInterval(t);o.textContent+=' cerrada'}}}},20)}}</script>")),
+            "/vuelta?codigo=abc" => ("302 Found", "Location: /dentro\r\nSet-Cookie: sesion=ana; HttpOnly; Path=/\r\n".into(), String::new()),
+            "/dentro" if cookies.contains("sesion=ana") => ("200 OK", String::new(), "Hola, ana".into()),
+            _ => ("404 No", String::new(), String::new()),
+        });
+        let mut p = Person::new();
+        p.go(&format!("{at}/"), "sin permiso");
+        assert_eq!(p.b.tabs.len(), 1, "nadie ha pulsado nada");
+        p.write("n", "a medias");
+        p.press("b");
+        p.sees("nombre acceso abierta SecurityError");
+        assert_eq!((p.b.tabs.len(), p.b.current_tab), (2, 1));
+        p.write("c", "x");
+        p.press("e");
+        p.wait("vuelve sola", |b| b.tabs.len() == 1);
+        p.sees("codigo abc 5 cerrada");
+        assert_eq!(p.b.fields.controls.iter().find(|c| c.value == "a medias").map(|c| c.kind.as_str()), Some("text"), "lo que se estaba escribiendo sigue ahí");
+        // Lo mismo, yendo y viniendo sin otra ventana.
+        p.press("r");
+        p.sees("Hola, ana");
+        assert_eq!(p.b.current_url, format!("{at}/dentro"));
+    }
+
+    #[test]
+    #[ignore]
+    fn acceso_ventanas_del_mismo_sitio() {
+        let at = site(|path, _, _| match path {
+            "/" => ("200 OK", String::new(), "<!doctype html><button id=b>abrir</button><p id=o>espera</p><script>var w;function fin(a,l){o.textContent=a+l.length+' '+w.location.pathname+' '+w.location.search}b.onclick=()=>{w=window.open('','z');w.document.write('cargando');w.location='/dos?k=1'}</script>".into()),
+            "/dos?k=1" => ("200 OK", String::new(), "<!doctype html><button id=f>volver</button><p id=o></p><script>o.textContent='desde '+document.referrer.split('/').pop()+'|'+name;f.onclick=()=>{opener.fin('hecho',[1,2]);setTimeout(()=>{opener.location='/tres';close()},100)}</script>".into()),
+            "/tres" => ("200 OK", String::new(), "ya está".into()),
+            _ => ("404 No", String::new(), String::new()),
+        });
+        let mut p = Person::new();
+        p.go(&format!("{at}/"), "espera");
+        p.press("b");
+        p.sees("desde |z");
+        p.press("f");
+        p.sees("ya está");
+        assert_eq!((p.b.tabs.len(), p.b.current_url.clone()), (1, format!("{at}/tres")));
+        // Ir a otra pestaña y volver no recarga nada.
+        p.go(&format!("{at}/"), "espera");
+        let id = p.b.page_id;
+        p.b.new_tab(None);
+        p.wait("otra", |b| b.page_id != id);
+        p.b.select_tab(0, None);
+        p.turn();
+        assert_eq!(p.b.page_id, id);
+        p.sees("espera");
     }
 }

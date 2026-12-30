@@ -52,6 +52,7 @@ mod android {
         String::new()
     }
     pub fn store_cookies(_: &str, _: &[String]) {}
+    pub fn referer(_: &str, _: &str) -> Option<String> { None }
     pub struct Response {
         pub status: i32,
         pub message: String,

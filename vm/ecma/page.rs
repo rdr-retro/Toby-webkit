@@ -38,6 +38,10 @@ pub enum Act {
     /// Dónde ha quedado cada elemento: izquierda, arriba, ancho y alto.
     /// La ventana ha colocado la página. Lo que se ha desplazado por dentro.
     Layout(Vec<(String, f32)>),
+    /// Habla otra ventana.
+    Window(Word),
+    /// Dónde está ahora una ventana que se abrió desde aquí, o nada si se ha cerrado.
+    Other(Spot, Spot, Option<String>),
     /// Imágenes que ya han llegado, con su medida.
     Images(Vec<(String, u32, u32)>),
 }
@@ -58,10 +62,37 @@ pub enum Msg {
 
 /// Algo que la página pide a la ventana.
 #[derive(Debug, Clone)]
-pub enum Wish { ScrollTo(f32), Reveal(String), Focus(Option<String>), Copy(String), Back(i32), /** La dirección ha cambiado sin cargar otra página. */ Moved(String, Step) }
+pub enum Wish { /** Algo para otra ventana. */ Window(Word), /** Una pregunta que espera respuesta. */ Ask(Question), ScrollTo(f32), Reveal(String), Focus(Option<String>), Copy(String), Back(i32), /** La dirección ha cambiado sin cargar otra página. */ Moved(String, Step) }
 /// Qué hace eso en el historial: un paso nuevo, el mismo, o ir a otro.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Step { New, Same, Go(i32) }
+
+/// Un sitio donde hay una página: su ventana y el documento de dentro, que solo
+/// no es el 0 si es un marco.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Spot { pub window: u64, pub realm: u16 }
+impl Spot {
+    fn number(self) -> f64 { (self.window * 65536 + self.realm as u64) as f64 }
+    fn from(n: f64) -> Spot { let n = n as u64; Spot { window: n / 65536, realm: (n % 65536) as u16 } }
+}
+pub fn new_window() -> u64 { static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1); NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+/// Qué ventana es esta, quién la abrió y cómo se llama.
+#[derive(Debug, Clone, Default)]
+pub struct Seat { pub window: u64, pub opener: Option<(Spot, String)>, pub name: String, /** Página de la que se viene. */ pub from: String }
+/// Lo que una ventana pide de otra. De una a otra solo pasan copias, y quien
+/// recibe sabe de qué sitio vienen.
+#[derive(Debug, Clone)]
+pub enum Word {
+    Open { to: u64, url: String, name: String, /** La nueva sabe quién la abrió. */ from: Option<Spot>, base: String },
+    Say { to: Spot, from: Spot, origin: String, aim: String, text: String },
+    /// Llama a una función de la otra; solo entre páginas del mismo sitio.
+    Call { to: Spot, from: Spot, origin: String, name: String, text: String },
+    Go { to: Spot, url: String, base: String },
+    Close { to: u64, by: u64 },
+}
+/// `alert`, `confirm` y `prompt`: la página espera a que se conteste.
+#[derive(Debug, Clone)]
+pub struct Question { pub kind: String, pub text: String, pub start: String, pub reply: Sender<Option<String>> }
 
 /// Lo que cambia en la página.
 pub struct Update {
@@ -80,7 +111,7 @@ pub struct FrameView { pub handle: String, pub state: u64, pub tree: Tree, pub b
 
 pub type Show = Box<dyn FnMut(&dyn Fn() -> Tree, u64, &str, (usize, usize), Vec<String>, Option<(f32, f32)>, Vec<FrameView>) -> crate::web::Page + Send>;
 
-pub struct Live { pub inbox: Receiver<Msg>, pub post: Sender<Msg>, pub updates: Sender<Update>, pub show: Show }
+pub struct Live { pub seat: Seat, pub inbox: Receiver<Msg>, pub post: Sender<Msg>, pub updates: Sender<Update>, pub show: Show }
 
 struct Timer { id: u32, at: f64, seq: u64, f: Val, args: Vec<Val>, every: Option<f64>, realm: u16, depth: u8 }
 
@@ -143,6 +174,10 @@ pub struct Page {
     ports: HashMap<u64, (u16, u16)>,
     /// Se está atendiendo a algo que ha hecho la persona.
     gesture: bool,
+    /// La última vez que la persona hizo algo: solo por eso se abre una ventana.
+    touched: Option<Instant>,
+    seat: Seat,
+    updates: Option<Sender<Update>>,
     shared: HashMap<String, Val>,
     /// Documento donde está el ratón.
     under: u16,
@@ -205,7 +240,49 @@ fn host(vm: &mut Vm, h: Id) {
     on!("origin", 0, |vm, _| { let w = world(vm); Ok(js(if w.opaque { "null" } else { &w.origin })) });
     on!("phase", 0, |vm, _| Ok(js(world(vm).phase)));
     on!("quirks", 0, |vm, _| Ok(Bool(world(vm).quirks)));
-    on!("referrer", 0, |_, _| Ok(js("")));
+    on!("referrer", 0, |vm, _| { let r = if vm.realm == 0 { let u = world(vm).url.clone(); let from = page(vm).seat.from.clone(); crate::android::referer(&from, &u).unwrap_or_default() } else { String::new() }; Ok(js(&r)) });
+    // Quién abrió esta ventana y cómo se llama.
+    on!("seat", 0, |vm, _| { let s = if vm.realm == 0 { page(vm).seat.clone() } else { Seat::default() }; let a = s.opener.as_ref().map_or(Num(0.0), |o| Num(o.0.number())); let u = js(s.opener.as_ref().map_or("", |o| &o.1)); Ok(vm.array(vec![a, u, js(&s.name)])) });
+    on!("popup", 3, |vm, c| {
+        let (url, name) = (vm.text(&c.a(vm, 0))?, vm.text(&c.a(vm, 1))?);
+        let linked = c.a(vm, 2).truth();
+        let from = Spot { window: page(vm).seat.window, realm: vm.realm };
+        // Una ventana por cada cosa que hace la persona, y ninguna sin eso.
+        let fine = page(vm).live && from.window != 0 && page(vm).touched.take().is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        if !fine { note(vm, format!("ventana sin abrir: nadie ha pulsado nada ({})", url.chars().take(100).collect::<String>())); return Ok(Num(0.0)) }
+        let to = new_window();
+        let base = world(vm).url.clone();
+        page(vm).wishes.push(Wish::Window(Word::Open { to, url, name, from: linked.then_some(from), base }));
+        Ok(Num(Spot { window: to, realm: 0 }.number()))
+    });
+    on!("winDo", 5, |vm, c| {
+        let to = Spot::from(vm.to_num(&c.a(vm, 0))?);
+        let (what, a, b) = (vm.text(&c.a(vm, 1))?, vm.text(&c.a(vm, 2))?, vm.text(&c.a(vm, 3))?);
+        let from = Spot { window: page(vm).seat.window, realm: vm.realm };
+        let w = world(vm);
+        let (origin, base) = (if w.opaque { "null".to_owned() } else { w.origin.clone() }, w.url.clone());
+        if a.len() > 4 << 20 || page(vm).wishes.len() > 1000 { return Ok(Undef) }
+        let word = match what.as_str() {
+            "say" => { let aim = if b == "/" { origin.clone() } else if b == "*" { b } else { net::origin(&b).unwrap_or_default() }; Word::Say { to, from, origin, aim, text: a } }
+            "call" => Word::Call { to, from, origin, name: b, text: a },
+            "go" => Word::Go { to, url: a, base },
+            "close" => Word::Close { to: if to.window == 0 { from.window } else { to.window }, by: from.window },
+            _ => return Ok(Undef),
+        };
+        page(vm).wishes.push(Wish::Window(word));
+        Ok(Undef)
+    });
+    // Mientras la persona contesta, los scripts de la página esperan.
+    on!("ask", 3, |vm, c| {
+        let (kind, text, start) = (vm.text(&c.a(vm, 0))?, vm.text(&c.a(vm, 1))?, vm.text(&c.a(vm, 2))?);
+        let Some(up) = page(vm).updates.clone().filter(|_| page(vm).live) else { return Ok(Null) };
+        let (reply, got) = std::sync::mpsc::channel();
+        let text = text.chars().take(2000).collect();
+        let sent = up.send(Update { page: None, effects: ScriptEffects::default(), live: true, seq: 0, allowed: None, wishes: vec![Wish::Ask(Question { kind, text, start, reply })] });
+        let said = sent.ok().and_then(|_| got.recv().ok()).flatten();
+        budget(vm);
+        Ok(said.map_or(Null, |s| js(&s)))
+    });
     on!("current", 0, |vm, _| { let n = world(vm).current; Ok(n.map_or(Null, |n| wrap(vm, n))) });
     on!("agent", 0, |vm, _| { let v = page(vm).view; Ok(js(crate::android::agent(v))) });
     on!("cores", 0, |_, _| Ok(Num(std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) as f64)));
@@ -649,7 +726,7 @@ fn open_world(vm: &mut Vm, w: World) -> u16 {
         let pid = window_id(vm, up);
         let (parent, top) = (window_for(vm, pid).unwrap_or(Null), window_for(vm, TOP).unwrap_or(Null));
         let el = match host_el { Some(e) if same(vm, up) => with(vm, up, |vm| wrap(vm, e)), _ => Null };
-        let name = host_el.and_then(|e| dom(vm).attr(e, "name").map(str::to_owned)).unwrap_or_default();
+        let name = match host_el { Some(e) => dom(vm).attr(e, "name").map(str::to_owned).unwrap_or_default(), None => page(vm).seat.name.clone() };
         for (k, v) in [("parent", parent), ("top", top), ("frameElement", el), ("name", js(&name))] { vm.put(me, k, v) }
         vm.nest -= 1;
         if vm.nest == 0 { vm.held.clear() }
@@ -1116,7 +1193,7 @@ fn sweep(vm: &mut Vm) {
 pub fn run(root: &mut Tree, title: &mut String, log: &mut Vec<String>, base: &str, effects: &mut ScriptEffects, viewport: (f32, f32), quirks: bool, live: Option<Live>, frames: &mut Vec<FrameView>) -> (usize, usize) {
     let Tree::Element(top) = &*root else { return (0, 0) };
     let mut vm = Vm::new_bare();
-    vm.data = Box::new(Data { dom: Dom::default(), protos: vec![], bases: vec![], focus: None, paths: HashMap::new(), watching: HashSet::new(), doc_of: |vm| world(vm).doc, more: Box::new(Page { start: Some(Instant::now()), view: viewport, live: live.is_some(), post: live.as_ref().map(|l| l.post.clone()), ..Page::default() }) });
+    vm.data = Box::new(Data { dom: Dom::default(), protos: vec![], bases: vec![], focus: None, paths: HashMap::new(), watching: HashSet::new(), doc_of: |vm| world(vm).doc, more: Box::new(Page { start: Some(Instant::now()), view: viewport, live: live.is_some(), post: live.as_ref().map(|l| l.post.clone()), seat: live.as_ref().map(|l| l.seat.clone()).unwrap_or_default(), updates: live.as_ref().map(|l| l.updates.clone()), ..Page::default() }) });
     vm.extra_roots = Some(roots);
     vm.named = Some(|vm, k| {
         if k.index().is_some() || vm.names.is_symbol(k) { return None }
@@ -1166,7 +1243,27 @@ fn act(vm: &mut Vm, mut a: Act) -> Res<bool> {
     let on = match &a { Act::Click { target, .. } | Act::Down { target, .. } | Act::Up { target, .. } | Act::Enter { target, .. } | Act::Type { target, .. } | Act::Choose { target, .. } | Act::Hover { target, .. } | Act::Focus(target) | Act::Key { target: Some(target), .. } => dom::from_handle(target), Act::Blur | Act::Key { target: None, .. } => data(vm).focus, _ => None };
     let r = on.filter(|n| (*n as usize) < dom(vm).nodes.len()).map_or(0, |n| { let d = dom(vm).n(n).doc; doc_realm(vm, d) });
     if r != 0 { if let Act::Click { at, .. } | Act::Down { at, .. } | Act::Up { at, .. } | Act::Hover { at, .. } = &mut a { let y = with(vm, 0, scroll_y); let (l, t) = corner(vm, r); *at = (at.0 - l as f32, at.1 + (y - t) as f32) } }
+    match a {
+        Act::Window(Word::Say { to, from, origin, aim, text }) => {
+            let w = page(vm).worlds.get(to.realm as usize).filter(|w| !w.dead).map(|w| if w.opaque { "null".to_owned() } else { w.origin.clone() });
+            // Solo se entrega si aquí está el sitio al que iba dirigido.
+            let Some(here) = w.filter(|h| aim == "*" || *h == aim) else { note(vm, format!("mensaje de otra ventana sin entregar: era para {aim}")); return Ok(true) };
+            let _ = here;
+            return with(vm, to.realm, |vm| { let f = helper(vm, to.realm, "heard")?; vm.call(&f, &Undef, &[Num(from.number()), js(&origin), js(&text)]).map(|_| true) });
+        }
+        Act::Window(Word::Call { to, from, origin, name, text }) => {
+            if !page(vm).worlds.get(to.realm as usize).is_some_and(|w| !w.dead && !w.opaque && w.origin == origin) { return Ok(true) }
+            return with(vm, to.realm, |vm| { let f = helper(vm, to.realm, "called")?; vm.call(&f, &Undef, &[Num(from.number()), js(&name), js(&text)]).map(|_| true) });
+        }
+        Act::Window(_) => return Ok(true),
+        Act::Other(to, who, url) => {
+            if !page(vm).worlds.get(to.realm as usize).is_some_and(|w| !w.dead) { return Ok(true) }
+            return with(vm, to.realm, |vm| { let f = helper(vm, to.realm, "other")?; vm.call(&f, &Undef, &[Num(who.number()), url.map_or(Null, |u| js(&u))]).map(|_| true) });
+        }
+        _ => {}
+    }
     page(vm).gesture = matches!(a, Act::Click { .. } | Act::Down { .. } | Act::Enter { .. } | Act::Type { .. } | Act::Choose { .. } | Act::Key { .. });
+    if page(vm).gesture { page(vm).touched = Some(Instant::now()) }
     if matches!(a, Act::Click { .. } | Act::Down { .. } | Act::Hover { .. }) { cross(vm, r) }
     match &a { Act::Hover { .. } => page(vm).over = on, Act::Down { .. } => (page(vm).over, page(vm).press) = (on, on), Act::Up { .. } | Act::Click { .. } => page(vm).press = None, _ => {} }
     let out = with(vm, r, |vm| act_in(vm, r, a));
@@ -1198,6 +1295,8 @@ fn act_in(vm: &mut Vm, r: u16, a: Act) -> Res<bool> {
     let el = |vm: &mut Vm, h: &str| match dom::from_handle(h) { Some(n) if (n as usize) < dom(vm).nodes.len() => wrap(vm, n), _ => Null };
     let opt = |vm: &mut Vm, h: &Option<String>| match h { Some(h) => el(vm, h), None => Null };
     let (name, args) = match a {
+        // Ya las ha atendido `act`.
+        Act::Window(_) | Act::Other(..) => return Ok(true),
         Act::Click { target, at, form, held } => ("click", vec![el(vm, &target), Num(at.0 as f64), Num(at.1 as f64), opt(vm, &form), Bool(held)]),
         Act::Down { target, at } => ("down", vec![el(vm, &target), Num(at.0 as f64), Num(at.1 as f64)]),
         Act::Up { target, at } => ("up", vec![el(vm, &target), Num(at.0 as f64), Num(at.1 as f64)]),

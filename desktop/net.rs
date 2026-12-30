@@ -559,11 +559,13 @@ pub struct Ask {
     pub body: Option<(String, Vec<u8>)>,
     /// Página desde la que se va.
     pub from: String,
+    /// En qué ventana se abre y quién la abrió.
+    pub seat: web::live::Seat,
 }
 
 /// Lo que se cuenta a la página siguiente sobre la anterior: entera si es del
 /// mismo sitio, solo el sitio si es otro, y nada si se baja de https a http.
-fn referer(from: &str, to: &str) -> Option<String> {
+pub fn referer(from: &str, to: &str) -> Option<String> {
     if !valid(from) || from.starts_with("https:") && !to.starts_with("https:") {
         return None;
     }
@@ -596,10 +598,11 @@ pub fn load_with(
     use_jar(jar);
     NARROW.store(viewport.0 <= 600.0, std::sync::atomic::Ordering::Relaxed);
     let render = |html: &str, url: &str| match live {
-        true => web::open_live(html.to_owned(), url.to_owned(), viewport).ok_or("la página no se ha podido abrir".to_owned()),
+        true => web::open_live(html.to_owned(), url.to_owned(), viewport, web::live::Seat { from: ask.from.clone(), ..ask.seat.clone() }).ok_or("la página no se ha podido abrir".to_owned()),
         false => Ok((web::render_viewport(html, url, 1.0, true, viewport), None)),
     };
     let url = &ask.url;
+    if url == "about:blank" { let (page, open) = render("<!doctype html><title></title><body></body>", url)?; return Ok((page, url.to_owned(), open)) }
     if let Some(html) = crate::chrome::local_about_html(url) {
         let final_url = url.to_owned();
         let early = web::render_viewport(html, &final_url, 1.0, false, viewport);
@@ -1451,7 +1454,7 @@ mod tests {
             text
         }).collect::<Vec<_>>());
         let jar = std::env::temp_dir().join(format!("toby-post-{}.txt", std::process::id()));
-        let ask = Ask { url: format!("{at}/envia"), body: Some(("application/x-www-form-urlencoded".into(), b"q=a+b".to_vec())), from: format!("{at}/form?x=1#y") };
+        let ask = Ask { url: format!("{at}/envia"), body: Some(("application/x-www-form-urlencoded".into(), b"q=a+b".to_vec())), from: format!("{at}/form?x=1#y"), ..Default::default() };
         let (page, url) = load_from(&ask, &jar, (800., 600.), |_, _| {}).unwrap();
         let _ = std::fs::remove_file(&jar);
         assert_eq!((page.title.as_str(), url), ("Ya", format!("{at}/fin")));

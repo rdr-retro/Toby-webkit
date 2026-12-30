@@ -23,6 +23,8 @@ pub enum Out {
     /// Moverse por el historial.
     Back(i32),
     Copy(String),
+    /// Algo para otra ventana.
+    Window(web::live::Word),
     /// El título puede ser otro.
     Title,
 }
@@ -100,6 +102,8 @@ pub struct View {
     /// La última vez que se apretó, dónde, y cuántas van seguidas.
     pub pressed: (Option<Instant>, (f32, f32), u8),
     pub new_images: Vec<(String, u32, u32)>,
+    /// Pregunta de la página que espera respuesta.
+    pub asking: Option<crate::dialog::Asking>,
     /// Elemento que la página quiere que se vea, en cuanto esté colocado.
     pub reveal: Option<String>,
     /// Última vez que la persona ha tocado la página.
@@ -162,6 +166,7 @@ impl View {
             spots: Vec::new(),
             pressed: (None, (0.0, 0.0), 0),
             new_images: Vec::new(),
+            asking: None,
             reveal: None,
             touched: None,
             content_height: 0.0,
@@ -181,7 +186,9 @@ impl View {
     /// medida con la que hay que pedirla.
     pub fn start(&mut self, url: &str) -> (u64, (f32, f32)) {
         self.current_url = url.to_owned();
-        self.page_id = self.page_id.wrapping_add(1).max(1);
+        // Ninguna otra pestaña puede tener el mismo número.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.page_id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.loading = true;
         self.error = None;
         self.images.clear();
@@ -205,6 +212,7 @@ impl View {
         self.reveal = None;
         self.touched = None;
         self.pick = None;
+        self.asking = None;
         self.spots.clear();
         self.held = None;
         self.sent = 0;
@@ -223,6 +231,7 @@ impl View {
     pub fn press(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
         self.fields.pressed = None;
+        if self.asking.is_some() { return }
         if self.fields.popup.is_some() { return }
         self.pick_from(x, y);
         match self.live_field(x, y).cloned() {
@@ -323,6 +332,10 @@ impl View {
     }
 
     pub fn click(&mut self, x: f32, y: f32, pressed: Option<usize>) {
+        if let Some(a) = &mut self.asking {
+            if a.click(&self.fonts, (self.size.0 as f32, self.size.1 as f32), self.top, x, y) { self.asking = None; self.paint_dirty = true }
+            return;
+        }
         // Arrastrar para elegir texto no es pulsar lo que haya debajo.
         let from = self.pressed.1;
         if self.pick.as_ref().is_some_and(|p| p.dragging && !p.is_empty()) && (x - from.0).hypot(y - from.1) > 5.0 { return }
@@ -457,6 +470,8 @@ impl View {
             }
             // Solo se copia por algo que ha hecho la persona, no porque la página quiera.
             Wish::Copy(s) if self.touched.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) => self.out.push(Out::Copy(s)),
+            Wish::Window(w) => self.out.push(Out::Window(w)),
+            Wish::Ask(q) => { self.asking = Some(crate::dialog::Asking::new(q)); self.paint_dirty = true }
             Wish::Back(n) => self.out.push(Out::Back(n)),
             Wish::Moved(url, step) => self.out.push(Out::Moved(url, step)),
             Wish::Focus(_) | Wish::Copy(_) => {}
@@ -523,14 +538,14 @@ impl View {
 
     /// Enlace pulsado en la página: la siguiente sabe de dónde se viene.
     pub fn follow(&mut self, href: &str) {
-        let ask = android::Ask { url: href.to_owned(), body: None, from: self.current_url.clone() };
+        let ask = android::Ask { url: href.to_owned(), from: self.current_url.clone(), ..Default::default() };
         self.out.push(Out::Go(ask));
     }
 
     pub fn settle(&mut self, outcome: Outcome) {
         self.paint_dirty = true;
         if let Outcome::Send(r) = outcome {
-            let ask = android::Ask { url: r.url, body: r.body, from: self.current_url.clone() };
+            let ask = android::Ask { url: r.url, body: r.body, from: self.current_url.clone(), ..Default::default() };
             self.out.push(Out::Go(ask));
         }
     }
@@ -538,6 +553,11 @@ impl View {
     /// Tecla para el campo donde se está escribiendo. `false`: no era suya.
     pub fn field_key(&mut self, key: Key, ctrl: bool, alt: bool, shift: bool, clip: &mut dyn FnMut(Option<String>) -> Option<String>) -> bool {
         if self.covered || self.fields_page != self.page_id { return false }
+        if let Some(a) = &mut self.asking {
+            if a.key(key, ctrl, shift, clip) { self.asking = None }
+            self.paint_dirty = true;
+            return true;
+        }
         let Some(view) = &self.view else { return false };
         let base = self.current_url.clone();
         let before = self.fields.focus.as_ref().map(|f| (f.control, f.edit.text.clone()));
@@ -757,6 +777,7 @@ impl View {
                 self.scrollers = rendered.scrollers;
                 self.spots = rendered.spots;
                 self.fields.paint_popup(&mut rendered.canvas, &self.fonts, (w, h), self.mouse);
+                if let Some(a) = &self.asking { a.paint(&mut rendered.canvas, &self.fonts, (w as f32, h as f32), self.top, web::ecma::net::origin(&self.current_url).as_deref().unwrap_or("Esta página")) }
                 Some(rendered.canvas)
             } else {
                 None
@@ -858,9 +879,9 @@ mod tests {
         let mut v = View::new(PathBuf::new(), FontBook::new(), img_tx, (400, 300));
         let url = "https://e.org/dir/";
         let (id, room) = v.start(url);
-        assert_eq!((id, room), (1, (400.0, 300.0)));
+        assert!(id != 0 && room == (400.0, 300.0));
         let html = "<!doctype html><body style='margin:0'><button id=b style='width:100px;height:40px'>toca</button><input id=i style='display:block;width:100px;height:30px'><a id=l href='/otra' style='display:block;height:30px'>ve</a><p id=o>-</p><div style='height:900px'></div><script>var o=document.getElementById('o');document.getElementById('b').onclick=function(e){o.textContent='toque '+e.clientX+' '+e.clientY;navigator.clipboard.writeText('copiado')};document.getElementById('i').oninput=function(){o.textContent='escrito '+this.value}</script>";
-        let (page, open) = web::open_live(html.into(), url.into(), room).unwrap();
+        let (page, open) = web::open_live(html.into(), url.into(), room, Default::default()).unwrap();
         v.arrive(&page, url, open);
         v.render_page();
         let until = |v: &mut View, what: &str| {
