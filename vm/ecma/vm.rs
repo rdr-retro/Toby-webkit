@@ -138,7 +138,7 @@ impl Vm {
         let mut out = if msg.is_empty() { name } else { format!("{name}: {msg}") };
         let list: Vec<(Rc<Code>, usize)> = self.frames.iter().rev().filter(|f| !f.code.hidden).take(10).map(|f| (f.code.clone(), f.pc)).collect();
         for (code, pc) in list {
-            let at = match code.at.partition_point(|(p, _)| *p as usize <= pc) { 0 => code.span.0, n => code.at[n - 1].1 };
+            let at = match code.at.partition_point(|(p, _)| (*p as usize) < pc.max(1)) { 0 => code.span.0, n => code.at[n - 1].1 };
             let file = self.files.entry(code.src.as_ptr() as usize).or_insert_with(|| (String::from("<anonymous>"), vec![]));
             if file.1.is_empty() { file.1 = std::iter::once(0).chain(code.src.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i as u32 + 1)).collect() }
             let line = file.1.partition_point(|l| *l <= at);
@@ -146,6 +146,8 @@ impl Vm {
             let name = self.names.text(code.name);
             out += &if name.is_empty() { format!("\n    at {place}") } else { format!("\n    at {name} ({place})") };
         }
+        // También los que la página atrapa y se calla.
+        if self.missing.is_some() { eprintln!("  [atrapado] {}", out.replace('\n', " ")) }
         self.hide(i, k::stack, js(&out));
     }
     pub fn type_error<T>(&mut self, m: &str) -> Res<T> { let e = self.error(p::TypeError, m); thrown(e) }

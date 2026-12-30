@@ -135,6 +135,10 @@ pub struct Page {
     /// Documento donde está el ratón.
     under: u16,
     pub modules: HashMap<u16, loader::Known>,
+    /// Scripts con `async = false`: se ejecutan en el orden en que se ponen,
+    /// lleguen cuando lleguen. Con su texto, cuando ya está.
+    ordered: HashSet<N>,
+    line: Vec<(N, u16, Option<(String, Option<String>)>)>,
     /// Scripts bajados antes de que les toque.
     early: HashMap<String, Option<String>>,
     failed: bool,
@@ -151,7 +155,7 @@ pub fn helper(vm: &mut Vm, realm: u16, name: &str) -> Res { let h = vm.realms[re
 fn with<T>(vm: &mut Vm, realm: u16, f: impl FnOnce(&mut Vm) -> T) -> T { let old = std::mem::replace(&mut vm.realm, realm); let r = f(vm); vm.realm = old; r }
 
 fn clock(vm: &mut Vm) -> f64 { let p = page(vm); p.start.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0) + p.skip }
-fn note(vm: &mut Vm, line: String) { let p = page(vm); if p.log.len() < 500 { p.log.push(line.chars().take(1500).collect()) } }
+fn note(vm: &mut Vm, line: String) { let p = page(vm); if p.log.len() < 500 { p.log.push(line.chars().take(6000).collect()) } }
 
 // --- Lo que dom.js espera de aquí -----------------------------------------
 
@@ -268,7 +272,7 @@ fn host(vm: &mut Vm, h: Id) {
         let ms = ms.clamp(0.0, 2147483647.0).max(if p.depth > 4 || rep && ms < 4.0 { 4.0 } else { 0.0 });
         p.next += 1;
         p.seq += 1;
-        let (id, seq, depth) = (p.next, p.seq, p.depth + 1);
+        let (id, seq, depth) = (p.next, p.seq, p.depth.saturating_add(1));
         if p.timers.len() < 20_000 { p.timers.push(Timer { id, at: now + ms, seq, f, args, every: rep.then_some(ms), realm, depth }) }
         Ok(Num(id as f64))
     });
@@ -289,6 +293,7 @@ fn host(vm: &mut Vm, h: Id) {
     on!("unb64", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; Ok(unb64(&s).map_or(Null, |b| Str(Str::latin(&b)))) });
     on!("randomBytes", 1, |vm, c| { let Obj(i) = c.a(vm, 0) else { return Ok(Undef) }; if let Class::Typed(b, k, off, _) = vm.r(i).class { let n = vm.typed_len(i) * k.size(); let r = random(n); if let Some(b) = vm.buffer(b) { b.borrow_mut()[off..off + n].copy_from_slice(&r) } } Ok(Undef) });
     on!("digest", 2, |vm, c| { let (a, v) = (vm.text(&c.a(vm, 0))?, c.a(vm, 1)); let b = bytes_of(vm, &v); Ok(match digest(&a, &b) { Some(d) => bytes_val(vm, d), None => Null }) });
+    on!("ordered", 2, |vm, c| { let n = need(vm, c, 0)?; if c.n > 1 { let v = c.a(vm, 1).truth(); if v { page(vm).ordered.insert(n); } else { page(vm).ordered.remove(&n); } } Ok(Bool(page(vm).ordered.contains(&n))) });
     on!("moduleUrl", 2, |vm, c| { let (s, b) = (vm.text(&c.a(vm, 0))?, vm.text(&c.a(vm, 1))?); let r = vm.realm; Ok(page(vm).modules.entry(r).or_default().resolve(&s, &b).map_or(Null, |u| js(&u))) });
     on!("moduleFetch", 2, |vm, c| { let u = vm.text(&c.a(vm, 0))?; let f = c.a(vm, 1); let r = vm.realm; let p = page(vm); p.next += 1; let id = p.next; p.calls.insert(id, (f, r)); p.tasks.push_back(Task::Load(r, u, id)); Ok(Undef) });
     on!("canPlay", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; Ok(js(can_play(&s))) });
@@ -464,7 +469,7 @@ fn run_script(vm: &mut Vm, i: N, code: &str, file: &str) -> bool {
 fn finish(vm: &mut Vm, r: Res<()>) -> bool {
     match r {
         Ok(()) => true,
-        Err(Err::Throw(e)) => { vm.nest += 1; let held = vm.held.len(); vm.held.push(e.clone()); let f = helper(vm, vm.realm, "report"); if let Ok(f) = f { let _ = vm.call(&f, &Undef, &[e]); } vm.held.truncate(held); vm.nest -= 1; false }
+        Err(Err::Throw(e)) => { if vm.missing.is_some() { let t = vm.describe(&e); eprintln!("  [fallo] {t}") } vm.nest += 1; let held = vm.held.len(); vm.held.push(e.clone()); let f = helper(vm, vm.realm, "report"); if let Ok(f) = f { let _ = vm.call(&f, &Undef, &[e]); } vm.held.truncate(held); vm.nest -= 1; false }
         Err(Err::Stop(m)) => { note(vm, m.to_owned()); vm.jobs.clear(); page(vm).failed = true; false }
         Err(_) => false,
     }
@@ -699,6 +704,7 @@ fn do_task(vm: &mut Vm, t: Task) {
             let base = { let d = dom(vm).n(n).doc; base_of(vm, d) };
             let name = src.clone().unwrap_or(base.clone());
             let get = move || src.as_deref().and_then(fetch);
+            if post.is_some() && page(vm).ordered.contains(&n) { page(vm).line.push((n, r, None)) }
             match post { Some(p) => { std::thread::spawn(move || { let _ = p.send(Msg::Script(n, r, name, get())); }); } None => { let code = match page(vm).early.remove(&name) { Some(c) => c, None => get() }; script_came(vm, n, &name, code) } }
         }),
         Task::Frame(n, r) => with(vm, r, |vm| {
@@ -757,7 +763,20 @@ pub fn fetch(u: &str) -> Option<String> {
     ((200..300).contains(&(r.status as i32)) && r.body.len() <= 12_000_000).then(|| { let b = r.body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&r.body); String::from_utf8_lossy(b).into_owned() })
 }
 fn decode_percent(s: &str) -> Vec<u8> { let b = s.as_bytes(); let (mut o, mut i) = (vec![], 0); while i < b.len() { if b[i] == b'%' { if let Some(v) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) { o.push(v); i += 3; continue } } o.push(b[i]); i += 1 } o }
+/// Ha llegado un script: si va en fila, espera a los que se pusieron antes.
+fn in_line(vm: &mut Vm, n: N, r: u16, name: String, code: Option<String>) {
+    let Some(at) = page(vm).line.iter().position(|l| l.0 == n && l.2.is_none()) else { return with(vm, r, |vm| script_came(vm, n, &name, code)) };
+    page(vm).line[at].2 = Some((name, code));
+    loop {
+        let line = &mut page(vm).line;
+        let Some(at) = line.iter().position(|l| l.1 == r) else { return };
+        if line[at].2.is_none() { return }
+        let (n, _, got) = line.remove(at);
+        if let Some((name, code)) = got { budget(vm); with(vm, r, |vm| script_came(vm, n, &name, code)); jobs_all(vm) }
+    }
+}
 fn script_came(vm: &mut Vm, n: N, name: &str, code: Option<String>) {
+    if std::env::var_os("TOBY_REGISTRO").is_some() { eprintln!("  [script] {} {}", code.as_ref().map_or(0, |c| c.len()), name.chars().take(3000).collect::<String>()) }
     let ok = code.is_some();
     if let Some(c) = code { run_script(vm, n, &c, name); } else { note(vm, format!("script sin descargar: {name}")) }
     fire(vm, n, if ok { "load" } else { "error" });
@@ -1090,7 +1109,7 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
             if live.updates.send(Update { page: page_now, effects, live: true, seq, allowed: allowed.take(), wishes, url }).is_err() { return }
         }
         let lines = std::mem::take(&mut page(vm).log);
-        if trace { for l in lines { eprintln!("  [viva] {}", l.chars().take(600).collect::<String>()) } }
+        if trace { for l in lines { eprintln!("  [viva] {}", l.chars().take(6000).collect::<String>()) } }
         // Red pedida por los scripts.
         while page(vm).flying < MOST_FLYING {
             let Some((id, ask, creds, blind)) = page(vm).asks.pop_front() else { break };
@@ -1117,7 +1136,7 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
                 if !quiet { seq = n; allowed = Some(ok) }
             }
             Some(Msg::Net(id, r)) => { page(vm).flying -= 1; if let Some((f, realm)) = page(vm).calls.remove(&id) { with(vm, realm, |vm| { let h = vm.held.len(); vm.nest += 1; vm.held.push(f.clone()); let a = reply_args(vm, r); let r = vm.call(&f, &Undef, &a).map(|_| ()); vm.nest -= 1; vm.held.truncate(h); finish(vm, r) }); } }
-            Some(Msg::Script(n, r, name, code)) => with(vm, r, |vm| script_came(vm, n, &name, code)),
+            Some(Msg::Script(n, r, name, code)) => in_line(vm, n, r, name, code),
             Some(Msg::Frame(n, r, u, t)) => with(vm, r, |vm| { let got = t.map(|t| (u.clone(), t)); frame_came(vm, n, u, got) }),
             Some(Msg::Modules(r, n, call, key, found)) => with(vm, r, |vm| modules_came(vm, n, call, &key, found)),
             Some(Msg::Worker(r, id, u, t)) => worker_came(vm, r, id, &u, t),
@@ -1406,6 +1425,28 @@ mod tests {
         assert!(may_frame(u, &["SAMEORIGIN"], &[], &a(&["https://b.org"])) && !may_frame(u, &["SAMEORIGIN"], &[], &a(&["https://b.org", "https://a.org"])) && !may_frame(u, &["SAMEORIGIN"], &[], &[None]));
         let c = |l: &str, o: &str| may_frame(u, &["DENY"], &[&format!("default-src *; frame-ancestors {l}")], &a(&[o]));
         assert!(c("'self'", "https://b.org") && !c("'self'", "https://a.org") && !c("'none'", "https://b.org") && c("https:", "https://a.org") && c("*.a.org", "https://w.a.org") && !c("*.a.org", "https://a.org") && !c("*.a.org", "https://mala.org") && c("a.org", "https://a.org") && !c("a.org", "https://a.org.malo.net"));
+    }
+
+    #[test]
+    fn added_scripts_keep_their_order_when_asked() {
+        let mut vm = Vm::new_bare();
+        vm.data = Box::new(Data { dom: Dom::default(), protos: vec![], bases: vec![], focus: None, paths: HashMap::new(), watching: HashSet::new(), doc_of: |vm| world(vm).doc, more: Box::new(Page::default()) });
+        vm.extra_roots = Some(roots);
+        let doc = dom(&mut vm).document(&crate::web::parse_document(""));
+        new_world(&mut vm, doc, "https://e.org/", None, false);
+        let made = |vm: &mut Vm, code: &str| { let v = vm.eval_script(code, "x").ok().unwrap(); node(vm, &v).unwrap() };
+        let free = made(&mut vm, "var l=[],s=document.createElement('script');s");
+        assert!(!page(&mut vm).ordered.contains(&free));
+        let ids: Vec<N> = (0..3).map(|_| made(&mut vm, "s=document.createElement('script');s.async=false;s")).collect();
+        for i in &ids { assert!(page(&mut vm).ordered.contains(i)); page(&mut vm).line.push((*i, 0, None)) }
+        for (n, k) in [(ids[2], 3), (free, 0), (ids[0], 1), (ids[1], 2)] { in_line(&mut vm, n, 0, "x".into(), Some(format!("l.push({k})"))) }
+        let v = vm.eval_script("l.join()", "x").ok().unwrap();
+        assert_eq!(vm.text(&v).ok().unwrap(), "0,1,2,3");
+    }
+    #[test]
+    fn a_clock_can_keep_ticking() {
+        let page = crate::web::render_with_scripts("<!doctype html><title>x</title><script>var n=0;(function t(){n++;document.title=n>600?'sigue':'va';if(n<601)setTimeout(t,0)})()</script>", "https://e.org/a", 1., true);
+        assert_eq!(page.title, "sigue", "{:?}", page.script_log);
     }
 
     #[test]

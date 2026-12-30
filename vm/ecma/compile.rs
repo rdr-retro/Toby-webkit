@@ -86,7 +86,8 @@ enum Ctl<'a> {
     Scope,
     Iter(u16, bool),
     Try,
-    Finally(&'a Stmt),
+    /// Lo que hay que hacer al salir, y cuántos bloques había abiertos fuera.
+    Finally(&'a Stmt, usize),
 }
 
 struct Fc<'a> { ops: Vec<Op>, consts: Vec<Val>, fns: Vec<Rc<Code>>, tags: Vec<Vec<(Option<Str>, Str)>>, views: Vec<Rc<Vec<View>>>, at: Vec<(u32, u32)>, free: u16, most: u16, ctl: Vec<Ctl<'a>>, labels: Vec<Key>, is_async: bool, gen: bool, derived: bool, done: Option<u16>, nums: QuickMap<u64, u32> }
@@ -404,7 +405,7 @@ impl<'a> Compiler<'a> {
                 match e { Some(e) => self.expr(e), None => self.op(Op::Undef) }
                 if self.fc().is_async && self.fc().gen && e.is_some() { self.op(Op::Await) }
                 let t = self.slot();
-                let clean = self.fc().ctl.iter().any(|c| matches!(c, Ctl::Iter(..) | Ctl::Try | Ctl::Finally(_)));
+                let clean = self.fc().ctl.iter().any(|c| matches!(c, Ctl::Iter(..) | Ctl::Try | Ctl::Finally(..)));
                 if clean { self.op(Op::SetLoc(t)); self.unwind(0, false); self.op(Op::GetLoc(t)) }
                 self.fc().free -= 1;
                 if self.fc().derived { self.this_raw(); self.op(Op::RetCtor) } else { self.op(Op::Ret) }
@@ -536,7 +537,7 @@ impl<'a> Compiler<'a> {
                 self.fc().free -= 1;
             }
             Stmt::Try(body, catch, last) => {
-                let outer = last.as_ref().map(|l| { let h = self.jump(Op::TryFinally); self.fc().ctl.push(Ctl::Finally(l)); h });
+                let outer = last.as_ref().map(|l| { let h = self.jump(Op::TryFinally); let open = self.scopes.len(); self.fc().ctl.push(Ctl::Finally(l, open)); h });
                 if let Some((to, b, scope)) = catch {
                     let h = self.jump(Op::Try);
                     self.fc().ctl.push(Ctl::Try);
@@ -625,7 +626,16 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 Ctl::Try => self.op(Op::EndTry),
-                Ctl::Finally(s) => { self.op(Op::EndTry); let s: &'a Stmt = s; let d = self.fc().done.take(); self.stmt(s); self.fc().done = d }
+                Ctl::Finally(s, open) => {
+                    self.op(Op::EndTry);
+                    let s: &'a Stmt = s;
+                    // El `finally` no ve los bloques de los que se está saliendo.
+                    let inner = self.scopes.split_off(*open);
+                    let d = self.fc().done.take();
+                    self.stmt(s);
+                    self.fc().done = d;
+                    self.scopes.extend(inner);
+                }
                 Ctl::Loop { .. } => {}
             }
             saved.push(c);
