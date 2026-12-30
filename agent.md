@@ -24,13 +24,11 @@ Una sola pieza con dos usos: motor (`vm/`), colocación y pintura (`desktop/flow
 
 ## Comprobado el 30 de diciembre de 2026
 
-Con Toby de escritorio en Linux y sin escribir ninguna cuenta:
+Con Toby de escritorio en Linux y sin escribir ninguna cuenta, las tres cargan sin fallos de script y con sus letras, iconos y fondo:
 
-| Página | Resultado |
-|---|---|
-| `accounts.google.com/ServiceLogin` | Se ve bien, 23 de 23 scripts. «Siguiente» con el campo vacío avisa del error. Hay un fallo de script: `Error: int32` |
-| `accounts.google.com/EmbeddedSetup` (acceso desde Android) | Abre y responde, pero un fondo gris tapa parte. Fallo: `Cannot read properties of undefined (reading 'Symbol(mb)')` |
-| `play.google.com/store/apps` | Se ve, 26 de 26 scripts. Los iconos salen como texto y faltan imágenes. Fallo: `undefined is not a function` |
+- `accounts.google.com/ServiceLogin`: «Siguiente» con el campo vacío avisa del error.
+- `accounts.google.com/EmbeddedSetup`, el acceso desde Android.
+- `play.google.com/store/apps`: además se navega entre secciones sin recargar.
 
 En ASTEROID, con el motor nuevo en una copia de prueba: la app Toby nav y un WebView de Android 2 cargan páginas con JavaScript moderno, pero la página es una foto y no responde a los toques.
 
@@ -47,8 +45,9 @@ En ASTEROID, con el motor nuevo en una copia de prueba: la app Toby nav y un Web
 
 ## Pasos, por orden
 
-1. Arreglar los fallos de script de las tres páginas de la tabla.
-2. Fuentes web (iconos) y las imágenes y el fondo que faltan.
+1. ~~Arreglar los fallos de script de las páginas de Google.~~ Hecho.
+2. ~~Fuentes web, imágenes SVG, `::before` y `::after`.~~ Hecho. Falta `getComputedStyle` con valores reales.
+   Después: «atrás» dentro de una página y el tiempo de carga.
 3. Sacar la vista a una pieza común y usarla en `android.webkit.WebView`, con toques, teclado y desplazamiento.
 4. Completar lo que usan las apps al iniciar sesión: `CookieManager`, `addJavascriptInterface`, `evaluateJavascript`, `shouldOverrideUrlLoading` y ventanas nuevas.
 5. Guardar cookies y sesión de forma segura en los tres sistemas.

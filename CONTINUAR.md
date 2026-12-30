@@ -27,7 +27,7 @@ Los archivos `vm/web.rs`, `vm/ecma/`, `vm/js.rs`, `vm/css_*.rs` y `vm/svg.rs` es
 
 ## Qué falta, por orden
 
-1. `::before` y `::after`, máscaras, degradados e imágenes SVG: iconos y logotipos.
+1. Máscaras, degradados de verdad (hoy, la media de sus colores), `<use>` en SVG y fuentes WOFF antiguas.
 2. `z-index` negativo y transiciones.
 3. Tiempo de carga de GitHub y BBC.
 4. Comprobar a mano el captcha de Google y vídeos y formularios incrustados.

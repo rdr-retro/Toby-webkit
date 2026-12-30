@@ -323,6 +323,12 @@ fn parse_document(src: &str) -> Element {
                     }
                 }
             }
+            // Una fila o una celda nueva cierra la anterior, sin salir de su tabla.
+            let ends: &[&str] = match tag.as_str() { "td" | "th" => &["td", "th"], "tr" => &["td", "th", "tr", "caption"], "tbody" | "thead" | "tfoot" => &["td", "th", "tr", "tbody", "thead", "tfoot", "caption"], "dt" | "dd" => &["dt", "dd"], _ => &[] };
+            if !ends.is_empty() {
+                let wall = stack.iter().rposition(|e| if tag.starts_with('d') { e.tag == "dl" } else { e.tag == "table" || e.tag == "template" }).map_or(1, |i| i + 1);
+                if let Some(i) = (wall..stack.len()).find(|i| ends.contains(&stack[*i].tag.as_str())) { close_to(&mut stack, i) }
+            }
             if tag == "option" && stack.last().is_some_and(|e| e.tag == "option") {
                 let top = stack.len() - 1;
                 close_to(&mut stack, top);
@@ -381,6 +387,13 @@ fn is_void(tag: &str) -> bool {
     )
 }
 
+/// Signos con nombre, cada uno con su número en hexadecimal.
+const SIGNS: &str = "AElig:c6 Aacute:c1 Acirc:c2 Agrave:c0 Aring:c5 Atilde:c3 Auml:c4 Ccedil:c7 Dagger:2021 ETH:d0 Eacute:c9 Ecirc:ca Egrave:c8 Euml:cb Iacute:cd Icirc:ce Igrave:cc Iuml:cf NewLine:a Ntilde:d1 OElig:152 Oacute:d3 Ocirc:d4 Ograve:d2 Omega:3a9 Oslash:d8 Otilde:d5 Ouml:d6 Prime:2033 THORN:de Tab:9 Uacute:da Ucirc:db Ugrave:d9 Uuml:dc Yacute:dd aacute:e1 acirc:e2 acute:b4 aelig:e6 agrave:e0 alpha:3b1 aring:e5 ast:2a asymp:2248 atilde:e3 auml:e4 bdquo:201e beta:3b2 brvbar:a6 bsol:5c bull:2022 ccedil:e7 cedil:b8 cent:a2 check:2713 colon:3a comma:2c commat:40 curren:a4 dagger:2020 darr:2193 deg:b0 delta:3b4 divide:f7 dollar:24 eacute:e9 ecirc:ea egrave:e8 emsp:2003 ensp:2002 equals:3d eth:f0 euml:eb euro:20ac excl:21 frac12:bd frac14:bc frac34:be gamma:3b3 ge:2265 grave:60 harr:2194 hearts:2665 iacute:ed icirc:ee iexcl:a1 igrave:ec infin:221e iquest:bf iuml:ef lArr:21d0 lambda:3bb laquo:ab larr:2190 lcub:7b ldquo:201c le:2264 lowbar:5f lpar:28 lrm:200e lsaquo:2039 lsqb:5b lsquo:2018 macr:af mdash:2014 micro:b5 middot:b7 minus:2212 mu:3bc ndash:2013 ne:2260 not:ac ntilde:f1 num:23 oacute:f3 ocirc:f4 oelig:153 ograve:f2 omega:3c9 ordf:aa ordm:ba oslash:f8 otilde:f5 ouml:f6 para:b6 percnt:25 period:2e permil:2030 pi:3c0 plus:2b plusmn:b1 pound:a3 prime:2032 quest:3f rArr:21d2 radic:221a raquo:bb rarr:2192 rcub:7d rdquo:201d rlm:200f rpar:29 rsaquo:203a rsqb:5d rsquo:2019 sbquo:201a sect:a7 semi:3b shy:ad sol:2f star:2606 starf:2605 sum:2211 sup1:b9 sup2:b2 sup3:b3 szlig:df thinsp:2009 thorn:fe times:d7 trade:2122 uacute:fa uarr:2191 ucirc:fb ugrave:f9 uml:a8 uuml:fc vert:7c yacute:fd yen:a5 yuml:ff zwj:200d zwnj:200c";
+fn sign(name: &str) -> Option<char> {
+    static ALL: std::sync::OnceLock<HashMap<&str, char>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| SIGNS.split(' ').filter_map(|p| { let (k, v) = p.split_once(':')?; Some((k, char::from_u32(u32::from_str_radix(v, 16).ok()?)?)) }).collect()).get(name).copied()
+}
+
 fn decode_entities(input: &str) -> String {
     if !input.contains('&') {
         return input.to_string();
@@ -408,6 +421,7 @@ fn decode_entities(input: &str) -> String {
             "apos" => out.push('\''),
             "nbsp" => out.push('\u{a0}'),
             _ => {
+                if let Some(c) = sign(entity) { out.push(c); continue }
                 if let Some(hex) = entity
                     .strip_prefix("#x")
                     .or_else(|| entity.strip_prefix("#X"))
@@ -4506,6 +4520,14 @@ mod tests {
         let (size, view, list) = picture("<?xml version='1.0'?><svg xmlns='http://www.w3.org/2000/svg' width='48' viewBox='0 0 24 12'><linearGradient id='g'><stop stop-color='#000000'/><stop stop-color='#ffffff'/></linearGradient><g transform='translate(2,3) scale(2)'><rect width='1' height='1' fill='url(#g)'/></g></svg>").unwrap();
         assert_eq!((size, view), ((48., 24.), [0., 0., 24., 12.]));
         assert_eq!(list, [(0xff808080, vec![vec![(2., 3.), (4., 3.), (4., 5.), (2., 5.)]])]);
+    }
+
+    #[test]
+    fn rows_close_the_previous_one_and_signs_have_names() {
+        let page = render_html("<table id=t><tr style='height:1px'/><tr><td>a<table><tr><td>b</table>c<td>d<tr><td>&middot;&eacute;&rarr;&nada;</table><dl><dt>x<dd>y<dt>z</dl>", "", 800, 1.);
+        let list: Vec<String> = page.visuals.iter().filter_map(|v| match v { Visual::Box { tag, depth, .. } => Some(format!("{depth}{tag}")), _ => None }).collect();
+        assert_eq!(list, ["0table", "1tr", "1tr", "2td", "3table", "4tr", "5td", "2td", "1tr", "2td", "0dl", "1dt", "1dd", "1dt"]);
+        assert!(page.text.contains("·é→&nada;"), "{}", page.text);
     }
 
     #[test]
