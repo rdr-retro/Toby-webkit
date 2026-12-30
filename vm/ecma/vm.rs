@@ -47,6 +47,8 @@ pub struct Vm {
     /// Lo que tienen entre manos las funciones del motor: no se puede limpiar.
     pub held: Vec<Val>, pub nest: usize,
     pub data: Box<dyn std::any::Any>, pub extra_roots: Option<fn(&Vm, &mut Vec<Val>)>,
+    /// Lo que da `typeof`, ya hecho.
+    pub kind_names: Vec<(&'static str, Val)>,
     /// Sitios de mundos que ya no existen.
     pub vacant: Vec<u16>,
     /// Promesas rechazadas sin que nadie las atienda.
@@ -78,7 +80,7 @@ impl Vm {
     pub fn new_bare() -> Self {
         let mut heap = Heap::default();
         heap.limit = 60_000;
-        Vm { heap, names: Names::new(), stack: Vec::with_capacity(4096), frames: vec![], realms: vec![], vacant: vec![], realm: 0, jobs: VecDeque::new(), steps: u64::MAX, until: Instant::now() + Duration::from_secs(3600), held: vec![], nest: 0, data: Box::new(()), extra_roots: None, lost: vec![], files: Default::default(), importer: None, named: None, tag_cache: Default::default(), empty: Str::latin(b""), raw: false, zone: super::lib::madrid, zone_name: "Europe/Madrid", missing: MISSING.get_or_init(|| std::env::var_os("TOBY_REGISTRO").is_some_and(|v| v == "faltas")).then(Default::default), seed: 0 }
+        Vm { heap, names: Names::new(), stack: Vec::with_capacity(4096), frames: vec![], realms: vec![], vacant: vec![], kind_names: ["undefined", "object", "boolean", "number", "string", "symbol", "bigint", "function"].map(|k| (k, js(k))).to_vec(), realm: 0, jobs: VecDeque::new(), steps: u64::MAX, until: Instant::now() + Duration::from_secs(3600), held: vec![], nest: 0, data: Box::new(()), extra_roots: None, lost: vec![], files: Default::default(), importer: None, named: None, tag_cache: Default::default(), empty: Str::latin(b""), raw: false, zone: super::lib::madrid, zone_name: "Europe/Madrid", missing: MISSING.get_or_init(|| std::env::var_os("TOBY_REGISTRO").is_some_and(|v| v == "faltas")).then(Default::default), seed: 0 }
     }
 
     /// Número al azar entre 0 y 1.
@@ -697,9 +699,10 @@ impl Vm {
                 let code = c.code.clone();
                 if code.ctor.is_some() && newt.is_none() { let t = self.names.text(code.name); return self.type_error(&format!("Class constructor {t} cannot be invoked without 'new'")) }
                 if self.frames.len() > 9000 { return self.range_error("Maximum call stack size exceeded") }
-                let (scope, home, realm, fields) = (c.scope, c.home, c.realm, c.fields.clone());
-                let (cthis, cnewt) = (c.this.clone(), c.newt.clone());
+                let (scope, home, realm) = (c.scope, c.home, c.realm);
                 let ctor = newt.is_some();
+                let fields = if ctor { c.fields.clone() } else { Undef };
+                let (cthis, cnewt) = if code.arrow { (c.this.clone(), c.newt.clone()) } else { (Undef, Undef) };
                 let mut this = if code.arrow { cthis } else { std::mem::take(&mut self.stack[bottom + 1]) };
                 if ctor {
                     this = if code.ctor == Some(true) { Empty } else { let proto = self.proto_for(newt.as_ref(), p::Object)?; let o = Obj(self.alloc(Some(proto), Class::Plain)); self.stack[bottom + 1] = o.clone(); if let Obj(_) = fields { self.call(&fields, &o, &[])?; } o };
@@ -1200,19 +1203,63 @@ impl Vm {
         Ok(())
     }
 
+    // La pila, sin comprobaciones de más: quien compila no saca lo que no ha metido.
+    #[inline(always)]
+    fn drop_in(&mut self, v: Val) {
+        let n = self.stack.len();
+        if n == self.stack.capacity() { self.more() }
+        // Seguro: hay sitio para uno, y lo de ahí no tiene dueño.
+        unsafe { v.write_to(self.stack.as_mut_ptr().add(n)); self.stack.set_len(n + 1) }
+    }
+    #[cold]
+    #[inline(never)]
+    fn more(&mut self) { let n = self.stack.len().max(4096); self.stack.reserve(n) }
+    #[inline(always)]
+    fn take(&mut self) -> Val {
+        let n = self.stack.len();
+        if n == 0 { return Undef }
+        // Seguro: el último existe, y al acortar deja de ser de la pila.
+        unsafe { self.stack.set_len(n - 1); Val::read_from(self.stack.as_ptr().add(n - 1)) }
+    }
+    /// Cambia un valor de la pila por otro.
+    #[inline(always)]
+    fn fit(&mut self, i: usize, v: Val) {
+        let slot = &mut self.stack[i] as *mut Val;
+        // Seguro: lo viejo se saca antes de escribir encima, y se suelta después.
+        unsafe { let old = Val::read_from(slot); v.write_to(slot); drop(old) }
+    }
+    /// Una propiedad que es un dato, propia o heredada, con ayuda de dónde
+    /// estaba la última vez. Nada si hay que buscarla con más cuidado.
+    #[inline]
+    fn quick(&self, start: Id, key: Key, hint: &std::cell::Cell<u16>) -> Option<Val> {
+        let mut at = start;
+        loop {
+            let o = &self.heap.objs[at as usize];
+            if o.lazy { return None }
+            match o.class { Class::Plain | Class::Closure(_) | Class::Native(..) | Class::Host(..) | Class::Promise(_) | Class::Map(_) | Class::Set(_) | Class::RegExp(_) | Class::Date(_) => {} Class::Array(_) if key.index().is_none() && key != k::length => {} Class::Prim(_) if key.index().is_none() && key != k::length => {} _ => return None }
+            let h = hint.get() as usize;
+            let x = if o.props.hint(h, key) { h } else { match o.props.find(key) { Some(x) => { hint.set(x as u16); x } None => { at = o.proto?; continue } } };
+            let v = &o.props.at(x).val;
+            return if let Pair(_) = v { None } else { Some(v.clone()) };
+        }
+    }
+
     fn run(&mut self) -> Res {
         let mut fuel = 1024u32;
         'frame: loop {
             let f = self.frames.last().expect("marco");
-            let code = f.code.clone();
+            // Seguro: el marco tiene su código, y mientras se ejecuta nadie lo suelta:
+            // al quitarlo o al parar se vuelve a empezar por aquí.
+            let code: &Code = unsafe { &*Rc::as_ptr(&f.code) };
+            let mut here = f.scope;
             let ops = &code.ops[..];
             let (mut pc, base) = (f.pc, f.base);
             macro_rules! save { () => { if let Some(f) = self.frames.last_mut() { f.pc = pc } } }
             macro_rules! fail { ($e:expr) => {{ save!(); match self.unwind($e) { Ok(None) => continue 'frame, Ok(Some(v)) => return Ok(v), Err(e) => return Err(e) } }} }
             macro_rules! ok { ($e:expr) => { match $e { Ok(v) => v, Err(e) => fail!(e) } } }
-            macro_rules! pop { () => { self.stack.pop().unwrap_or_default() } }
-            macro_rules! push { ($v:expr) => {{ let v = $v; self.stack.push(v) }} }
-            macro_rules! scope { ($h:expr) => {{ let mut s = self.frames.last().and_then(|f| f.scope).unwrap_or(0); for _ in 0..$h { s = self.heap.scopes[s as usize].up.unwrap_or(0) } s as usize }} }
+            macro_rules! pop { () => { self.take() } }
+            macro_rules! push { ($v:expr) => {{ let v = $v; self.drop_in(v) }} }
+            macro_rules! scope { ($h:expr) => {{ let mut s = here.unwrap_or(0); for _ in 0..$h { s = self.heap.scopes[s as usize].up.unwrap_or(0) } s as usize }} }
             macro_rules! call { ($n:expr, $newt:expr) => {{ save!(); match self.begin($n, $newt, false) { Ok(true) => { fuel = fuel.saturating_sub(4); if fuel == 0 { fuel = 1024; if let Err(e) = self.tick() { fail!(e) } } continue 'frame } Ok(false) => {} Err(e) => fail!(e) } }} }
             loop {
                 let op = &ops[pc];
@@ -1222,14 +1269,14 @@ impl Vm {
                     Op::Const(i) => push!(code.consts[*i as usize].clone()),
                     Op::Int(n) => push!(Num(*n as f64)),
                     Op::Undef => push!(Undef), Op::Null => push!(Null), Op::True => push!(Bool(true)), Op::False => push!(Bool(false)), Op::Hole => push!(Empty),
-                    Op::Pop => { self.stack.pop(); }
+                    Op::Pop => { let _ = pop!(); }
                     Op::Dup => { let v = self.stack[self.stack.len() - 1].clone(); push!(v) }
                     Op::Dup2 => { let n = self.stack.len(); let (a, b) = (self.stack[n - 2].clone(), self.stack[n - 1].clone()); push!(a); push!(b) }
                     Op::Swap => { let n = self.stack.len(); self.stack.swap(n - 1, n - 2) }
                     Op::RotL => { let n = self.stack.len(); self.stack[n - 3..].rotate_left(1) }
                     Op::RotR => { let n = self.stack.len(); self.stack[n - 3..].rotate_right(1) }
                     Op::GetLoc(i) => { let v = self.stack[base + *i as usize].clone(); push!(v) }
-                    Op::SetLoc(i) => { let v = pop!(); self.stack[base + *i as usize] = v }
+                    Op::SetLoc(i) => { let v = pop!(); self.fit(base + *i as usize, v) }
                     Op::EmptyLoc(i) => self.stack[base + *i as usize] = Empty,
                     Op::GetLocT(i, n) => { let v = self.stack[base + *i as usize].clone(); if let Empty = v { save!(); let e = self.early(*n); fail!(e) } push!(v) }
                     Op::CheckLoc(i, n) => if let Empty = self.stack[base + *i as usize] { save!(); let e = self.early(*n); fail!(e) },
@@ -1275,14 +1322,15 @@ impl Vm {
                         if r.lex.contains_key(n) { save!(); let t = self.names.text(*n); let e = self.error(p::SyntaxError, &format!("Identifier '{t}' has already been declared")); fail!(Err::Throw(e)) }
                         r.lex.insert(*n, (Empty, *c));
                     }
-                    Op::PushScope(n) => { let up = self.frames.last().and_then(|f| f.scope); let s = self.heap.scope(*n as usize, up); if let Some(f) = self.frames.last_mut() { f.scope = Some(s) } }
-                    Op::PopScope => { let up = self.frames.last().and_then(|f| f.scope).and_then(|s| self.heap.scopes[s as usize].up); if let Some(f) = self.frames.last_mut() { f.scope = up } }
+                    Op::PushScope(n) => { let up = here; let s = self.heap.scope(*n as usize, up); here = Some(s); if let Some(f) = self.frames.last_mut() { f.scope = here } }
+                    Op::PopScope => { here = here.and_then(|s| self.heap.scopes[s as usize].up); if let Some(f) = self.frames.last_mut() { f.scope = here } }
                     Op::CopyScope => {
                         let s = scope!(0);
                         let (vars, up) = (self.heap.scopes[s].vars.clone(), self.heap.scopes[s].up);
                         let n = self.heap.scope(vars.len(), up);
                         self.heap.scopes[n as usize].vars = vars;
-                        if let Some(f) = self.frames.last_mut() { f.scope = Some(n) }
+                        here = Some(n);
+                        if let Some(f) = self.frames.last_mut() { f.scope = here }
                     }
                     Op::This => { let v = self.frames[self.frames.len() - 1].this.clone(); push!(v) }
                     Op::NewTarget => { let v = self.frames[self.frames.len() - 1].newt.clone(); push!(v) }
@@ -1301,25 +1349,24 @@ impl Vm {
                     Op::GetProp(n, hint) => {
                         let top = self.stack.len() - 1;
                         if let Obj(i) = self.stack[top] {
-                            let o = &self.heap.objs[i as usize];
-                            let h = hint.get() as usize;
-                            if !o.lazy && matches!(o.class, Class::Plain | Class::Closure(_) | Class::Native(..) | Class::Host(..)) {
-                                if o.props.hint(h, *n) { let v = &o.props.at(h).val; if !matches!(v, Pair(_)) { self.stack[top] = v.clone(); continue } }
-                                else if let Some(x) = o.props.find(*n) { hint.set(x as u16); let v = &o.props.at(x).val; if !matches!(v, Pair(_)) { self.stack[top] = v.clone(); continue } }
-                            } else if let (Class::Array(a), k::length) = (&o.class, *n) { self.stack[top] = Num(a.len() as f64); continue }
+                            if let Some(v) = self.quick(i, *n, hint) { self.fit(top, v); continue }
+                            if let (Class::Array(a), k::length) = (&self.heap.objs[i as usize].class, *n) { let v = Num(a.len() as f64); self.fit(top, v); continue }
                         }
                         save!();
                         let o = std::mem::take(&mut self.stack[top]);
                         let v = match self.get(&o, *n) { Ok(v) => v, Err(e) => fail!(e) };
-                        self.stack[top] = v;
+                        self.fit(top, v);
                     }
-                    Op::GetMethod(n, _) => {
+                    Op::GetMethod(n, hint) => {
+                        let top = self.stack.len() - 1;
+                        let start = match &self.stack[top] { Obj(i) => Some(*i), Str(_) if *n != k::length => Some(self.realms[self.realm as usize].protos[p::String]), _ => None };
+                        if let Some(v @ Obj(_)) = start.and_then(|i| self.quick(i, *n, hint)) { let o = std::mem::take(&mut self.stack[top]); self.fit(top, v); push!(o); continue }
                         save!();
                         let o = self.stack[self.stack.len() - 1].clone();
                         let v = ok!(self.get(&o, *n));
                         if !matches!(v, Obj(_)) && !o.nullish() { let t = self.key_text(*n); if !self.callable(&v) && matches!(ops[pc..].iter().find(|o| matches!(o, Op::Call(_) | Op::Swap | Op::CallArr)), Some(Op::Call(0))) && matches!(ops[pc], Op::Call(0)) { let e = self.error(p::TypeError, &format!("{t} is not a function")); fail!(Err::Throw(e)) } }
                         let top = self.stack.len() - 1;
-                        self.stack[top] = v;
+                        self.fit(top, v);
                         push!(o);
                     }
                     Op::SetProp(n, hint) => {
@@ -1330,7 +1377,7 @@ impl Vm {
                             if !o.lazy && matches!(o.class, Class::Plain) {
                                 let h = hint.get() as usize;
                                 let x = if o.props.hint(h, *n) { Some(h) } else { let x = o.props.find(*n); if let Some(x) = x { hint.set(x as u16) } x };
-                                if let Some(x) = x { let p = o.props.at_mut(x); if p.flags & W != 0 && !matches!(p.val, Pair(_)) { p.val = v.clone(); self.stack[top] = v; continue } }
+                                if let Some(x) = x { let p = o.props.at_mut(x); if p.flags & W != 0 && !matches!(p.val, Pair(_)) { p.val = v.clone(); self.fit(top, v); continue } }
                             }
                         }
                         save!();
@@ -1343,7 +1390,7 @@ impl Vm {
                             let at = *x as usize;
                             if at as f64 == *x {
                                 let v = match &self.heap.objs[*i as usize].class { Class::Array(a) => a.get(at).filter(|v| !matches!(v, Empty)).cloned(), Class::Typed(..) => self.typed_get(*i, at), _ => None };
-                                if let Some(v) = v { self.stack.pop(); self.stack[n - 2] = v; continue }
+                                if let Some(v) = v { let _ = pop!(); self.fit(n - 2, v); continue }
                             }
                         }
                         save!();
@@ -1359,7 +1406,7 @@ impl Vm {
                             if at as f64 == *x {
                                 let o = &mut self.heap.objs[i as usize];
                                 let done = match &mut o.class { Class::Array(a) if !o.frozen => if let Some(s) = a.get_mut(at).filter(|s| !matches!(s, Empty)) { *s = v.clone(); true } else { false }, Class::Typed(_, kind, ..) if matches!(v, Num(_)) && at < Key::MOST as usize && !matches!(kind, Kind::I64 | Kind::U64) => { let _ = self.typed_set(i, at, &v); true } _ => false };
-                                if done { self.stack.pop(); self.stack[n - 2] = v; continue }
+                                if done { let _ = pop!(); self.fit(n - 2, v); continue }
                             }
                         }
                         save!();
@@ -1411,8 +1458,8 @@ impl Vm {
                                 Bin::Shl => Num((to_i32(x) << (to_i32(y) & 31)) as f64), Bin::Shr => Num((to_i32(x) >> (to_i32(y) & 31)) as f64), Bin::Ushr => Num((to_i32(x) as u32 >> (to_i32(y) & 31)) as f64), Bin::Mod => Num(x % y),
                                 _ => { save!(); let (a, c) = (Num(x), Num(y)); self.stack.truncate(n - 2); let v = ok!(self.binary(*b, &a, &c)); push!(v); continue }
                             };
-                            self.stack.pop();
-                            self.stack[n - 2] = v;
+                            let _ = pop!();
+                            self.fit(n - 2, v);
                             continue;
                         }
                         save!();
@@ -1425,7 +1472,7 @@ impl Vm {
                     Op::Plus => { if !matches!(self.stack[self.stack.len() - 1], Num(_)) { save!(); let v = pop!(); let n = ok!(self.to_num(&v)); push!(Num(n)) } }
                     Op::Not => { let v = pop!(); push!(Bool(!v.truth())) }
                     Op::BitNot => { save!(); let v = pop!(); let v = match ok!(self.numeric(&v)) { Num(n) => Num(!to_i32(n) as f64), Val::Big(b) => Val::Big(Rc::new(b.neg().sub(&Big::small(1)))), v => v }; push!(v) }
-                    Op::TypeOf => { let v = pop!(); let t = self.type_of(&v); push!(js(t)) }
+                    Op::TypeOf => { let v = pop!(); let t = self.type_of(&v); let t = self.kind_names.iter().find(|k| k.0 == t).map_or_else(|| js(t), |k| k.1.clone()); push!(t) }
                     Op::Inc | Op::Dec => {
                         let d = if let Op::Inc = op { 1.0 } else { -1.0 };
                         let top = self.stack.len() - 1;
@@ -1460,7 +1507,7 @@ impl Vm {
                     Op::JmpTKeep(t) => if self.stack[self.stack.len() - 1].truth() { pc = *t as usize },
                     Op::JmpNotNullKeep(t) => if !self.stack[self.stack.len() - 1].nullish() { pc = *t as usize },
                     Op::JmpNotUndef(t) => if !matches!(self.stack[self.stack.len() - 1], Undef) { pc = *t as usize },
-                    Op::JmpNull(t) => { let top = self.stack.len() - 1; if self.stack[top].nullish() { self.stack[top] = Undef; pc = *t as usize } }
+                    Op::JmpNull(t) => { let top = self.stack.len() - 1; if self.stack[top].nullish() { self.fit(top, Undef); pc = *t as usize } }
                     Op::JmpNullPop(t) => if self.stack[self.stack.len() - 1].nullish() { self.stack.pop(); pc = *t as usize },
                     Op::Loop(t) => { pc = *t as usize; fuel -= 1; if fuel == 0 { fuel = 1024; save!(); if let Err(e) = self.tick() { fail!(e) } } }
                     Op::Call(n) => call!(*n as usize, None),
@@ -1481,7 +1528,7 @@ impl Vm {
                         } else { call!(n, None) }
                     }
                     Op::Concat(n) => { let at = self.stack.len() - *n as usize; let parts = self.stack.split_off(at); let mut s = self.empty.clone(); for p in parts { if let Str(p) = p { s = s.concat(&p) } } push!(Str(s)) }
-                    Op::TagObj(i) => { let v = self.tag_object(&code, *i); push!(v) }
+                    Op::TagObj(i) => { let v = self.tag_object(&{ let c = self.frames[self.frames.len() - 1].code.clone(); c }, *i); push!(v) }
                     Op::Regex(a, b) => { save!(); let (a, b) = (code.consts[*a as usize].clone(), code.consts[*b as usize].clone()); let v = ok!(super::lib::regexp(self, &a, &b)); push!(v) }
                     Op::Array(n) => { let at = self.stack.len() - *n as usize; let items = self.stack.split_off(at); let v = self.array(items); push!(v) }
                     Op::ArrPush => { let v = pop!(); if let Some(Obj(i)) = self.stack.last() { if let Class::Array(a) = &mut self.heap.objs[*i as usize].class { a.push(v) } } }
@@ -1496,7 +1543,7 @@ impl Vm {
                     Op::Spread => { save!(); let v = self.stack[self.stack.len() - 1].clone(); let to = self.stack[self.stack.len() - 2].clone(); if let Obj(to) = to { ok!(self.copy_props(to, &v, &[])) } self.stack.pop(); }
                     Op::SetProto => { let v = pop!(); if let Some(Obj(i)) = self.stack.last() { let i = *i; match v { Obj(p) => self.o(i).proto = Some(p), Null => self.o(i).proto = None, _ => {} } } }
                     Op::ObjRest(n) => { save!(); let at = self.stack.len() - *n as usize; let keys = self.stack.split_off(at); let mut skip = vec![]; for key in &keys { skip.push(ok!(self.to_key(key))) } let v = self.stack[at - 1].clone(); let o = self.object(); self.held.push(Obj(o)); let r = self.copy_props(o, &v, &skip); self.held.pop(); ok!(r); self.stack[at - 1] = Obj(o) }
-                    Op::Closure(i) => { let s = self.frames.last().and_then(|f| f.scope); let f = self.closure(code.fns[*i as usize].clone(), s); push!(Obj(f)) }
+                    Op::Closure(i) => { let s = here; let f = self.closure(code.fns[*i as usize].clone(), s); push!(Obj(f)) }
                     Op::Class(derived) => {
                         save!();
                         let c = pop!();

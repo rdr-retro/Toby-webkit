@@ -16,10 +16,17 @@ pub struct Prop { pub key: Key, pub flags: u8, pub val: Val }
 /// Propiedades en el orden en que se crearon. Con pocas se buscan mirando una a
 /// una; con muchas, por tabla.
 #[derive(Default, Clone)]
-pub struct Props { list: Vec<Prop>, by: Option<Box<QuickMap<Key, u32>>> }
+pub struct Props { list: Vec<Prop>, by: Option<Box<QuickMap<Key, u32>>>, /** Un bit por clave: si el suyo falta, la clave no está. */ mask: u64 }
+#[inline(always)]
+fn bit(k: Key) -> u64 { 1 << (k.0.wrapping_mul(0x9e37_79b1) >> 26) }
 
 impl Props {
+    #[inline]
     pub fn find(&self, k: Key) -> Option<usize> {
+        if self.mask & bit(k) == 0 { return None }
+        self.seek(k)
+    }
+    fn seek(&self, k: Key) -> Option<usize> {
         match &self.by { Some(m) => m.get(&k).map(|i| *i as usize), None => self.list.iter().position(|p| p.key == k) }
     }
     #[inline]
@@ -31,6 +38,7 @@ impl Props {
         if let Some(i) = self.find(k) { self.list[i] = Prop { key: k, flags, val }; return }
         if self.list.len() == 12 && self.by.is_none() { self.index() }
         if let Some(m) = &mut self.by { m.insert(k, self.list.len() as u32); }
+        self.mask |= bit(k);
         self.list.push(Prop { key: k, flags, val });
     }
     fn index(&mut self) { self.by = Some(Box::new(self.list.iter().enumerate().map(|(i, p)| (p.key, i as u32)).collect())) }

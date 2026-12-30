@@ -6,21 +6,35 @@ use std::rc::Rc;
 
 pub type Id = u32;
 
-#[derive(Clone, Default)]
+/// Dos palabras: qué es y su valor. Los que llevan cuenta de quién los usa van
+/// al final: los demás se copian sin más.
+#[derive(Default)]
+#[repr(u64)]
 pub enum Val {
     #[default]
     Undef,
     Null,
     Bool(bool),
     Num(f64),
-    Str(Str),
     Sym(Key),
-    Big(Rc<super::big::Big>),
     Obj(Id),
     /// Hueco de una lista o variable sin estrenar. Nunca llega a la página.
     Empty,
+    Str(Str),
+    Big(Rc<super::big::Big>),
     /// Par `get`/`set` guardado en una propiedad.
     Pair(Rc<(Val, Val)>),
+}
+/// Una copia tal cual, a medio camino. Se mueve en dos palabras, como se
+/// escribe: leer de golpe lo recién escrito en dos veces para al procesador.
+type Raw = [std::mem::MaybeUninit<u64>; 2];
+impl Clone for Val {
+    #[inline(always)]
+    fn clone(&self) -> Val {
+        if self.counted() { return self.clone_counted() }
+        // Seguro: estos no son dueños de nada; copiar sus bits es copiarlos.
+        unsafe { std::mem::transmute::<Raw, Val>((self as *const Val).cast::<Raw>().read()) }
+    }
 }
 pub use Val::*;
 
@@ -35,6 +49,25 @@ impl std::fmt::Debug for Val {
 }
 
 impl Val {
+    #[inline(always)]
+    fn counted(&self) -> bool { matches!(self, Str(_) | Big(_) | Pair(_)) }
+    #[inline]
+    fn clone_counted(&self) -> Val { match self { Str(s) => Str(s.clone()), Big(b) => Big(b.clone()), Pair(p) => Pair(p.clone()), _ => Undef } }
+    /// Escribe en un sitio que no tiene nada que soltar.
+    #[inline(always)]
+    pub unsafe fn write_to(self, at: *mut Val) {
+        let w: Raw = std::mem::transmute(self);
+        let at = at.cast::<std::mem::MaybeUninit<u64>>();
+        at.write(w[0]);
+        at.add(1).write(w[1]);
+    }
+    /// Saca el valor de un sitio que deja de tenerlo.
+    #[inline(always)]
+    pub unsafe fn read_from(at: *const Val) -> Val {
+        let at = at.cast::<std::mem::MaybeUninit<u64>>();
+        let w: Raw = [at.read(), at.add(1).read()];
+        std::mem::transmute(w)
+    }
     pub fn truth(&self) -> bool {
         match self {
             Undef | Null | Empty => false,
