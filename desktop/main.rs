@@ -59,6 +59,7 @@ mod layout;
 mod paint;
 mod pick;
 mod shade;
+mod vault;
 mod view;
 mod window;
 mod woff;
@@ -187,6 +188,7 @@ fn spawn_worker(
                 if latest_id.load(Ordering::Relaxed) != req_id {
                     continue;
                 }
+                if ask.url.starts_with("http") { vault::settle() }
                 let latest_c = Arc::clone(&latest_id);
                 let tx_c = stage_tx.clone();
                 let res = android::load_with(&ask, &jar, vp, true, |page, final_url| {
@@ -704,6 +706,13 @@ impl Browser {
             self.error = Some(format!("Direccion no admitida: {resolved}"));
             self.paint_dirty = true;
             return;
+        }
+
+        // Solo desde los ajustes: una página no puede cerrar las sesiones de otras.
+        if resolved == chrome::FORGET_URL {
+            if ask.from != chrome::SETTINGS_URL { return self.navigate(chrome::SETTINGS_URL, push_history, win) }
+            vault::forget();
+            for t in &mut self.tabs { t.kept = None }
         }
 
         if push_history {
@@ -1479,6 +1488,8 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
         actual_size,
     );
     browser.marks = marks::Marks::load();
+    android::use_jar(&jar);
+    vault::start();
     browser.navigate(&start_url, true, Some(&win));
 
     let mut last_drag_click: Option<(Instant, f32, f32)> = None;
@@ -1682,6 +1693,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
     }
 
     browser.latest_id.store(0, Ordering::Relaxed);
+    vault::save();
     let _ = fs::remove_file(&jar);
     Ok(())
 }

@@ -433,6 +433,14 @@ fn host(vm: &mut Vm, h: Id) {
 /// Lo guardado con `localStorage`: dura lo que dure el navegador abierto.
 type Stores = HashMap<(String, u8), Vec<(String, String)>>;
 static STORES: std::sync::Mutex<Option<Stores>> = std::sync::Mutex::new(None);
+/// Lo de `localStorage` de cada sitio, para guardarlo. Lo de `sessionStorage` no.
+pub fn lasting_stores() -> Vec<(String, Vec<(String, String)>)> {
+    let mut l: Vec<_> = STORES.lock().ok().and_then(|s| s.as_ref().map(|s| s.iter().filter(|((o, k), l)| *k == 0 && !l.is_empty() && o.starts_with("http")).map(|((o, _), l)| (o.clone(), l.clone())).collect())).unwrap_or_default();
+    l.sort();
+    l
+}
+pub fn bring_stores(list: Vec<(String, Vec<(String, String)>)>) { if let Ok(mut s) = STORES.lock() { let s = s.get_or_insert_default(); for (o, l) in list { s.entry((o, 0)).or_insert(l); } } }
+pub fn forget_stores() { if let Ok(mut s) = STORES.lock() { *s = None } }
 
 fn scroll_y(vm: &mut Vm) -> f64 { let g = Obj(vm.realms[vm.realm as usize].global); vm.prop(&g, "scrollY").ok().and_then(|v| if let Num(n) = v { Some(n) } else { None }).unwrap_or(0.0) }
 

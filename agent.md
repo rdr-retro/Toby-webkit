@@ -40,7 +40,7 @@ En ASTEROID, con el motor nuevo en una copia de prueba: la app Toby nav y un Web
 - **Abrir la página de acceso no es tener servicios de Google Play.** Hace falta además un componente que guarde la cuenta y dé permisos a las apps. Los de Google son privados y no se pueden repartir con ASTEROID; microG es una alternativa libre que habría que estudiar, con su licencia.
 - **Play Integrity y la certificación del dispositivo no se falsifican** (norma de ASTEROID). Las apps que las exigen, como muchas de bancos, no funcionarán.
 - Entrar en Play desde un cliente no oficial puede ir contra sus condiciones y acabar en un bloqueo de la cuenta. Las pruebas las hace Raúl, mejor con una cuenta secundaria.
-- **Los marcos no están aislados por procesos **. Las cookies duran una sesión, en una carpeta que solo lee su usuario. Para recordar la cuenta entre sesiones hay que cifrarlas con el almacén de claves de cada sistema; sin él, no se guardan.
+- **Los marcos no están aislados por procesos **. Mientras Toby está abierto, las cookies viven en una carpeta que solo lee su usuario. Las que tienen fecha y `localStorage` se guardan cifrados al cerrar, con la clave en el almacén del sistema; sin él, no se guardan.
 - Las contraseñas las escribe la persona. Nunca van en código, pruebas, registros ni commits. `TOBY_REGISTRO` anota lo que se escribe: no usarlo al iniciar sesión.
 
 ## Pasos, por orden
@@ -50,7 +50,7 @@ En ASTEROID, con el motor nuevo en una copia de prueba: la app Toby nav y un Web
    Hechos además «atrás» dentro de una página, la descarga por tandas y la carpeta privada de la sesión.
 3. ~~Sacar la vista a una pieza común.~~ Hecho: `desktop/view.rs`. Falta usarla en `android.webkit.WebView`, con toques, teclado y desplazamiento.
 4. Completar lo que usan las apps al iniciar sesión: `CookieManager`, `addJavascriptInterface`, `evaluateJavascript`, `shouldOverrideUrlLoading` y ventanas nuevas.
-5. Recordar la sesión entre arranques, cifrada con el almacén de claves de Windows, macOS y Linux.
+5. ~~Recordar la sesión entre arranques, cifrada con el almacén de claves de Windows, macOS y Linux.~~ Hecho: `desktop/vault.rs`. Probado en Linux; en Windows y macOS solo se ha comprobado que compila.
    Captcha: Raúl lo completa y Google contesta que hay «más tráfico de lo habitual en la red». Eso lo decide Google por la conexión y por cómo ve el navegador. Comprobado en local que el justificante se envía y que el permiso que devuelve se guarda y se usa.
    **No hacer pruebas automáticas contra Google** (buscador, acceso, Play ni captcha): suman tráfico a la red de Raúl y empeoran justo esto. Usar páginas locales; las de verdad las prueba él.
 6. Raúl prueba a entrar con una cuenta secundaria, primero en el navegador y después en el WebView.

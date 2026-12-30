@@ -124,17 +124,24 @@ const AJUSTES_HTML: &str = concat!(
     "<li><code>Esc</code>: cerrar la lista de pestañas o cerrar el menú.</li>",
     "<li><code>Ctrl+Q</code>: salir.</li>",
     "</ul>",
+    "<h2>Sesiones</h2>",
+    "<p>Toby recuerda en qué sitios has entrado. Lo guarda cifrado en este equipo, con una clave que está en el almacén de claves del sistema; sin él, no guarda nada.</p>",
+    "<p><a href='about:cerrar-sesiones'>Cerrar todas las sesiones y borrar los datos de los sitios</a></p>",
     "</body></html>"
 );
 
+pub const FORGET_URL: &str = "about:cerrar-sesiones";
+const OLVIDO_HTML: &str = "<!doctype html><html lang=es><title>Sesiones cerradas</title><body style='font-family:sans-serif;max-width:640px;margin:40px auto;padding:0 20px;color:#233750'><h1 style='color:#173d79'>Sesiones cerradas</h1><p>Toby ya no recuerda ninguna sesión ni los datos que habían guardado los sitios. La próxima vez tendrás que volver a entrar.</p><p><a href='about:inicio'>Ir al inicio</a></p></body></html>";
+
 pub fn is_local_about(url: &str) -> bool {
-    url == HOME_URL || url == SETTINGS_URL
+    url == HOME_URL || url == SETTINGS_URL || url == FORGET_URL
 }
 
 pub fn local_about_html(url: &str) -> Option<&'static str> {
     match url {
         HOME_URL => Some(INICIO_HTML),
         SETTINGS_URL => Some(AJUSTES_HTML),
+        FORGET_URL => Some(OLVIDO_HTML),
         _ => None,
     }
 }

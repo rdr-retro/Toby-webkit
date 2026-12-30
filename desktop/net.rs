@@ -435,6 +435,24 @@ pub fn exchange(ask: &NetAsk) -> Result<NetReply, String> {
     got
 }
 
+/// Las cookies que duran más que el programa: las que tienen fecha.
+pub fn lasting_cookies() -> String {
+    let jar = JAR.lock().unwrap();
+    let now = unix_now();
+    let rows = parse_jar_text(&jar.as_ref().and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default());
+    serialize_refs(&rows.iter().filter(|r| r.expires > now).collect::<Vec<_>>())
+}
+/// Devuelve a su sitio las de la última vez. Las que ya se tengan mandan.
+pub fn bring_cookies(text: &str) {
+    let jar = JAR.lock().unwrap();
+    let Some(path) = jar.as_ref() else { return };
+    let mut rows = parse_jar_text(&fs::read_to_string(path).unwrap_or_default());
+    let now = unix_now();
+    for r in parse_jar_text(text) { if r.expires > now && !rows.iter().any(|o| o.name == r.name && o.domain == r.domain && o.path == r.path) { rows.push(r) } }
+    let _ = fs::write(path, serialize_jar(&rows));
+}
+pub fn forget_cookies() { if let Some(p) = JAR.lock().unwrap().as_ref() { let _ = fs::write(p, serialize_jar(&[])); } }
+
 /// Pasa a las cookies de todos lo que ha cambiado en las de una petición.
 fn merge_cookies(before: &str, after: &str) {
     let jar = JAR.lock().unwrap();

@@ -98,6 +98,14 @@ Webs reales (Wikipedia, BBC, GitHub, MDN, El País, Rust, Debian, Hacker News, P
 
 `pick.rs`. Un sitio del texto es cuántas letras hay antes en la página, sin contar espacios: así lo elegido aguanta que cambien los renglones. En Linux el portapapeles lo lleva la propia ventana (X11), sin `xclip`. Su prueba necesita pantalla: `cargo test -- --ignored copied`.
 
+## Iniciar sesión
+
+- **Ventanas de otros sitios** («Continuar con…»): `window.open` abre una pestaña y la original sigue viva (`TabState.kept`). Hablan con `Word` y `Act::Window`: solo copias, con el sitio de origen puesto por el navegador y comprobando a quién van. Solo se abre una por cada cosa que hace la persona. `opener` y las ventanas se ven desde JavaScript con `remote` (`dom.js`).
+- **Preguntas** (`confirm`, `prompt`, `alert`): `dialog.rs`. Los scripts esperan; dicen siempre qué sitio pregunta.
+- **Recordar la sesión**: `vault.rs`. Se borra todo desde Ajustes.
+- Pruebas: `cargo test -- --ignored acceso --test-threads=1` (un sitio y un proveedor de verdad en este equipo) y `--ignored almacen` (almacén de claves real).
+- Falta: `SameSite` en las cookies, llaves de acceso (passkeys), `crypto.subtle` más allá de los resúmenes, y que la contraseña se pueda guardar.
+
 ## Avisos
 
 `desktop/notice.rs` hace la página que se ve cuando un sitio no se puede abrir. En el teléfono la enseña `WebActivity.showNotice`.
