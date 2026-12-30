@@ -432,7 +432,7 @@ pub fn boxes(tree: &Tree, frags: &[Fragment], root: usize) -> Vec<(String, [f32;
     }
     let mut out = HashMap::new();
     if root < frags.len() { walk(&tree.elems, frags, root, 0.0, 0.0, (0.0, 0.0), &mut out, 0) }
-    let mut list: Vec<(usize, [f32; 4])> = out.into_iter().filter(|(n, _)| !tree.elems[*n].handle.is_empty()).collect();
+    let mut list: Vec<(usize, [f32; 4])> = out.into_iter().filter(|(n, _)| !tree.elems[*n].handle.is_empty() && !tree.elems[*n].tag.starts_with("::")).collect();
     list.sort_by_key(|b| b.0);
     list.into_iter().map(|(n, r)| (tree.elems[n].handle.clone(), [r[0], r[1], (r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0)])).collect()
 }

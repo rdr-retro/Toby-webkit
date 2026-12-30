@@ -1059,10 +1059,26 @@ pub fn commit_cookies(cookies: &[String], page_url: &str, path: &Path) {
     let _ = fs::write(path, serialize_jar(&rows));
 }
 
+/// Un SVG como imagen, a su medida. Si es pequeño se dibuja más grande de lo que
+/// pide su texto solo cuando no dice cuánto mide.
+fn draw_picture(text: &str) -> Option<RgbaImage> {
+    let ((w, h), view, shapes) = crate::web::picture(text)?;
+    let (pw, ph) = (w.round().clamp(1.0, 2000.0), h.round().clamp(1.0, 2000.0));
+    let mut c = crate::paint::Canvas::blank(pw as u32, ph as u32);
+    let k = (pw / view[2]).min(ph / view[3]);
+    let (x, y) = ((pw - view[2] * k) / 2.0 - view[0] * k, (ph - view[3] * k) / 2.0 - view[1] * k);
+    for (color, group) in &shapes { c.fill_svg_group(group, k, x, y, *color) }
+    let mut raw = c.pixmap.data().to_vec();
+    // El lienzo guarda el color ya multiplicado por su transparencia.
+    for p in raw.chunks_exact_mut(4) { let a = p[3] as u32; if a != 0 && a != 255 { for v in &mut p[..3] { *v = ((*v as u32 * 255 + a / 2) / a).min(255) as u8 } } }
+    RgbaImage::from_raw(pw as u32, ph as u32, raw)
+}
+
 pub fn decode_image(bytes: &[u8]) -> Option<RgbaImage> {
     if bytes.len() < 8 || bytes.len() > 2_000_000 {
         return None;
     }
+    if bytes[..bytes.len().min(2000)].windows(4).any(|w| w == b"<svg") { return draw_picture(&String::from_utf8_lossy(bytes)) }
     let r1 = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -1089,6 +1105,7 @@ pub fn decode_image(bytes: &[u8]) -> Option<RgbaImage> {
 }
 
 fn decode_inline_image(raw_src: &str) -> Option<RgbaImage> {
+    if let Some((_, text)) = raw_src.strip_prefix("data:image/svg+xml").and_then(|r| r.split_once(',')).filter(|r| !r.0.contains("base64")) { return draw_picture(&String::from_utf8_lossy(&percent_decode(text))) }
     let (head, payload) = raw_src.split_once(";base64,")?;
     if !head.to_ascii_lowercase().starts_with("data:image/") {
         return None;
@@ -1100,7 +1117,8 @@ fn decode_inline_image(raw_src: &str) -> Option<RgbaImage> {
     let magic_ok = raw.starts_with(b"\x89PNG\r\n\x1a\n")
         || raw.starts_with(b"\xff\xd8")
         || raw.starts_with(b"GIF8")
-        || raw.starts_with(b"RIFF");
+        || raw.starts_with(b"RIFF")
+        || head.contains("svg");
     if !magic_ok {
         return None;
     }
@@ -1146,7 +1164,7 @@ pub fn fetch_images_async(
         let page_origin = origin_of(&page_url);
         let mut list = Vec::new();
         for key in candidates.into_iter().take(MOST_IMAGES) {
-            if key.starts_with("data:image/") && key.contains(";base64,") {
+            if key.starts_with("data:image/") && (key.contains(";base64,") || key.starts_with("data:image/svg+xml")) {
                 if let Some(img) = decode_inline_image(&key) {
                     let _ = tx.send(ImageLoaded {
                         page_id,

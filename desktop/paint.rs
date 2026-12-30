@@ -142,6 +142,8 @@ impl Canvas {
         self.pixmap.height()
     }
 
+    /// Lienzo sin nada, para dibujar algo suelto.
+    pub fn blank(w: u32, h: u32) -> Canvas { let mut c = Canvas::new(w, h, 0); c.pixmap.data_mut().fill(0); c }
     /// Lienzo transparente del mismo tamaño y con los mismos recortes.
     pub fn clear_twin(&self) -> Canvas {
         let pixmap = Pixmap::new(self.pixmap.width(), self.pixmap.height()).expect("medida válida");

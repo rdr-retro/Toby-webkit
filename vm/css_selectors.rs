@@ -417,12 +417,21 @@ pub(super) fn selectors(input: &str) -> Option<Vec<Vec<String>>> {
 
 /// Reglas a mano por lo que exige su última parte: para cada elemento solo se
 /// prueban las que podrían ser suyas.
-pub(super) struct Sheet { rules: Vec<Rule>, by: std::collections::HashMap<(char, String), Vec<u32>>, any: Vec<u32> }
+pub(super) struct Sheet { rules: Vec<Rule>, by: std::collections::HashMap<(char, String), Vec<u32>>, any: Vec<u32>, /** Lo que se pinta antes y después de cada elemento. */ sides: Vec<Sheet> }
 
 impl Sheet {
     /// `rules`, ya en orden de prioridad.
     pub(super) fn new(rules: Vec<Rule>) -> Sheet {
-        let mut sheet = Sheet { rules: Vec::new(), by: Default::default(), any: Vec::new() };
+        let (own, rest): (Vec<Rule>, Vec<Rule>) = rules.into_iter().partition(|r| r.side == 0);
+        let mut sheet = Sheet::indexed(own);
+        let (before, after): (Vec<Rule>, Vec<Rule>) = rest.into_iter().partition(|r| r.side == 1);
+        sheet.sides = vec![Sheet::indexed(before), Sheet::indexed(after)];
+        sheet
+    }
+    /// 1: `::before`, 2: `::after`.
+    pub(super) fn beside(&self, path: &[&Element], side: usize) -> Vec<&Rule> { self.sides.get(side - 1).map(|s| s.matching(path)).unwrap_or_default() }
+    fn indexed(rules: Vec<Rule>) -> Sheet {
+        let mut sheet = Sheet { rules: Vec::new(), by: Default::default(), any: Vec::new(), sides: Vec::new() };
         for (i, rule) in rules.iter().enumerate() {
             match rule.selector.last().and_then(|part| key(part)) {
                 Some(k) => sheet.by.entry(k).or_default().push(i as u32),
@@ -625,7 +634,13 @@ fn rules(mut rest: &str, vp: Viewport, depth: u8, out: &mut Vec<Rule>, budget: &
                 continue;
             }
             // Lo que se pinta antes o después de un elemento no es el elemento.
+            let mut part = part.trim();
+            let mut side = 0;
+            for (end, n) in [("::before", 1), (":before", 1), ("::after", 2), (":after", 2)] { if let Some(p) = part.strip_suffix(end) { (part, side) = (p, n); break } }
             if part.contains("::") || part.contains(":before") || part.contains(":after") { continue; }
+            // `a > ::before` es de cualquier hijo.
+            let any = format!("{part}*");
+            if side != 0 && (part.is_empty() || part.ends_with([' ', '>', '+', '~'])) { part = &any }
             let Some(selector) = tokens(part) else {
                 continue;
             };
@@ -639,6 +654,7 @@ fn rules(mut rest: &str, vp: Viewport, depth: u8, out: &mut Vec<Rule>, budget: &
             *budget -= cost;
             out.push(Rule {
                 selector,
+                side,
                 declarations: declarations.clone(),
                 specificity,
             });

@@ -567,6 +567,8 @@ type Vars = std::sync::Arc<HashMap<String, String>>;
 
 #[derive(Clone, Debug)]
 struct Rule {
+    /// 0: el elemento; 1 y 2: lo que se pinta antes y después.
+    side: u8,
     selector: Vec<String>,
     declarations: std::sync::Arc<Vec<(String, String, bool)>>,
     specificity: (u32, u32, u32),
@@ -676,13 +678,9 @@ fn take_vars<'a>(style: &mut Style, decls: impl Iterator<Item = &'a (String, Str
     style.vars = all.into();
 }
 
-fn compute_style(path: &[&Element], parent: &Style, rules: &css_selectors::Sheet, density: f32) -> Style {
-    let el = path.last().unwrap();
-    let tag = el.tag.as_str();
-    // Inherited properties only: color, font-size, font-weight, text-align,
-    // text-decoration. Non-inherited (border, margin, padding, background,
-    // display, width, height) reset to defaults.
-    let mut style = Style {
+/// Lo que un elemento recibe de su padre antes de mirar sus reglas.
+fn inherit(parent: &Style) -> Style {
+    Style {
         layout: css_box::Geometry {
             line: parent.layout.line,
             italic: parent.layout.italic,
@@ -713,7 +711,62 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &css_selectors::Sheet
         strike: parent.strike,
         align: parent.align,
         ..Style::default()
-    };
+    }
+}
+
+/// Texto de `content`, o nada si no hay caja que pintar.
+fn content_of(v: &str, el: &Element) -> Option<String> {
+    if matches!(v.trim(), "" | "none" | "normal" | "inherit" | "initial") { return None }
+    let mut out = String::new();
+    for w in css_values::split(v.split(" / ").next().unwrap_or(v), ' ') {
+        let w = w.trim();
+        if let Some(q) = w.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+            let mut it = w[1..].strip_suffix(q).unwrap_or(&w[1..]).chars().peekable();
+            while let Some(c) = it.next() {
+                if c != '\\' { out.push(c); continue }
+                let mut hex = String::new();
+                while hex.len() < 6 { match it.next_if(char::is_ascii_hexdigit) { Some(h) => hex.push(h), None => break } }
+                if hex.is_empty() { out.extend(it.next().filter(|c| *c != '\n')) } else { it.next_if(|c| c.is_ascii_whitespace()); out.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)) }
+            }
+        } else if let Some(k) = w.strip_prefix("attr(").and_then(|w| w.strip_suffix(')')) { out += el.attr(k.trim()).unwrap_or("") }
+        else if w == "open-quote" { out.push('“') } else if w == "close-quote" { out.push('”') }
+    }
+    Some(out)
+}
+
+/// Caja de `::before` (1) o `::after` (2), que va dentro del elemento.
+#[allow(clippy::too_many_arguments)]
+fn beside(el: &Element, path: &[&Element], builder: &mut Builder, own: &Style, rules: &css_selectors::Sheet, base: &str, density: f32, side: usize) {
+    if matches!(el.tag.as_str(), "svg" | "img" | "input" | "select" | "textarea" | "br" | "hr" | "video" | "audio" | "iframe" | "canvas") { return }
+    // La etiqueta de un botón de solo texto la pinta el propio botón.
+    if el.tag == "button" && !el.children.iter().any(|c| matches!(c, Node::Element(_))) { return }
+    let found = rules.beside(path, side);
+    if found.is_empty() { return }
+    let mut style = inherit(own);
+    take_vars(&mut style, found.iter().flat_map(|r| r.declarations.iter()));
+    let mut content = None;
+    for priority in [false, true] {
+        for rule in &found {
+            apply_decls(&mut style, &rule.declarations, density, own, priority);
+            if let Some(d) = rule.declarations.iter().rev().find(|d| d.0 == "content" && d.2 == priority) { content = Some(d.1.as_str()) }
+        }
+    }
+    let Some(content) = content else { return };
+    let resolved = resolve_with(content, &|name| style.vars.get(name).map(String::as_str));
+    let Some(text) = content_of(&resolved, el).filter(|_| !style.display_none) else { return };
+    let at = path.len() - builder.boxless;
+    let made = Element { handle: el.handle.clone(), tag: if side == 1 { "::before" } else { "::after" }.into(), attrs: vec![], children: vec![] };
+    builder.visuals.push(Visual::element(&made, at, &style, base, None, None));
+    if !text.is_empty() { builder.visuals.push(Visual::Text(at + 1, transform_text(&text, style.layout.text_transform))) }
+}
+
+fn compute_style(path: &[&Element], parent: &Style, rules: &css_selectors::Sheet, density: f32) -> Style {
+    let el = path.last().unwrap();
+    let tag = el.tag.as_str();
+    // Inherited properties only: color, font-size, font-weight, text-align,
+    // text-decoration. Non-inherited (border, margin, padding, background,
+    // display, width, height) reset to defaults.
+    let mut style = inherit(parent);
     let is_heading = (1..=6).any(|n| tag == format!("h{n}"));
     if is_heading {
         style.bold = true;
@@ -935,19 +988,68 @@ fn visible_text(el: &Element) -> String {
 type Shapes = Vec<(u32, Vec<Vec<(f32, f32)>>)>;
 /// Color y trazo que un dibujo hereda de los grupos donde está.
 #[derive(Clone, Copy)]
-struct Ink { fill: Option<u32>, stroke: Option<u32>, wide: f32, alpha: f32, text: u32 }
+struct Ink { fill: Option<u32>, stroke: Option<u32>, wide: f32, alpha: f32, text: u32, m: [f32; 6] }
+
+/// `translate(…) scale(…)`: de fuera a dentro.
+fn transform_of(v: &str, mut m: [f32; 6]) -> [f32; 6] {
+    for part in v.split(')') {
+        let Some((name, args)) = part.split_once('(') else { continue };
+        let a: Vec<f32> = args.split([' ', ',']).filter_map(|x| x.trim().trim_end_matches("px").trim_end_matches("deg").parse().ok()).collect();
+        let g = |i: usize, d: f32| a.get(i).copied().unwrap_or(d);
+        let turn = |x: f32| { let (s, c) = x.to_radians().sin_cos(); [c, s, -s, c, 0., 0.] };
+        let n = match name.trim().trim_start_matches(',').trim() {
+            "translate" => [1., 0., 0., 1., g(0, 0.), g(1, 0.)],
+            "scale" => [g(0, 1.), 0., 0., g(1, g(0, 1.)), 0., 0.],
+            "rotate" => { let r = turn(g(0, 0.)); let (x, y) = (g(1, 0.), g(2, 0.)); [r[0], r[1], r[2], r[3], x - r[0] * x - r[2] * y, y - r[1] * x - r[3] * y] }
+            "matrix" if a.len() == 6 => [a[0], a[1], a[2], a[3], a[4], a[5]],
+            "skewX" => [1., 0., g(0, 0.).to_radians().tan(), 1., 0., 0.],
+            "skewY" => [1., g(0, 0.).to_radians().tan(), 0., 1., 0., 0.],
+            _ => continue,
+        };
+        m = [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3], m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]];
+    }
+    m
+}
+/// Un degradado se pinta, de momento, con la media de sus colores.
+fn shades(el: &Element, out: &mut HashMap<String, u32>) {
+    if matches!(el.tag.as_str(), "lineargradient" | "radialgradient" | "linearGradient" | "radialGradient") {
+        let look = |s: &Element, k: &str| s.attr("style").unwrap_or("").split(';').filter_map(|p| p.split_once(':')).find(|p| p.0.trim() == k).map(|p| p.1.trim().to_owned()).or_else(|| s.attr(k).map(str::to_owned));
+        let list: Vec<[f32; 4]> = el.children.iter().filter_map(|c| if let Node::Element(s) = c { let c = css_values::color(&look(s, "stop-color")?)?; let a = look(s, "stop-opacity").and_then(|o| o.parse::<f32>().ok()).unwrap_or(1.); Some([(c >> 24) as f32 * a, (c >> 16 & 255) as f32, (c >> 8 & 255) as f32, (c & 255) as f32]) } else { None }).collect();
+        if let (Some(id), false) = (el.attr("id"), list.is_empty()) { let k = |i: usize| (list.iter().map(|c| c[i]).sum::<f32>() / list.len() as f32).round() as u32; out.insert(id.to_owned(), k(0) << 24 | k(1) << 16 | k(2) << 8 | k(3)); }
+    }
+    for c in &el.children { if let Node::Element(c) = c { shades(c, out) } }
+}
+/// Un dibujo entero, sin página alrededor: su medida, su marco y sus formas.
+pub(crate) fn picture(text: &str) -> Option<((f32, f32), [f32; 4], Shapes)> {
+    fn find(e: &Element) -> Option<&Element> { if e.tag == "svg" { return Some(e) } e.children.iter().find_map(|c| if let Node::Element(c) = c { find(c) } else { None }) }
+    let doc = parse_document(text);
+    let el = find(&doc)?;
+    let side = |k: &str| el.attr(k).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(|v| *v > 0. && v.is_finite());
+    let view: Vec<f32> = el.attr("viewBox").unwrap_or("").split([' ', ',']).filter_map(|v| v.parse().ok()).collect();
+    let view = if let [x, y, w, h] = view[..] { [x, y, w, h] } else { [0., 0., side("width").unwrap_or(300.), side("height").unwrap_or(150.)] };
+    if view[2] <= 0. || view[3] <= 0. { return None }
+    let ratio = view[2] / view[3];
+    let size = match (side("width"), side("height")) { (Some(w), Some(h)) => (w, h), (Some(w), None) => (w, w / ratio), (None, Some(h)) => (h * ratio, h), _ => (view[2], view[3]) };
+    let mut out = Vec::new();
+    let mut tones = HashMap::new();
+    shades(el, &mut tones);
+    paths(el, Ink { fill: Some(0xff00_0000), stroke: None, wide: 1., alpha: 1., text: 0xff00_0000, m: [1., 0., 0., 1., 0., 0.] }, &tones, &mut out);
+    Some((size, view, out))
+}
 
 /// Formas de un SVG, cada una con su color. Un trazo sale como polígonos.
-fn paths(el: &Element, mut ink: Ink, out: &mut Shapes) {
-    if out.len() > 20_000 || matches!(el.tag.as_str(), "defs" | "clippath" | "mask" | "symbol" | "lineargradient" | "radialgradient" | "pattern" | "marker") { return }
+fn paths(el: &Element, mut ink: Ink, tones: &HashMap<String, u32>, out: &mut Shapes) {
+    if out.len() > 20_000 || matches!(el.tag.as_str(), "defs" | "clippath" | "mask" | "symbol" | "lineargradient" | "radialgradient" | "pattern" | "marker" | "clipPath" | "linearGradient" | "radialGradient") { return }
     let style = el.attr("style").unwrap_or("");
     let get = |k: &str| style.split(';').filter_map(|p| p.split_once(':')).find(|p| p.0.trim().eq_ignore_ascii_case(k)).map(|p| p.1.trim()).or_else(|| el.attr(k).map(str::trim));
     if get("display") == Some("none") { return }
-    let paint = |v: Option<&str>, old: Option<u32>| match v { None | Some("inherit") => old, Some("none" | "transparent") => None, Some(v) if v.eq_ignore_ascii_case("currentcolor") => Some(ink.text), Some(v) => css_values::color(v).or(old) };
+    let paint = |v: Option<&str>, old: Option<u32>| match v { None | Some("inherit") => old, Some("none" | "transparent") => None, Some(v) if v.eq_ignore_ascii_case("currentcolor") => Some(ink.text), Some(v) => match v.strip_prefix("url(").map(|u| u.trim_matches(['#', '"', '\'', ')', ' '])) { Some(u) => tones.get(u.split(')').next().unwrap_or(u).trim_matches(['"', '\''])).copied(), None => css_values::color(v).or(old) } };
     let part = |k: &str| get(k).and_then(|v| match v.strip_suffix('%') { Some(p) => p.parse::<f32>().ok().map(|p| p / 100.), None => v.parse().ok() }).map_or(1., |v: f32| v.clamp(0., 1.));
     let (fill, stroke) = (paint(get("fill"), ink.fill), paint(get("stroke"), ink.stroke));
     if let Some(w) = get("stroke-width").and_then(|v| v.trim_end_matches("px").parse().ok()) { ink.wide = w }
     (ink.fill, ink.stroke, ink.alpha) = (fill, stroke, ink.alpha * part("opacity"));
+    if let Some(t) = el.attr("transform") { ink.m = transform_of(t, ink.m) }
+    let first = out.len();
     let see = |c: u32, k: f32| c & 0xff_ffff | (((c >> 24) as f32 * ink.alpha * k).round() as u32) << 24;
     let n = |k: &str| el.attr(k).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.);
     let round = |cx: f32, cy: f32, rx: f32, ry: f32| -> Vec<(f32, f32)> { (0..48).map(|i| { let a = i as f32 * std::f32::consts::TAU / 48.; (cx + rx * a.cos(), cy + ry * a.sin()) }).collect() };
@@ -972,8 +1074,10 @@ fn paths(el: &Element, mut ink: Ink, out: &mut Shapes) {
         if let Some(c) = fill.filter(|_| el.tag != "line") { let c = see(c, part("fill-opacity")); if c >> 24 != 0 && !shape.is_empty() { out.push((c, shape.clone())) } }
         if let Some(c) = stroke.filter(|_| ink.wide > 0.) { let c = see(c, part("stroke-opacity")); if c >> 24 != 0 { let lines = if el.tag == "path" { svg::strokes(el.attr("d").unwrap_or("")) } else { shape.clone() }; for line in &lines { trace(line, closed, ink.wide / 2., c, out) } } }
     }
+    let m = ink.m;
+    if m != [1., 0., 0., 1., 0., 0.] { for s in &mut out[first..] { for p in s.1.iter_mut().flatten() { *p = (m[0] * p.0 + m[2] * p.1 + m[4], m[1] * p.0 + m[3] * p.1 + m[5]) } } }
     for child in &el.children {
-        if let Node::Element(c) = child { paths(c, ink, out) }
+        if let Node::Element(c) = child { paths(c, ink, tones, out) }
     }
 }
 /// Una línea con grosor: un rectángulo por tramo y un círculo en cada unión.
@@ -1070,7 +1174,9 @@ impl Visual {
                 }
                 // Sin `fill`, la inicial es negra; `currentColor` es la de la letra.
                 let fill = if el.attr("fill") == Some("none") { None } else { Some(style.layout.fill.unwrap_or(style.color)) };
-                paths(el, Ink { fill, stroke: None, wide: 1., alpha: 1., text: style.color }, &mut polygons);
+                let mut tones = HashMap::new();
+                shades(el, &mut tones);
+                paths(el, Ink { fill, stroke: None, wide: 1., alpha: 1., text: style.color, m: [1., 0., 0., 1., 0., 0.] }, &tones, &mut polygons);
                 String::new()
             }
             _ => attr("placeholder").into(),
@@ -1331,9 +1437,11 @@ fn render_node<'a>(
             if style.layout.contents && !matches!(el.tag.as_str(), "svg" | "img" | "input" | "button" | "select" | "textarea" | "br" | "hr" | "video" | "audio") {
                 // Sin caja: sus hijos cuelgan de su padre.
                 builder.boxless += 1;
+                beside(el, path, builder, &style, rules, base, density, 1);
                 for child in &el.children {
                     render_node(child, path, builder, &style, rules, base, density);
                 }
+                beside(el, path, builder, &style, rules, base, density, 2);
                 builder.boxless -= 1;
                 (builder.current, builder.center) = previous;
                 path.pop();
@@ -1347,6 +1455,7 @@ fn render_node<'a>(
                 builder.current,
                 builder.owner.get(&(el as *const Element)).copied(),
             ));
+            beside(el, path, builder, &style, rules, base, density, 1);
             builder.center |= el.tag == "center" || el.attr("align") == Some("center");
             match el.tag.as_str() {
                 "svg" => {}
@@ -1474,6 +1583,7 @@ fn render_node<'a>(
                     }
                 }
             }
+            beside(el, path, builder, &style, rules, base, density, 2);
             (builder.current, builder.center) = previous;
             path.pop();
         }
@@ -4381,6 +4491,21 @@ mod tests {
         assert_eq!((f[0].family.as_str(), f[0].weight, f[0].italic, f[0].url.as_str()), ("google sans", (400, 700), true, "https://f.org/b.woff2"));
         assert_eq!(f[0].ranges, [(0, 0x7f), (0x260, 0x26f), (0x2122, 0x2122)]);
         assert_eq!(f[1].url, "data:font/woff2;base64,AA==");
+    }
+
+    #[test]
+    fn boxes_before_and_after_carry_their_text() {
+        let page = render_html(r#"<style>p::before{content:"\201C a" attr(title);color:#ff0000}p:after{content:'';display:block;width:9px}.n::after{content:none!important}.n:after{content:"x"}li>::before{content:"y"}</style><p title=b>c</p><i class=n>d</i>"#, "", 800, 1.);
+        let list: Vec<String> = page.visuals.iter().map(|v| match v { Visual::Box { tag, depth, .. } => format!("{depth}{tag}"), Visual::Text(d, t) => format!("{d}'{t}"), _ => String::new() }).collect();
+        assert_eq!(list, ["0p", "1::before", "2'“ab", "1'c", "1::after", "0i", "1'd"]);
+        assert!(page.visuals.iter().any(|v| matches!(v, Visual::Box { tag, style, .. } if tag == "::before" && style.color == 0xffff0000)));
+    }
+
+    #[test]
+    fn a_picture_keeps_its_size_and_moves_its_parts() {
+        let (size, view, list) = picture("<?xml version='1.0'?><svg xmlns='http://www.w3.org/2000/svg' width='48' viewBox='0 0 24 12'><linearGradient id='g'><stop stop-color='#000000'/><stop stop-color='#ffffff'/></linearGradient><g transform='translate(2,3) scale(2)'><rect width='1' height='1' fill='url(#g)'/></g></svg>").unwrap();
+        assert_eq!((size, view), ((48., 24.), [0., 0., 24., 12.]));
+        assert_eq!(list, [(0xff808080, vec![vec![(2., 3.), (4., 3.), (4., 5.), (2., 5.)]])]);
     }
 
     #[test]
