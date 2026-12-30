@@ -7,7 +7,7 @@ use super::{
 };
 static FAMILIES: std::sync::Mutex<Vec<std::sync::Arc<[String]>>> = std::sync::Mutex::new(Vec::new());
 /// Número de una lista como `"Google Sans", arial`: así viaja con cada estilo.
-fn family(list: &str) -> u16 {
+pub(crate) fn family(list: &str) -> u16 {
     let names: Vec<String> = split(list, ',').iter().map(|n| family_name(n)).filter(|n| !n.is_empty()).collect();
     let Ok(mut all) = FAMILIES.lock() else { return 0 };
     if let Some(i) = all.iter().position(|f| f[..] == names[..]) { return i as u16 + 1 }

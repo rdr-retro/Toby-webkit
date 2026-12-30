@@ -1140,6 +1140,7 @@ impl Visual {
         .filter(|u| !u.is_empty())
         .map(|u| resolve_url(base, u))
         .unwrap_or_default();
+        let url = if tag == "canvas" { el.attr(DRAWN).unwrap_or("").to_owned() } else { url };
         let is_media = matches!(tag.as_str(), "video" | "audio");
         let kind = if el.attr("disabled").is_some() {
             "disabled".to_owned()
@@ -1193,6 +1194,11 @@ impl Visual {
                 el.attr("value").unwrap_or("Submit").into()
             }
             "img" => attr("alt").into(),
+            "canvas" => {
+                let side = |k, or| el.attr(k).and_then(|v| v.trim().parse::<u32>().ok()).map_or(or, |n| n as f32);
+                view = [0., 0., side("width", 300.), side("height", 150.)];
+                String::new()
+            }
             "video" => "\u{25b6}".into(),
             "svg" => {
                 let coords = attr("viewbox")
@@ -1624,6 +1630,9 @@ fn render_node<'a>(
 /// Atributos internos: la sombra donde está un elemento y la que tiene.
 pub(crate) const SCOPE: &str = "\0ambito";
 pub(crate) const SCOPE_HOST: &str = "\0dueno";
+
+/// En un `<canvas>`, el nombre de lo que tiene dibujado.
+pub(crate) const DRAWN: &str = "\0lienzo";
 
 struct CssSource {
     /// Sombra a la que pertenece; vacío, a la página.

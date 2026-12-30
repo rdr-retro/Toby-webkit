@@ -164,14 +164,14 @@ fn note(vm: &mut Vm, line: String) { let p = page(vm); if p.log.len() < 500 { p.
 
 // --- Lo que dom.js espera de aquí -----------------------------------------
 
-fn bytes_val(vm: &mut Vm, b: Vec<u8>) -> Val {
+pub(super) fn bytes_val(vm: &mut Vm, b: Vec<u8>) -> Val {
     let n = b.len();
     let bp = vm.proto(super::vm::p::Buffer);
     let buf = vm.alloc(Some(bp), Class::Buffer(Rc::new(std::cell::RefCell::new(b))));
     let up = vm.proto(super::vm::p::Typed0 + 1);
     Obj(vm.alloc(Some(up), Class::Typed(buf, Kind::U8, 0, Some(n))))
 }
-fn bytes_of(vm: &mut Vm, v: &Val) -> Vec<u8> {
+pub(super) fn bytes_of(vm: &mut Vm, v: &Val) -> Vec<u8> {
     let Obj(i) = v else { return vec![] };
     if let Class::Typed(b, k, off, _) = vm.r(*i).class { let n = vm.typed_len(*i) * k.size(); return vm.buffer(b).map(|b| b.borrow()[off..off + n].to_vec()).unwrap_or_default() }
     vm.buffer(*i).map(|b| b.borrow().clone()).unwrap_or_default()
@@ -281,6 +281,8 @@ fn host(vm: &mut Vm, h: Id) {
         let look = page(vm).looks.1.get(&(n, side)).cloned().flatten();
         Ok(look.and_then(|l| l.value(&k)).map_or(Null, |v| js(&v)))
     });
+    super::canvas::install(vm, h);
+    on!("canvas", 0, |vm, _| { let code = vm.load(include_str!("canvas.js"), "canvas", Mode::Lib)?; vm.run_code(code, None, None) });
     on!("shadow", 2, |vm, c| { let (e, r) = (need(vm, c, 0)?, need(vm, c, 1)?); let d = dom(vm); d.m(e).inner = Some(r); d.m(r).host = Some(e); d.version += 1; Ok(Undef) });
     on!("css", 2, |vm, c| { let e = need(vm, c, 0)?; let s = vm.to_str(&c.a(vm, 1))?; let d = dom(vm); d.clear(e); let doc = d.n(e).doc; let t = d.text_node(s, doc); d.insert(e, t, None); Ok(Undef) });
     on!("write", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; write(vm, &s)?; Ok(Undef) });
@@ -602,6 +604,10 @@ fn stop_world(vm: &mut Vm, r: u16) {
     p.worlds[r as usize].dead = true;
     p.timers.retain(|t| t.realm != r);
     p.calls.retain(|_, c| c.1 != r);
+    let doc = p.worlds[r as usize].doc;
+    let d = dom(vm);
+    let old: Vec<N> = d.drawn.keys().copied().filter(|n| d.n(*n).doc == doc).collect();
+    for n in old { if let Some(id) = d.drawn.remove(&n) { d.easels.remove(&id); } }
 }
 /// `window[0]`, `window.nombre` y `window.length` llevan a los marcos.
 fn name_frames(vm: &mut Vm, r: u16) {

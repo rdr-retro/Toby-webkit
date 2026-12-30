@@ -383,6 +383,15 @@ impl FontBook {
         built
     }
 
+    /// Las letras de un texto como dibujos, desde el origen y con la línea en
+    /// cero, y lo que miden: ancho, alto y fondo.
+    pub fn shapes_of(&self, key: FontKey, text: &str) -> (Vec<Path>, f32, f32, f32) {
+        let (glyphs, wide) = self.shaped(key, text);
+        let list = glyphs.iter().filter_map(|g| self.outline(g.font, g.id)?.transform(self.place(key, g.font, g.x, 0.0))).collect();
+        let f = self.scaled(self.primary(key), key.px());
+        (list, wide, f.ascent(), -f.descent())
+    }
+
     /// Draws `text` with left edge at `x` and line box top at `line_top`, inside
     /// the pixel rectangle `clip` and the optional rounded mask.
     /// Returns the baseline y used (for underline/strike positioning) and the

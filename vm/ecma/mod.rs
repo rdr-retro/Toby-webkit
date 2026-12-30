@@ -2,6 +2,7 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub mod ast;
 pub mod big;
+pub mod canvas;
 pub mod compile;
 pub mod lex;
 pub mod lib;

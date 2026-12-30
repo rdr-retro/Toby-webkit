@@ -555,6 +555,11 @@ impl View {
 
     pub fn apply_page(&mut self, page: &web::Page, url: &str) {
         let tree = Tree::from_visuals(&page.visuals, url);
+        // Los lienzos cambian mucho: solo se guarda lo que tienen ahora.
+        let live: HashSet<&str> = tree.elems.iter().filter(|e| e.tag == "canvas").map(|e| e.url.as_str()).collect();
+        let old: Vec<String> = self.images.keys().filter(|k| web::ecma::canvas::is_picture(k) && !live.contains(k.as_str())).cloned().collect();
+        for k in &old { self.images.remove(k); self.pixmap_cache.retain(|name, _| !name.ends_with(k.as_str())) }
+        for (k, i) in tree.drawings(|k| self.images.contains_key(k)) { self.images.insert(k, i); }
         let candidates = tree.image_candidates();
         let mut to_fetch = Vec::new();
         for key in candidates {

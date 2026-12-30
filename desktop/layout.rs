@@ -232,6 +232,10 @@ impl Tree {
         }
     }
 
+    /// Lo dibujado en cada `<canvas>`, si no lo tiene ya quien pregunta.
+    pub fn drawings(&self, known: impl Fn(&str) -> bool) -> Vec<(String, RgbaImage)> {
+        self.elems[1..].iter().filter(|e| e.tag == "canvas" && !e.url.is_empty() && !known(&e.url)).filter_map(|e| { let (w, h, d) = crate::web::ecma::canvas::picture(&e.url)?; Some((e.url.clone(), RgbaImage::from_raw(w, h, d)?)) }).collect()
+    }
     /// Candidate image URLs (already resolved) to fetch for this page.
     pub fn image_candidates(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -587,6 +591,8 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
                 self.canvas.draw_image(self.cache, images, &e.url, cx, cy, b.cw, b.ch, 0.0);
             }
         }
+    } else if e.tag == "canvas" {
+        self.canvas.draw_image(self.cache, images, &e.url, cx, cy, b.cw, b.ch, radius);
     } else if e.tag == "img" {
         if b.cw > 0.0 && b.ch > 0.0 {
             let drew = self.canvas.draw_image(self.cache, images, &e.url, cx, cy, b.cw, b.ch, radius);

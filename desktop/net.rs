@@ -1172,7 +1172,7 @@ fn draw_picture(text: &str) -> Option<RgbaImage> {
 }
 
 pub fn decode_image(bytes: &[u8]) -> Option<RgbaImage> {
-    if bytes.len() < 8 || bytes.len() > 2_000_000 {
+    if bytes.len() < 8 || bytes.len() > 12_000_000 {
         return None;
     }
     if bytes[..bytes.len().min(2000)].windows(4).any(|w| w == b"<svg") { return draw_picture(&String::from_utf8_lossy(bytes)) }
@@ -1187,16 +1187,16 @@ pub fn decode_image(bytes: &[u8]) -> Option<RgbaImage> {
         return None;
     }
     let (w, h) = r1.into_dimensions().ok()?;
-    if !(1..=2000).contains(&w) || !(1..=2000).contains(&h) {
+    if !(1..=6000).contains(&w) || !(1..=6000).contains(&h) {
         return None;
     }
     let mut r2 = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(2000);
-    limits.max_image_height = Some(2000);
-    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits.max_image_width = Some(6000);
+    limits.max_image_height = Some(6000);
+    limits.max_alloc = Some(160 * 1024 * 1024);
     r2.limits(limits);
     r2.decode().ok().map(|d| d.to_rgba8())
 }
@@ -1220,6 +1220,22 @@ fn decode_inline_image(raw_src: &str) -> Option<RgbaImage> {
         return None;
     }
     decode_image(&raw)
+}
+
+/// Letras para dibujarlas en un lienzo. Cada hilo tiene sus fuentes.
+pub fn letters(family: u16, px: f32, bold: bool, italic: bool, mono: bool, text: &str) -> crate::web::ecma::canvas::Letters {
+    thread_local! { static BOOK: crate::fonts::FontBook = crate::fonts::FontBook::new(); }
+    BOOK.with(|b| { let (shapes, wide, up, down) = b.shapes_of(crate::fonts::FontKey::new(px, bold, italic, mono).of(family), text); crate::web::ecma::canvas::Letters { shapes, wide, up, down } })
+}
+/// Una imagen, ya abierta, para un lienzo: medida y RGBA.
+pub fn photo(url: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let img = if url.starts_with("data:") { decode_inline_image(url)? } else {
+        if !valid(url) { return None }
+        let (raw, status, _, _) = transfer(url, None, None, true, false, None).ok()?;
+        if status != "200" { return None }
+        decode_image(&raw)?
+    };
+    Some((img.width(), img.height(), img.into_raw()))
 }
 
 /// Fuente de una página, ya lista para usar. Se guarda por si la pide otra.

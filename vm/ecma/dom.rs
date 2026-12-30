@@ -48,6 +48,12 @@ pub struct Dom {
     pub watched: bool,
     pub changes: Vec<Change>,
     ids: Option<(u64, HashMap<Rc<str>, N>)>,
+    /// Lienzos por su número, y cuál es de cada `<canvas>`.
+    pub easels: HashMap<u32, super::canvas::Easel>,
+    pub drawn: HashMap<N, u32>,
+    /// Imágenes ya traídas para dibujarlas en un lienzo.
+    pub photos: HashMap<String, u32>,
+    pub kept_path: Vec<Box<dyn std::any::Any>>,
 }
 
 /// Un documento HTML trae los nombres en minúsculas; estos se escriben así.
@@ -248,8 +254,9 @@ impl Dom {
                     let given = light.filter(|_| &*n.name == "slot").map(|(h, from)| { let want = self.attr(i, "name").unwrap_or(""); self.n(h).kids.iter().filter(|k| if self.n(**k).kind == ELEMENT { self.attr(**k, "slot").unwrap_or("") == want } else { want.is_empty() }).filter_map(|k| self.export_in(*k, from, None)).collect::<Vec<_>>() }).filter(|l| l.iter().any(|t| !matches!(t, Tree::Text(s) if s.trim().is_empty())));
                     given.unwrap_or_else(|| n.kids.iter().filter_map(|k| self.export_in(*k, scope, light)).collect())
                 };
-                if &*n.name == "iframe" { children.clear() }
-                Some(Tree::Element(Element { handle: Some(handle(i)), tag: n.name.to_string(), attrs: n.attrs.iter().filter(|(k, _)| n.typed.is_none() || &**k != "value").map(|(k, v)| (k.to_string(), v.to_string())).chain(n.typed.iter().map(|v| ("value".to_owned(), v.to_string()))).chain(self.marks(i, scope)).collect(), children }))
+                if matches!(&*n.name, "iframe" | "canvas") { children.clear() }
+                let drawn = self.drawn.get(&i).and_then(|k| self.easels.get(k)?.show()).map(|(k, ..)| (crate::web::DRAWN.to_owned(), k));
+                Some(Tree::Element(Element { handle: Some(handle(i)), tag: n.name.to_string(), attrs: n.attrs.iter().filter(|(k, _)| n.typed.is_none() || &**k != "value").map(|(k, v)| (k.to_string(), v.to_string())).chain(n.typed.iter().map(|v| ("value".to_owned(), v.to_string()))).chain(self.marks(i, scope)).chain(drawn).collect(), children }))
             }
             _ => None,
         }

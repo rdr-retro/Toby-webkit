@@ -41,6 +41,11 @@ mod android {
         Err(format!("sin red: {}", ask.url))
     }
     pub fn warm(_: &[String]) {}
+    /// Sin fuentes: cada letra, media eme.
+    pub fn letters(_: u16, px: f32, _: bool, _: bool, _: bool, text: &str) -> crate::web::ecma::canvas::Letters {
+        crate::web::ecma::canvas::Letters { shapes: vec![], wide: text.chars().count() as f32 * px / 2., up: px * 0.9, down: px * 0.2 }
+    }
+    pub fn photo(_: &str) -> Option<(u32, u32, Vec<u8>)> { None }
     pub fn agent(v: (f32, f32)) -> &'static str { crate::web::user_agent(v) }
     pub fn page_cookies(_: &str) -> String {
         String::new()

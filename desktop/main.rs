@@ -1012,6 +1012,7 @@ fn run_headless_screenshot(
     let expected = candidates.len().min(60);
     let mut images: HashMap<String, image::RgbaImage> = HashMap::new();
     let mut image_dims: HashMap<String, (u32, u32)> = HashMap::new();
+    let drawings = tree.drawings(|_| false);
 
     if !candidates.is_empty() {
         let (tx, rx) = mpsc::channel();
@@ -1041,6 +1042,7 @@ fn run_headless_screenshot(
         }
     }
 
+    images.extend(drawings);
     let mut fonts = fonts;
     std::thread::scope(|s| {
         let got: Vec<_> = layout::faces_used(&tree, &page.faces).into_iter().take(60).map(|f| s.spawn(move || { let d = android::fetch_font(&f.url); (f, d) })).collect();
