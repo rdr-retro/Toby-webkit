@@ -49,6 +49,8 @@ pub struct Dom {
     pub version: u64,
     /// Sobre qué está el ratón y dónde está el teclado, para las reglas que lo miran.
     states: HashMap<N, u8>,
+    /// Los `<dialog>` abiertos por encima de todo, y en qué orden.
+    modals: HashMap<N, usize>,
     /// La versión en que cambió cada documento, y la de lo que afecta a todos.
     pub edited: HashMap<N, u64>,
     pub edited_all: u64,
@@ -321,7 +323,7 @@ impl Dom {
     }
     /// A qué ámbito pertenece un elemento y cuál abre, para sus reglas.
     fn marks(&self, i: N, scope: Option<N>) -> impl Iterator<Item = (String, String)> {
-        self.states.get(&i).map(|s| (crate::web::STATE.to_owned(), s.to_string())).into_iter().chain(scope.map(|s| (crate::web::SCOPE.to_owned(), s.to_string()))).chain(self.shade(i).map(|s| (crate::web::SCOPE_HOST.to_owned(), s.to_string())))
+        self.modals.get(&i).map(|n| (crate::web::MODAL.to_owned(), n.to_string())).into_iter().chain(self.states.get(&i).map(|s| (crate::web::STATE.to_owned(), s.to_string()))).chain(scope.map(|s| (crate::web::SCOPE.to_owned(), s.to_string()))).chain(self.shade(i).map(|s| (crate::web::SCOPE_HOST.to_owned(), s.to_string())))
     }
     fn scope_of(&self, i: N) -> Option<N> { let r = self.root(i); self.n(r).host.map(|_| r) }
     /// Un elemento con sus antepasados, cada uno con sus hijos sin nada dentro:
@@ -691,6 +693,7 @@ pub fn install(vm: &mut Vm, h: Id) {
     });
     on!(h, "make", 3, |vm, c| { let v = c.a(vm, 0); let d = need(vm, &v)?; let kind = vm.to_num(&c.a(vm, 1))? as u8; let s = vm.to_str(&c.a(vm, 2))?; let dm = dom(vm); let i = match kind { TEXT => dm.text_node(s, d), COMMENT => { let i = dm.add(COMMENT, "#comment", d); dm.m(i).text = s; i } DOCTYPE => dm.add(DOCTYPE, &s.text(), d), _ => dm.add(FRAGMENT, "#document-fragment", d) }; Ok(wrap(vm, i)) });
     on!(h, "parseDoc", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; let t = crate::web::parse_noted(&s); let i = dom(vm).document(&t); let mut all = vec![i]; let dm = dom(vm); while let Some(k) = all.pop() { dm.m(k).spent = true; all.extend(dm.n(k).kids.iter().copied()) } Ok(wrap(vm, i)) });
+    on!(h, "modal", 2, |vm, c| { let v = c.a(vm, 0); let i = need(vm, &v)?; let k = c.a(vm, 1); let n = vm.to_num(&k)? as usize; let d = dom(vm); if n == 0 { d.modals.remove(&i); } else { d.modals.insert(i, n); } d.edit(i); Ok(Undef) });
     on!(h, "focus", 1, |vm, c| { let v = c.a(vm, 0); let n = node(vm, &v); if c.n > 0 { data(vm).focus = n } let me = (data(vm).doc_of)(vm); let f = data(vm).focus.filter(|f| { let d = dom(vm); d.connected(*f) && d.n(*f).doc == me }); Ok(wrap_opt(vm, f)) });
     on!(h, "watch", 1, |vm, c| { let w = c.a(vm, 0).truth(); let r = vm.realm; let d = data(vm); if w { d.watching.insert(r); } else { d.watching.remove(&r); } d.dom.watched = !d.watching.is_empty(); Ok(Undef) });
     on!(h, "changes", 0, |vm, _| {

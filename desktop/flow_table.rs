@@ -202,11 +202,11 @@ impl<'a> Flow<'a> {
         let auto_w = elems[n].style.width.is_none() && g.width_pct.is_none() && !self.replaced(n);
         let auto_h = elems[n].style.height.is_none() && g.height_pct.is_none() && !self.replaced(n) && g.ratio.is_none();
         let mut want = Want { shrink: true, ..Want::default() };
-        if let (Some(l), Some(r), true) = (left, right, auto_w) {
+        if let (Some(l), Some(r), true) = (left, right, auto_w && !g.shrinks) {
             let v = (w - l - r - margins.0).max(0.0);
             want.w = Some(self.hold_width(n, w, &e, (v - e.across()).max(0.0)) + e.across());
         }
-        if let (Some(t), Some(b), true) = (top, bottom, auto_h) { want.h = Some((h - t - b - margins.1).max(0.0)) }
+        if let (Some(t), Some(b), true) = (top, bottom, auto_h && !g.shrinks) { want.h = Some((h - t - b - margins.1).max(0.0)) }
         // Sin medida, cabe en lo que queda hasta el borde.
         let room = match (left, right) { (Some(l), None) => w - l, (None, Some(r)) => w - r, (None, None) if g.position != 3 => (x + w - still.0).max(0.0), _ => w };
         let lo = if auto_w { self.outer_sizes(n).0 } else { 0.0 };

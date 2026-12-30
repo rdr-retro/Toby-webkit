@@ -603,6 +603,13 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
     let round = Round::of(&g.corners, w, h);
     let radius = round.most();
 
+    // Debajo de un diálogo la página se oscurece y no se puede pulsar.
+    if e.tag == "dialog" && g.position == 3 && g.z_index > i32::MAX - 2000 {
+        let (ww, wh) = (self.canvas.width() as f32, self.canvas.height() as f32);
+        self.canvas.fill_rect(0.0, 0.0, ww, wh, 0x3300_0000);
+        self.hits.push(((0.0, 0.0, ww, wh), b.node));
+        self.note(b.node, (left, top, left + w, top + h));
+    }
     // La primera escrita queda encima.
     for sh in g.shadows.iter().rev() { self.canvas.draw_shadow(left, top, w, h, radius, *sh) }
 

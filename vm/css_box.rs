@@ -113,6 +113,8 @@ pub(crate) struct Geometry {
     pub origin_px: (f32, f32),
     /// `appearance: none`: sin los adornos de un control.
     pub bare: bool,
+    /// `width: fit-content` de serie: lo que mida su contenido.
+    pub shrinks: bool,
     /// Nombre de su animación y si deja puesto el final.
     pub motion: (Option<String>, bool),
     /// `user-select: none`: su texto no se elige con el ratón.
@@ -177,7 +179,7 @@ impl Default for Geometry {
             hidden: false, overflow_hidden: false, scrolls: false, untouchable: false, pointer: false, max_height: None,
             flex_grow: 0., flex_shrink: 1., align_self: 0, order: 0,
             z_index: 0, z_set: false, shadow: None, translate: (0., 0.),
-            translate_pct: (0., 0.), weight: 0, letter: 0., rotate: 0., scale: (1., 1.), shadows: Vec::new(), origin: (0.5, 0.5), origin_px: (0., 0.), bare: false, motion: (None, false), no_pick: false, clipped: [false; 2], wrap: false, min_pct: None, 
+            translate_pct: (0., 0.), weight: 0, letter: 0., rotate: 0., scale: (1., 1.), shadows: Vec::new(), origin: (0.5, 0.5), origin_px: (0., 0.), bare: false, shrinks: false, motion: (None, false), no_pick: false, clipped: [false; 2], wrap: false, min_pct: None, 
             text_transform: 0,
             family: 0, mono: false, list_style: 1, list_item: false, contents: false, moves: false,
             pre_kind: 0, dots: false, off: Offsets::default(), pad_pct: [None; 4], margin_pct: [None; 4], row_gap: 0., reverse: false,
@@ -243,6 +245,23 @@ impl Style {
             self.display_none = true;
         }
         match t {
+            "dialog" => {
+                // Suelto, sin empujar a nadie; con `showModal`, en medio de la ventana.
+                let above = el.attr(super::MODAL).and_then(|n| n.parse::<i32>().ok());
+                g.position = if above.is_some() { 3 } else { 2 };
+                (g.inset[1], g.inset[3]) = (Some(0.), Some(0.));
+                g.auto_margin = [above.is_some(), true, above.is_some(), true];
+                g.shrinks = true;
+                self.padding = [self.size; 4];
+                (self.border_styles, self.border_widths) = ([1; 4], [3. * d; 4]);
+                (self.background, self.color) = (Some(0xffff_ffff), 0xff00_0000);
+                if let Some(n) = above {
+                    (g.inset[0], g.inset[2]) = (Some(0.), Some(0.));
+                    (g.z_index, g.z_set) = (i32::MAX - 1000 + n, true);
+                    g.max_height = Some((self.viewport.1 * d - 38. * d).max(0.));
+                    (g.overflow_hidden, g.scrolls) = (true, true);
+                }
+            }
             "center" => (self.align, g.moves) = (Align::Center, true),
             "body" => self.margin = [8. * d; 4],
             "p" | "ul" | "ol" | "pre" | "blockquote" => {

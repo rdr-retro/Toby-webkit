@@ -824,6 +824,7 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &css_selectors::Sheet
     key.text(&el.tag);
     for r in &matching { key.word(r.id) }
     key.word(1);
+    if el.tag == "dialog" { key.text(el.attr(MODAL).unwrap_or("")) }
     let own = |key: &mut Twin, e: &Element| for (k, v) in &e.attrs { if !matches!(k.as_str(), "class" | "id" | "href" | "src" | "alt" | "title" | "name" | "value" | "for" | "role" | "tabindex" | "placeholder" | "d" | "transform") && !k.starts_with("data-") && !k.starts_with("aria-") && !k.starts_with('\0') { key.text(k); key.text(v) } };
     own(&mut key, el);
     key.word(el.attr("href").is_some() as u64);
@@ -1940,6 +1941,8 @@ pub(crate) const SCOPE: &str = "\0ambito";
 pub(crate) const SCOPE_HOST: &str = "\0dueno";
 /// Ratón y teclado, como número: ver `css_selectors::STATES`.
 pub(crate) const STATE: &str = "\0estado";
+/// Un `<dialog>` abierto con `showModal`.
+pub(crate) const MODAL: &str = "\0encima";
 pub(crate) fn states_used() -> u8 { css_selectors::STATES.load(std::sync::atomic::Ordering::Relaxed) }
 
 /// En un `<canvas>`, el nombre de lo que tiene dibujado.
@@ -4058,7 +4061,8 @@ fn render_with(
     viewport: (f32, f32),
     live: Option<live::Live>,
 ) -> Page {
-    let mut root = Node::el(parse_document(html));
+    // Los comentarios solo le importan a quien tiene scripts: React deja en ellos sus marcas.
+    let mut root = Node::el(if enabled && html.contains("<script") { parse_noted(html) } else { parse_document(html) });
     let (density, viewport) = fit(&root, density, viewport);
     let mut title = find_tag_text(&root, "title").unwrap_or_default();
     let mut log = Vec::new();

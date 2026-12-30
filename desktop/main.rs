@@ -2338,6 +2338,36 @@ mod tests {
     }
 
     #[test]
+    fn a_page_built_in_pieces_puts_them_in_their_place() {
+        // Como llegan muchas páginas: huecos marcados con comentarios que se rellenan después.
+        let html = "<!doctype html><div id=d><!--$?--><template id=B0></template><i>espera</i><!--/$--></div><div hidden id=S0><b>el formulario</b></div><script>var t=document.getElementById('B0'),m=t.previousSibling;m.data='$';var p=t.parentNode;while(t.nextSibling.nodeType!==8)p.removeChild(t.nextSibling);var s=document.getElementById('S0');p.insertBefore(s.firstChild,t.nextSibling);document.title=p.childNodes.length+' '+m.nodeType</script>";
+        let (mut b, _rx) = alive(html);
+        until(&mut b, "en su sitio", |b| says(b, "el formulario") && !says(b, "espera"));
+        assert_eq!(b.live_title(), "4 8");
+    }
+
+    #[test]
+    fn a_dialog_stays_on_top_and_pushes_nobody() {
+        let html = "<!doctype html><style>body{margin:0}.g{display:grid;width:80px;height:300px}</style><dialog class=g>menú</dialog><button id=b style='display:block;height:40px'>Entrar</button><p id=o>-</p><dialog id=d style='border:0'><form method=dialog><input id=u style='width:200px'><button id=k value=si>Aceptar</button></form></dialog><script>b.onclick=()=>{d.showModal();o.textContent='abierto '+(document.activeElement===u)};d.onclose=()=>{o.textContent='cerrado '+d.returnValue+(document.activeElement===b)}</script>";
+        let (mut b, _rx) = alive(html);
+        b.render_frame();
+        let area = |b: &Browser, id: &str| { let n = b.view.as_ref().unwrap().tree.elems.iter().position(|e| e.id == id).unwrap(); b.hits.iter().rev().find(|h| h.1 == n).map(|h| h.0) };
+        let r = area(&b, "b").unwrap();
+        assert!(r.1 < chrome::TOP_PAD + 40.0, "el menú no empuja: {r:?}");
+        let tap = |b: &mut Browser, r: (f32, f32, f32, f32)| { let (x, y) = ((r.0 + r.2) / 2.0, (r.1 + r.3) / 2.0); b.handle_mouse_down(x, y); b.handle_mouse_up(x, y, None) };
+        tap(&mut b, r);
+        until(&mut b, "se abre", |b| says(b, "abierto true"));
+        b.render_frame();
+        let d = area(&b, "d").unwrap();
+        let (w, h) = (b.win_size.0 as f32, b.win_size.1 as f32);
+        assert!(((d.0 + d.2) - w).abs() < 3.0 && ((d.1 + d.3) - chrome::TOP_PAD - h).abs() < 80.0 && d.2 - d.0 < 400.0, "en medio: {d:?} de {w}x{h}");
+        assert_ne!(b.hit(r.0 + 5.0, r.1 + 5.0), b.view.as_ref().unwrap().tree.elems.iter().position(|e| e.id == "b"), "lo de debajo no se puede pulsar");
+        let k = area(&b, "k").unwrap();
+        tap(&mut b, k);
+        until(&mut b, "se cierra", |b| says(b, "cerrado sitrue"));
+    }
+
+    #[test]
     fn many_turned_boxes_are_all_turned() {
         let one = "<b style='display:inline-block;width:20px;height:4px;background:#f00;transform:rotate(90deg)'></b>";
         let (mut b, _rx) = alive(&format!("<!doctype html><body style='margin:0;line-height:30px;width:400px'>{}<script>1</script>", one.repeat(60)));
