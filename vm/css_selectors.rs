@@ -93,17 +93,31 @@ fn group<'a>(s: &mut &'a str, close: char) -> Option<&'a str> {
     Some(value)
 }
 
-fn attribute(mut input: &str, el: Option<&Element>) -> Option<bool> {
+/// Un selector ya leído, de derecha a izquierda: qué pide cada parte y cómo se
+/// une con la de su izquierda.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Code(Vec<(Vec<Bit>, u8)>);
+
+#[derive(Clone, Debug)]
+enum Bit {
+    Tag(String), Class(String), Id(String),
+    /// Nombre, cómo se compara, con qué, y si da igual la mayúscula.
+    Attr(String, u8, String, bool),
+    /// `:is`, `:where` y `:not`.
+    Any(Vec<Code>, bool),
+    Host(Vec<Bit>), Slotted(Vec<Bit>),
+    /// De qué lado se cuenta, solo entre los de su etiqueta, y `an+b`.
+    Nth(bool, bool, i64, i64),
+    Only(bool), Root, Link, Empty, Checked, Able(bool),
+    Never,
+}
+
+fn attribute(mut input: &str) -> Option<Bit> {
     input = input.trim();
     let name = ident(&mut input)?;
-    let actual = el.and_then(|e| e.attr(&name));
     input = input.trim_start();
-    if input.is_empty() {
-        return Some(actual.is_some());
-    }
-    let op = ["~=", "|=", "^=", "$=", "*=", "="]
-        .into_iter()
-        .find(|op| input.starts_with(op))?;
+    if input.is_empty() { return Some(Bit::Attr(name, 0, String::new(), false)) }
+    let (op, how) = [("~=", 1), ("|=", 2), ("^=", 3), ("$=", 4), ("*=", 5), ("=", 6)].into_iter().find(|op| input.starts_with(op.0))?;
     input = input[op.len()..].trim_start();
     let mut expected = if let Some(q @ ('"' | '\'')) = input.chars().next() {
         input = &input[1..];
@@ -111,324 +125,188 @@ fn attribute(mut input: &str, el: Option<&Element>) -> Option<bool> {
         loop {
             let c = input.chars().next()?;
             input = &input[c.len_utf8()..];
-            if c == q {
-                break;
-            }
+            if c == q { break }
             if c == '\\' {
                 let c = input.chars().next()?;
                 input = &input[c.len_utf8()..];
                 out.push(c)
-            } else {
-                out.push(c)
-            }
+            } else { out.push(c) }
         }
         out
-    } else {
-        ident(&mut input)?
-    };
-    let insensitive = match input.trim().to_ascii_lowercase().as_str() {
+    } else { ident(&mut input)? };
+    let any_case = match input.trim().to_ascii_lowercase().as_str() {
         "i" => true,
         "s" => false,
-        "" => matches!(
-            name.to_ascii_lowercase().as_str(),
-            "type" | "rel" | "lang" | "dir" | "method"
-        ),
+        "" => matches!(name.to_ascii_lowercase().as_str(), "type" | "rel" | "lang" | "dir" | "method"),
         _ => return None,
     };
-    let Some(value) = actual else {
-        return Some(false);
-    };
-    let lower;
-    let value = if insensitive {
-        lower = value.to_ascii_lowercase();
-        expected.make_ascii_lowercase();
-        lower.as_str()
-    } else {
-        value
-    };
-    let needle = expected.as_str();
-    Some(match op {
-        "=" => value == needle,
-        "|=" => {
-            value == needle
-                || value
-                    .strip_prefix(needle)
-                    .is_some_and(|s| s.starts_with('-'))
-        }
-        _ if needle.is_empty() => false,
-        "~=" => value.split_ascii_whitespace().any(|part| part == needle),
-        "^=" => value.starts_with(needle),
-        "$=" => value.ends_with(needle),
-        "*=" => value.contains(needle),
-        _ => false,
-    })
+    if any_case { expected.make_ascii_lowercase() }
+    Some(Bit::Attr(name, how, expected, any_case))
 }
 
-fn nth(index: usize, rule: &str) -> bool {
-    let expr = rule
-        .split_ascii_whitespace()
-        .collect::<String>()
-        .to_ascii_lowercase();
-    let n = index as i64;
-    match expr.as_str() {
-        "odd" => n % 2 == 1,
-        "even" => n % 2 == 0,
-        _ => {
-            let Some((a, b)) = expr.split_once('n') else {
-                return expr.parse::<usize>() == Ok(index);
-            };
-            let step = match a {
-                "-" => -1,
-                "" | "+" => 1,
-                _ => match a.parse::<i32>() {
-                    Ok(x) => x as i64,
-                    Err(_) => return false,
-                },
-            };
-            let start = if b.is_empty() {
-                0
-            } else {
-                match b.parse::<i32>() {
-                    Ok(x) => x as i64,
-                    Err(_) => return false,
-                }
-            };
-            let delta = n - start;
-            delta == 0 || (step != 0 && delta % step == 0 && delta / step >= 0)
-        }
-    }
+/// `an+b`; nada si no se entiende.
+fn nth(rule: &str) -> Option<(i64, i64)> {
+    let expr = rule.split_ascii_whitespace().collect::<String>().to_ascii_lowercase();
+    match expr.as_str() { "odd" => return Some((2, 1)), "even" => return Some((2, 0)), _ => {} }
+    let Some((a, b)) = expr.split_once('n') else { return expr.parse::<u32>().ok().map(|n| (0, n as i64)) };
+    let step = match a { "-" => -1, "" | "+" => 1, _ => a.parse::<i32>().ok()? as i64 };
+    Some((step, if b.is_empty() { 0 } else { b.parse::<i32>().ok()? as i64 }))
 }
 
-fn pseudo(path: &[&Element], name: &str, arg: Option<&str>) -> bool {
-    let Some((&el, ancestors)) = path.split_last() else {
-        return false;
-    };
-    let parent = ancestors.last();
-    let positional = matches!(
-        name,
-        "nth-child" | "nth-of-type" | "nth-last-child" | "nth-last-of-type"
-    );
-    if positional != arg.is_some() {
-        return false;
-    }
+fn pseudo(name: &str, arg: Option<&str>) -> Bit {
+    let (last, kind) = (name.contains("last"), name.ends_with("of-type"));
+    if matches!(name, "nth-child" | "nth-of-type" | "nth-last-child" | "nth-last-of-type") { return arg.and_then(nth).map_or(Bit::Never, |(a, b)| Bit::Nth(last, kind, a, b)) }
+    if arg.is_some() { return Bit::Never }
     match name {
-        "root" => el.tag == "html" && parent.is_none_or(|p| p.tag == "#document"),
-        "link" | "any-link" => matches!(el.tag.as_str(), "a" | "area") && el.attr("href").is_some(),
-        "empty" => el.children.is_empty(),
-        "checked" => el.attr("checked").is_some() || el.attr("selected").is_some(),
-        "enabled" | "disabled" => {
-            matches!(
-                el.tag.as_str(),
-                "input" | "textarea" | "select" | "button" | "option" | "fieldset"
-            ) && (el.attr("disabled").is_some() == (name == "disabled"))
-        }
-        "first-child" | "first-of-type" | "last-child" | "last-of-type" | "only-child"
-        | "only-of-type" | "nth-child" | "nth-of-type" | "nth-last-child" | "nth-last-of-type" => {
-            let Some(parent) = parent else { return false };
-            let mut index = 0;
-            let mut count = 0;
-            for child in &parent.children {
-                if let Node::Element(e) = child {
-                    if name.ends_with("of-type") && e.tag != el.tag {
-                        continue;
-                    }
-                    count += 1;
-                    if std::ptr::eq(e, el) {
-                        index = count
-                    }
-                }
-            }
-            if index == 0 {
-                return false;
-            }
-            if let Some(rule) = arg {
-                nth(
-                    if name.starts_with("nth-last-") {
-                        count + 1 - index
-                    } else {
-                        index
-                    },
-                    rule,
-                )
-            } else if name.starts_with("first") {
-                index == 1
-            } else if name.starts_with("last") {
-                index == count
-            } else {
-                count == 1
-            }
-        }
-        _ => false,
+        "root" => Bit::Root,
+        "link" | "any-link" => Bit::Link,
+        "empty" => Bit::Empty,
+        "checked" => Bit::Checked,
+        "enabled" | "disabled" => Bit::Able(name == "enabled"),
+        "first-child" | "first-of-type" | "last-child" | "last-of-type" => Bit::Nth(last, kind, 0, 1),
+        "only-child" | "only-of-type" => Bit::Only(kind),
+        _ => Bit::Never,
     }
 }
 
-// Use the same scanner for specificity and matching so punctuation in quoted
-// attribute values cannot be miscounted as classes or IDs.
-fn compound(
-    mut s: &str,
-    path: &[&Element],
-    depth: u8,
-    budget: &mut usize,
-) -> Option<(bool, Weight)> {
-    if s.is_empty() || depth > 10 {
-        return None;
-    }
-    let el = path.last().copied();
-    let mut hit = true;
+/// Lee una parte sin espacios, como `a.b[c]:not(d)`, y cuánto pesa.
+fn compound(mut s: &str, depth: u8, budget: &mut usize) -> Option<(Vec<Bit>, Weight)> {
+    if s.is_empty() || depth > 10 { return None }
+    let mut bits = vec![];
     let mut weight = (0, 0, 0);
-    if let Some(rest) = s.strip_prefix('*') {
-        s = rest
-    } else if !s.starts_with(['.', '#', '[', ':']) {
-        let tag = ident(&mut s)?;
-        weight.2 = 1;
-        hit = el.is_some_and(|e| tag.eq_ignore_ascii_case(&e.tag));
-    }
+    if let Some(rest) = s.strip_prefix('*') { s = rest }
+    else if !s.starts_with(['.', '#', '[', ':']) { weight.2 = 1; bits.push(Bit::Tag(ident(&mut s)?.to_ascii_lowercase())) }
     while !s.is_empty() {
-        if !hit && el.is_some() {
-            return Some((false, weight));
-        }
         let marker = s.chars().next()?;
         s = &s[marker.len_utf8()..];
         match marker {
-            '.' => {
-                let class = ident(&mut s)?;
-                weight.1 += 1;
-                hit &= el.is_some_and(|e| e.class(&class));
-            }
-            '#' => {
-                let id = ident(&mut s)?;
-                weight.0 += 1;
-                hit &= el.is_some_and(|e| e.attr("id") == Some(&id));
-            }
-            '[' => {
-                hit &= attribute(group(&mut s, ']')?, el)?;
-                weight.1 += 1
-            }
+            '.' => { weight.1 += 1; bits.push(Bit::Class(ident(&mut s)?)) }
+            '#' => { weight.0 += 1; bits.push(Bit::Id(ident(&mut s)?)) }
+            '[' => { weight.1 += 1; bits.push(attribute(group(&mut s, ']')?)?) }
             ':' => {
                 let name = ident(&mut s)?.to_ascii_lowercase();
-                let arg = if let Some(rest) = s.strip_prefix('(') {
-                    s = rest;
-                    Some(group(&mut s, ')')?)
-                } else {
-                    None
-                };
-                if matches!(name.as_str(), "host" | "slotted") {
-                    // Quien tiene la sombra, o lo que se reparte en un `<slot>`.
-                    weight.1 += (name == "host") as u32;
-                    hit &= name == "slotted" || el.is_some_and(|e| e.attr(super::SCOPE_HOST).is_some());
-                    if let Some(arg) = arg {
-                        let parts = tokens(arg.trim())?;
-                        if parts.len() != 1 { return None; }
-                        let (yes, w) = compound(&parts[0], path, depth + 1, budget)?;
-                        weight = (weight.0 + w.0, weight.1 + w.1, weight.2 + w.2);
-                        hit &= yes;
-                    } else if name == "slotted" { return None; }
-                } else if matches!(name.as_str(), "is" | "not" | "where") {
-                    let mut any = false;
-                    let mut strongest = (0, 0, 0);
-                    for choice in css_values::split(arg?, ',') {
-                        let parts = tokens(choice)?;
-                        if el.is_some() {
-                            any |= test(path, &parts, depth + 1, budget)?;
-                            if any {
-                                break;
-                            }
-                        } else if name != "where" {
-                            strongest = strongest.max(specificity(&parts, depth + 1, budget)?);
-                        }
+                let arg = if let Some(rest) = s.strip_prefix('(') { s = rest; Some(group(&mut s, ')')?) } else { None };
+                match name.as_str() {
+                    "host" | "slotted" => {
+                        // Quien tiene la sombra, o lo que se reparte en un `<slot>`.
+                        weight.1 += (name == "host") as u32;
+                        let inner = match arg {
+                            Some(arg) => { let parts = tokens(arg.trim())?; if parts.len() != 1 { return None } let (b, w) = compound(&parts[0], depth + 1, budget)?; weight = (weight.0 + w.0, weight.1 + w.1, weight.2 + w.2); b }
+                            None if name == "slotted" => return None,
+                            None => vec![],
+                        };
+                        bits.push(if name == "host" { Bit::Host(inner) } else { Bit::Slotted(inner) });
                     }
-                    weight.0 += strongest.0;
-                    weight.1 += strongest.1;
-                    weight.2 += strongest.2;
-                    hit &= any != (name == "not");
-                } else {
-                    weight.1 += 1;
-                    hit &= pseudo(path, &name, arg);
+                    "is" | "not" | "where" => {
+                        let (mut list, mut most) = (vec![], (0, 0, 0));
+                        for choice in css_values::split(arg?, ',') {
+                            let (code, w) = compile(&tokens(choice)?, depth + 1, budget)?;
+                            list.push(code);
+                            if name != "where" { most = most.max(w) }
+                        }
+                        weight = (weight.0 + most.0, weight.1 + most.1, weight.2 + most.2);
+                        bits.push(Bit::Any(list, name == "not"));
+                    }
+                    _ => { weight.1 += 1; bits.push(pseudo(&name, arg)) }
                 }
             }
             _ => return None,
         }
     }
-    Some((hit, weight))
+    Some((bits, weight))
 }
 
-fn specificity(parts: &[String], depth: u8, budget: &mut usize) -> Option<Weight> {
+fn compile(parts: &[String], depth: u8, budget: &mut usize) -> Option<(Code, Weight)> {
     let mut sum = (0, 0, 0);
-    for s in parts.iter().filter(|s| !matches!(s.as_str(), ">" | "+" | "~")) {
+    let mut out: Vec<(Vec<Bit>, u8)> = vec![];
+    let mut join = 0;
+    for s in parts {
+        if let ">" | "+" | "~" = s.as_str() { join = s.as_bytes()[0]; continue }
         *budget = budget.checked_sub(1)?;
-        let (_, w) = compound(s, &[], depth, budget)?;
-        sum.0 += w.0;
-        sum.1 += w.1;
-        sum.2 += w.2;
+        let (bits, w) = compound(s, depth, budget)?;
+        sum = (sum.0 + w.0, sum.1 + w.1, sum.2 + w.2);
+        out.push((bits, if out.is_empty() { 0 } else if join == 0 { b' ' } else { join }));
+        join = 0;
     }
-    Some(sum)
+    out.reverse();
+    Some((Code(out), sum))
 }
 
-fn test(path: &[&Element], parts: &[String], depth: u8, budget: &mut usize) -> Option<bool> {
-    if depth > 10 || parts.len() > 64 {
-        return None;
-    }
-    if path.is_empty() {
-        return Some(false);
-    }
-    *budget = budget.checked_sub(1)?;
-    let (last, rest) = parts.split_last()?;
-    if !compound(last, path, depth, budget)?.0 {
-        return Some(false);
-    }
-    if rest.is_empty() {
-        return Some(true);
-    }
-    if let op @ ("+" | "~") = rest.last()?.as_str() {
-        // Los hermanos anteriores, del más cercano al más lejano.
-        let [.., parent, el] = path else { return Some(false) };
-        let mut before: Vec<&Element> = Vec::new();
-        for child in &parent.children {
-            if let Node::Element(e) = child {
-                if std::ptr::eq(e, *el) { break; }
-                before.push(e);
+fn bit(b: &Bit, el: &Element, path: &[&Element], budget: &mut usize) -> bool {
+    let parent = || path.len().checked_sub(2).map(|i| path[i]);
+    match b {
+        Bit::Tag(t) => t.eq_ignore_ascii_case(&el.tag),
+        Bit::Class(c) => el.class(c),
+        Bit::Id(i) => el.attr("id") == Some(i),
+        Bit::Attr(name, how, want, any_case) => {
+            let Some(value) = el.attr(name) else { return false };
+            let lower;
+            let value = if *any_case { lower = value.to_ascii_lowercase(); lower.as_str() } else { value };
+            match how {
+                0 => true,
+                6 => value == want,
+                2 => value == want || value.strip_prefix(want.as_str()).is_some_and(|s| s.starts_with('-')),
+                _ if want.is_empty() => false,
+                1 => value.split_ascii_whitespace().any(|part| part == want),
+                3 => value.starts_with(want.as_str()),
+                4 => value.ends_with(want.as_str()),
+                _ => value.contains(want.as_str()),
             }
         }
-        let mut beside = path.to_vec();
-        for e in before.into_iter().rev().take(if op == "+" { 1 } else { usize::MAX }) {
-            *beside.last_mut()? = e;
-            if test(&beside, &rest[..rest.len() - 1], depth, budget)? { return Some(true); }
+        Bit::Any(list, not) => list.iter().any(|c| test(path, &c.0, budget)) != *not,
+        Bit::Host(inner) => el.attr(super::SCOPE_HOST).is_some() && inner.iter().all(|b| bit(b, el, path, budget)),
+        Bit::Slotted(inner) => inner.iter().all(|b| bit(b, el, path, budget)),
+        Bit::Root => el.tag == "html" && parent().is_none_or(|p| p.tag == "#document"),
+        Bit::Link => matches!(el.tag.as_str(), "a" | "area") && el.attr("href").is_some(),
+        Bit::Empty => el.children.is_empty(),
+        Bit::Checked => el.attr("checked").is_some() || el.attr("selected").is_some(),
+        Bit::Able(yes) => matches!(el.tag.as_str(), "input" | "textarea" | "select" | "button" | "option" | "fieldset") && el.attr("disabled").is_none() == *yes,
+        Bit::Nth(last, kind, a, b) => {
+            let Some(parent) = parent() else { return false };
+            let like = |n: &Node| matches!(n, Node::Element(e) if !*kind || e.tag == el.tag);
+            let me = |n: &Node| matches!(n, Node::Element(e) if std::ptr::eq(e, el));
+            // Los más corrientes, sin contarlos todos.
+            let count = if *last { count_to(parent.children.iter().rev(), like, me, *a, *b) } else { count_to(parent.children.iter(), like, me, *a, *b) };
+            let Some(n) = count else { return false };
+            let d = n - b;
+            d == 0 || (*a != 0 && d % a == 0 && d / a >= 0)
         }
-        return Some(false);
+        Bit::Only(kind) => parent().is_some_and(|p| p.children.iter().all(|n| !matches!(n, Node::Element(e) if !std::ptr::eq(e, el) && (!*kind || e.tag == el.tag)))),
+        Bit::Never => false,
     }
-    if rest.last()?.as_str() == ">" {
-        return test(
-            &path[..path.len() - 1],
-            &rest[..rest.len() - 1],
-            depth,
-            budget,
-        );
-    }
-    for end in (1..path.len()).rev() {
-        if test(&path[..end], rest, depth, budget)? {
-            return Some(true);
-        }
-    }
-    Some(false)
+}
+/// Qué número hace; nada si no está, o si ya no puede ser el que se busca.
+fn count_to<'a>(list: impl Iterator<Item = &'a Node>, like: impl Fn(&Node) -> bool, me: impl Fn(&Node) -> bool, a: i64, b: i64) -> Option<i64> {
+    let mut n = 0;
+    for x in list { if like(x) { n += 1; if me(x) { return Some(n) } if a == 0 && n >= b { return None } } }
+    None
 }
 
-pub(super) fn selectors(input: &str) -> Option<Vec<Vec<String>>> {
-    if input.len() > 8192 {
-        return None;
+fn test(path: &[&Element], parts: &[(Vec<Bit>, u8)], budget: &mut usize) -> bool {
+    let (Some(el), Some((bits, join))) = (path.last(), parts.first()) else { return false };
+    if *budget == 0 { return false }
+    *budget -= 1;
+    if !bits.iter().all(|b| bit(b, el, path, budget)) { return false }
+    let rest = &parts[1..];
+    match join {
+        0 => true,
+        b'>' => test(&path[..path.len() - 1], rest, budget),
+        b'+' | b'~' => {
+            // Los hermanos anteriores, del más cercano al más lejano.
+            let [.., parent, el] = path else { return false };
+            let mut before: Vec<&Element> = Vec::new();
+            for child in &parent.children { if let Node::Element(e) = child { if std::ptr::eq(e, *el) { break } before.push(e) } }
+            let mut beside = path.to_vec();
+            let last = beside.len() - 1;
+            before.into_iter().rev().take(if *join == b'+' { 1 } else { usize::MAX }).any(|e| { beside[last] = e; test(&beside, rest, budget) })
+        }
+        _ => (1..path.len()).rev().any(|end| test(&path[..end], rest, budget)),
     }
-    css_values::split(input, ',')
-        .into_iter()
-        .map(|s| {
-            let parts = tokens(s)?;
-            specificity(&parts, 0, &mut 2048)?;
-            Some(parts)
-        })
-        .collect()
 }
 
 /// Reglas a mano por lo que exige su última parte: para cada elemento solo se
 /// prueban las que podrían ser suyas.
-pub(super) struct Sheet { rules: Vec<Rule>, by: std::collections::HashMap<(char, String), Vec<u32>>, any: Vec<u32>, /** Lo que se pinta antes y después de cada elemento. */ sides: Vec<Sheet> }
+pub(super) struct Sheet { rules: Vec<Rule>, by: std::collections::HashMap<(char, String), Vec<u32>>, any: Vec<u32>, /** Lo que se pinta antes y después de cada elemento. */ sides: Vec<Sheet>, /** Estilos ya calculados: por el de su padre y lo que le toca. */ pub(super) memo: std::cell::RefCell<std::collections::HashMap<(u64, u64), std::sync::Arc<super::Style>>> }
 
 impl Sheet {
     /// `rules`, ya en orden de prioridad.
@@ -442,7 +320,7 @@ impl Sheet {
     /// 1: `::before`, 2: `::after`.
     pub(super) fn beside(&self, path: &[&Element], side: usize) -> Vec<&Rule> { self.sides.get(side - 1).map(|s| s.matching(path)).unwrap_or_default() }
     fn indexed(rules: Vec<Rule>) -> Sheet {
-        let mut sheet = Sheet { rules: Vec::new(), by: Default::default(), any: Vec::new(), sides: Vec::new() };
+        let mut sheet = Sheet { rules: Vec::new(), by: Default::default(), any: Vec::new(), sides: Vec::new(), memo: Default::default() };
         for (i, rule) in rules.iter().enumerate() {
             match rule.selector.last().and_then(|part| key(part)) {
                 Some(k) => sheet.by.entry(k).or_default().push(i as u32),
@@ -463,7 +341,8 @@ impl Sheet {
         found.sort_unstable();
         found.dedup();
         let rules = found.into_iter().map(|i| &self.rules[i as usize]);
-        if !path.iter().any(|e| e.attr(super::SCOPE_HOST).is_some()) { return rules.filter(|r| r.scope.is_none() && matches(path, &r.selector)).collect(); }
+        // Lo interno va siempre al final de los atributos.
+        if !path.iter().any(|e| e.attrs.last().is_some_and(|a| a.0.starts_with('\0')) && e.attr(super::SCOPE_HOST).is_some()) { return rules.filter(|r| r.scope.is_none() && test(path, &r.code.0, &mut 2048)).collect(); }
         // El camino de cada ámbito: solo lo suyo y, en una sombra, su dueño.
         let mut ways: Vec<(Option<&str>, Vec<&Element>)> = Vec::new();
         let mut rules: Vec<&Rule> = rules.filter(|r| {
@@ -473,7 +352,7 @@ impl Sheet {
                 ways.push((scope, path.iter().enumerate().filter(|(i, e)| *i == last || e.attr(super::SCOPE) == scope || scope.is_some() && e.attr(super::SCOPE_HOST) == scope).map(|(_, e)| *e).collect()));
                 ways.len() - 1
             });
-            in_scope(path, r) && matches(&ways[k].1, &r.selector)
+            in_scope(path, r) && test(&ways[k].1, &r.code.0, &mut 2048)
         }).collect();
         // Lo que dice quien usa el elemento manda sobre lo que dice su sombra.
         let own = el.attr(super::SCOPE);
@@ -511,9 +390,8 @@ fn key(part: &str) -> Option<(char, String)> {
     best
 }
 
-pub(super) fn matches(path: &[&Element], selector: &[String]) -> bool {
-    test(path, selector, 0, &mut 2048).unwrap_or(false)
-}
+#[cfg(test)]
+fn matches(path: &[&Element], selector: &[String]) -> bool { compile(selector, 0, &mut 2048).is_some_and(|c| test(path, &c.0.0, &mut 2048)) }
 
 fn feature(query: &str, vp: Viewport) -> bool {
     let query = query.trim();
@@ -688,7 +566,7 @@ fn rules(mut rest: &str, vp: Viewport, depth: u8, out: &mut Vec<Rule>, budget: &
             let Some(selector) = tokens(part) else {
                 continue;
             };
-            let Some(specificity) = specificity(&selector, 0, &mut 2048) else {
+            let Some((code, specificity)) = compile(&selector, 0, &mut 2048) else {
                 continue;
             };
             let cost = part.len() + 64;
@@ -698,6 +576,7 @@ fn rules(mut rest: &str, vp: Viewport, depth: u8, out: &mut Vec<Rule>, budget: &
             *budget -= cost;
             out.push(Rule {
                 selector,
+                code,
                 side,
                 scope: None,
                 declarations: declarations.clone(),

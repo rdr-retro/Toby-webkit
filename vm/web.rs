@@ -536,6 +536,8 @@ pub(crate) struct Style {
     pub(crate) viewport: (f32, f32),
     /// Propiedades `--nombre` vigentes: se heredan y casi nunca cambian.
     pub(crate) vars: Vars,
+    /// Número único de cada estilo calculado: dos con el mismo son el mismo.
+    pub(crate) mark: u64,
     /// Letra de `<html>`, para las medidas en rem.
     pub(crate) root: f32,
     /// Sin `<!doctype html>`: las tablas no heredan la alineación.
@@ -568,6 +570,7 @@ impl Default for Style {
             layout: Default::default(),
             viewport: (1100., 680.),
             vars: Vars::default(),
+            mark: 0,
             root: 16.,
             quirks: false,
             color: 0xff000000,
@@ -592,7 +595,15 @@ impl Default for Style {
     }
 }
 
-type Vars = std::sync::Arc<HashMap<String, String>>;
+/// Las `--nombre` que valen en un sitio: las que pone un elemento y, detrás, las
+/// de quien las hereda. Casi ninguno pone, así que casi siempre es un préstamo.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Vars(Option<std::sync::Arc<VarStep>>);
+#[derive(Debug)]
+struct VarStep { own: HashMap<String, String>, up: Vars }
+impl Vars {
+    fn get(&self, name: &str) -> Option<&String> { let mut at = self; while let Some(s) = &at.0 { if let Some(v) = s.own.get(name) { return Some(v) } at = &s.up } None }
+}
 
 #[derive(Clone, Debug)]
 struct Rule {
@@ -601,6 +612,7 @@ struct Rule {
     /// Sombra donde vale; sin ella, en la página.
     scope: Option<std::sync::Arc<str>>,
     selector: Vec<String>,
+    code: css_selectors::Code,
     declarations: std::sync::Arc<Vec<(String, String, bool)>>,
     specificity: (u32, u32, u32),
 }
@@ -692,21 +704,10 @@ fn take_vars<'a>(style: &mut Style, decls: impl Iterator<Item = &'a (String, Str
         return;
     }
     own.sort_by_key(|v| v.2);
-    let mut all = (*style.vars).clone();
-    let names: Vec<&str> = own.iter().map(|v| v.0).collect();
-    for (name, value, _) in &own {
-        all.insert(name.to_string(), value.to_string());
-    }
+    let raw: HashMap<&str, &str> = own.iter().map(|v| (v.0, v.1)).collect();
     // Se guardan ya resueltas: quien las hereda recibe el valor de aquí.
-    let whole = all.clone();
-    for name in names {
-        let value = &whole[name];
-        if value.contains("var(") {
-            let done = resolve_with(value, &|n| if n == name { style.vars.get(n) } else { whole.get(n) }.map(String::as_str));
-            all.insert(name.to_string(), done);
-        }
-    }
-    style.vars = all.into();
+    let done = raw.iter().map(|(name, value)| (name.to_string(), if value.contains("var(") { resolve_with(value, &|n| if n == *name { style.vars.get(n).map(String::as_str) } else { raw.get(n).copied().or_else(|| style.vars.get(n).map(String::as_str)) }) } else { value.to_string() })).collect();
+    style.vars = Vars(Some(std::sync::Arc::new(VarStep { own: done, up: style.vars.clone() })));
 }
 
 /// Lo que un elemento recibe de su padre antes de mirar sus reglas.
@@ -787,11 +788,49 @@ fn beside(el: &Element, path: &[&Element], builder: &mut Builder, own: &Style, r
     let Some(text) = content_of(&resolved, el).filter(|_| !style.display_none) else { return };
     let at = path.len() - builder.boxless;
     let made = Element { handle: el.handle.clone(), tag: if side == 1 { "::before" } else { "::after" }.into(), attrs: vec![], children: vec![] };
-    builder.visuals.push(Visual::element(&made, at, &style, base, None, None));
+    builder.visuals.push(Visual::element(&made, at, &std::sync::Arc::new(style.clone()), base, None, None));
     if !text.is_empty() { builder.visuals.push(Visual::Text(at + 1, transform_text(&text, style.layout.text_transform))) }
 }
 
-fn compute_style(path: &[&Element], parent: &Style, rules: &css_selectors::Sheet, density: f32) -> Style {
+/// Estilo de un elemento. Dos con el mismo padre, la misma etiqueta y las mismas
+/// reglas tienen el mismo: solo se calcula la primera vez.
+fn compute_style(path: &[&Element], parent: &Style, rules: &css_selectors::Sheet, density: f32) -> std::sync::Arc<Style> {
+    thread_local! { static MARK: std::cell::Cell<u64> = const { std::cell::Cell::new(1) }; }
+    let el = path[path.len() - 1];
+    let matching = rules.matching(path);
+    let mut key = Twin::new();
+    key.word(parent.mark);
+    key.word(density.to_bits() as u64);
+    key.text(&el.tag);
+    for r in &matching { key.word(*r as *const Rule as u64) }
+    key.word(1);
+    let own = |key: &mut Twin, e: &Element| for (k, v) in &e.attrs { if !matches!(k.as_str(), "class" | "id" | "href" | "src" | "alt" | "title" | "name" | "value" | "for" | "role" | "tabindex" | "placeholder" | "d" | "transform") && !k.starts_with("data-") && !k.starts_with("aria-") && !k.starts_with('\0') { key.text(k); key.text(v) } };
+    own(&mut key, el);
+    // Una celda mira también lo que dice su tabla.
+    if matches!(el.tag.as_str(), "td" | "th") { if let Some(t) = path.iter().rev().find(|e| e.tag == "table") { key.word(2); own(&mut key, t) } }
+    let key = key.done();
+    if let Some(s) = rules.memo.borrow().get(&key) { return s.clone() }
+    let mut style = fresh_style(path, parent, &matching, density);
+    style.mark = MARK.get();
+    MARK.set(style.mark + 1);
+    let style = std::sync::Arc::new(style);
+    let mut memo = rules.memo.borrow_mut();
+    if memo.len() > 20_000 { memo.clear() }
+    memo.insert(key, style.clone());
+    style
+}
+/// Resumen de 128 bits, en dos mitades que no se parecen.
+struct Twin(u64, u64);
+impl Twin {
+    fn new() -> Twin { Twin(0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f) }
+    fn word(&mut self, w: u64) {
+        let mix = |a: u64, b: u64| { let m = a as u128 * b as u128; m as u64 ^ (m >> 64) as u64 };
+        (self.0, self.1) = (mix(self.0 ^ w, 0xa076_1d64_78bd_642f).wrapping_add(self.1), mix(self.1.rotate_left(23) ^ w, 0xe703_7ed1_a0b4_28db) ^ self.0);
+    }
+    fn text(&mut self, s: &str) { for c in s.as_bytes().chunks(8) { let mut b = [0; 8]; b[..c.len()].copy_from_slice(c); self.word(u64::from_le_bytes(b)) } self.word(s.len() as u64 | 1 << 63) }
+    fn done(self) -> (u64, u64) { (self.0, self.1) }
+}
+fn fresh_style(path: &[&Element], parent: &Style, matching: &[&Rule], density: f32) -> Style {
     let el = path.last().unwrap();
     let tag = el.tag.as_str();
     // Inherited properties only: color, font-size, font-weight, text-align,
@@ -840,11 +879,10 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &css_selectors::Sheet
             (style.border_style, style.border_width, style.border_widths, style.border_color) = (true, density, [density; 4], 0xff808080);
         }
     }
-    let matching = rules.matching(path);
     let inline = parse_decls(el.attr("style").unwrap_or(""));
     take_vars(&mut style, matching.iter().flat_map(|r| r.declarations.iter()).chain(&inline));
     for priority in [false, true] {
-        for rule in &matching {
+        for rule in matching {
             apply_decls(
                 &mut style,
                 &rule.declarations,
@@ -927,7 +965,7 @@ pub(crate) enum Visual {
     Box {
         depth: usize,
         tag: String,
-        style: Style,
+        style: std::sync::Arc<Style>,
         url: String,
         label: String,
         kind: String,
@@ -1128,7 +1166,7 @@ fn trace(line: &[(f32, f32)], closed: bool, half: f32, color: u32, out: &mut Sha
 }
 
 impl Visual {
-    fn element(el: &Element, depth: usize, style: &Style, base: &str, form: Option<usize>, control: Option<usize>) -> Self {
+    fn element(el: &Element, depth: usize, style: &std::sync::Arc<Style>, base: &str, form: Option<usize>, control: Option<usize>) -> Self {
         let tag = el.tag.clone();
         let attr = |k| el.attr(k).unwrap_or("");
         let url = match tag.as_str() {
@@ -1588,7 +1626,7 @@ fn render_node<'a>(
                 "li" => {
                     builder.newline();
                     builder.push("- ", &style);
-                    builder.open_blocks.push((builder.offset, style.clone()));
+                    builder.open_blocks.push((builder.offset, (*style).clone()));
                     for child in &el.children {
                         render_node(child, path, builder, &style, rules, base, density);
                     }
@@ -1606,7 +1644,7 @@ fn render_node<'a>(
                             | Display::Cell
                     );
                     if block {
-                        builder.open_blocks.push((builder.offset, style.clone()));
+                        builder.open_blocks.push((builder.offset, (*style).clone()));
                         builder.blank();
                     }
                     for child in &el.children {
@@ -3813,6 +3851,7 @@ fn put_frames(page: &mut Page, frames: Vec<live::FrameView>, density: f32) {
         let (forms, controls) = (page.sending.len(), page.controls.len());
         let Visual::Box { depth, style, .. } = &mut page.visuals[at] else { continue };
         let deep = *depth + 1;
+        let style = std::sync::Arc::make_mut(style);
         let g = &mut style.layout;
         if style.width.is_none() && g.width_pct.is_none() { style.width = Some(300. * density) }
         if style.height.is_none() && g.height_pct.is_none() { style.height = Some(150. * density) }
@@ -3832,10 +3871,10 @@ fn put_frames(page: &mut Page, frames: Vec<live::FrameView>, density: f32) {
                     // El fondo y los bordes de la página son los de la ventana, no los del marco.
                     if tag == "html" || tag == "body" { *tag = "div".into() }
                     // A dónde lleva un enlace lo decide el marco.
-                    if tag == "a" && !std::mem::take(url).is_empty() { style.layout.pointer = true }
-                    if style.layout.position == 3 { style.layout.position = 2 }
-                    let bg = &mut style.layout.bg_image;
-                    if !bg.is_empty() && !bg.starts_with("data:") { *bg = resolve_url(&f.base, bg) }
+                    if tag == "a" && !std::mem::take(url).is_empty() { std::sync::Arc::make_mut(style).layout.pointer = true }
+                    if style.layout.position == 3 { std::sync::Arc::make_mut(style).layout.position = 2 }
+                    let bg = &style.layout.bg_image;
+                    if !bg.is_empty() && !bg.starts_with("data:") { let full = resolve_url(&f.base, bg); std::sync::Arc::make_mut(style).layout.bg_image = full }
                 }
                 Visual::Choice(..) => {}
             }
@@ -3946,8 +3985,9 @@ pub(crate) fn look(ask: &Ask, top: &Element, way: &[usize], side: usize, whole: 
     let mut path = vec![top];
     for i in way { let Node::Element(e) = path.last()?.children.get(*i)? else { return None }; path.push(e) }
     lend_sheet(ask, whole, |rules| {
-        let mut style = Style { viewport: ask.viewport, quirks: ask.quirks, ..Style::default() };
+        let mut style = std::sync::Arc::new(Style { viewport: ask.viewport, quirks: ask.quirks, ..Style::default() });
         for n in 1..=path.len() { style = compute_style(&path[..n], &style, rules, 1.) }
+        let mut style = (*style).clone();
         let el = path[path.len() - 1];
         let (found, inline) = if side == 0 { (rules.matching(&path), parse_decls(el.attr("style").unwrap_or(""))) } else { (rules.beside(&path, side), vec![]) };
         if side != 0 {

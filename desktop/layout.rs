@@ -24,7 +24,7 @@ pub enum Child {
 
 pub struct ElementData {
     pub tag: String,
-    pub style: Style,
+    pub style: std::sync::Arc<Style>,
     pub url: String,
     pub label: String,
     pub kind: String,
@@ -116,7 +116,7 @@ impl Tree {
         root_style.padding = [0.0; 4];
         let mut elems = vec![ElementData {
             tag: "#document".to_owned(),
-            style: root_style,
+            style: root_style.into(),
             url: String::new(),
             label: String::new(),
             kind: String::new(),

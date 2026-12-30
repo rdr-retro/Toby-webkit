@@ -52,7 +52,8 @@ pub struct Dom {
     /// Alguien observa los cambios.
     pub watched: bool,
     pub changes: Vec<Change>,
-    ids: Option<(u64, HashMap<Rc<str>, N>)>,
+    /// Quién lleva cada `id`, esté o no en la página.
+    ids: HashMap<Rc<str>, Vec<N>>,
     /// Lienzos por su número, y cuál es de cada `<canvas>`.
     pub easels: HashMap<u32, super::canvas::Easel>,
     pub drawn: HashMap<N, u32>,
@@ -88,14 +89,17 @@ impl Dom {
     pub fn set_attr(&mut self, i: N, k: &str, v: &str) {
         let k = self.atom(k);
         let v: Rc<str> = if v.len() < 40 { self.atom(v) } else { Rc::from(v) };
+        let id = (&*k == "id").then(|| v.clone());
         self.edit(i);
         let svg = self.n(i).svg;
         let old = match self.m(i).attrs.iter_mut().find(|a| a.0 == k || svg && a.0.eq_ignore_ascii_case(&k)) { Some(a) => Some(std::mem::replace(&mut a.1, v)), None => { self.m(i).attrs.push((k.clone(), v)); None } };
+        if let Some(v) = id { if let Some(o) = &old { self.known(i, o, false) } self.known(i, &v, true) }
         if self.watched { self.changes.push(Change { kind: 0, on: i, added: vec![], gone: vec![], prev: None, next: None, name: k, old: old.map(|o| Str::new(&o)) }) }
     }
     pub fn drop_attr(&mut self, i: N, k: &str) {
         let Some(p) = self.n(i).attrs.iter().position(|a| &*a.0 == k || self.n(i).svg && a.0.eq_ignore_ascii_case(k)) else { return };
         let (name, old) = self.m(i).attrs.remove(p);
+        if &*name == "id" { self.known(i, &old, false) }
         self.edit(i);
         if self.watched { self.changes.push(Change { kind: 0, on: i, added: vec![], gone: vec![], prev: None, next: None, name, old: Some(Str::new(&old)) }) }
     }
@@ -150,19 +154,22 @@ impl Dom {
         self.all_text(i, &mut parts);
         match parts.len() { 0 => Str::latin(b""), 1 => parts.swap_remove(0), _ => { let mut s = Str::latin(b""); for p in parts { s = s.concat(&p) } s } }
     }
-    pub fn by_id(&mut self, doc: N, id: &str) -> Option<N> {
-        if !self.ids.as_ref().is_some_and(|c| c.0 == self.version) {
-            let mut m = HashMap::new();
-            let tops: Vec<N> = (0..self.nodes.len() as N).filter(|i| self.n(*i).kind == DOCUMENT).collect();
-            for top in tops { let mut at = Some(top); while let Some(i) = at { if let Some(v) = self.n(i).attrs.iter().find(|a| &*a.0 == "id").map(|a| a.1.clone()) { if top == doc { m.entry(v).or_insert(i); } } at = self.after(i, top) } }
-            self.ids = Some((self.version, m));
-        }
-        let hit = self.ids.as_ref().and_then(|c| c.1.get(id).copied());
-        // La tabla es de un solo documento; en otro se busca a mano.
-        if hit.is_some_and(|h| self.root(h) == doc) { return hit }
-        let mut at = Some(doc);
-        while let Some(i) = at { if self.attr(i, "id") == Some(id) { return Some(i) } at = self.after(i, doc) }
-        None
+    fn known(&mut self, i: N, id: &Rc<str>, yes: bool) {
+        if yes { self.ids.entry(id.clone()).or_default().push(i) } else if let Some(l) = self.ids.get_mut(id) { l.retain(|n| *n != i); if l.is_empty() { self.ids.remove(id); } }
+    }
+    /// Cuál de dos del mismo árbol va antes.
+    fn goes_before(&self, a: N, b: N) -> bool {
+        let way = |mut i: N| { let mut w = vec![i]; while let Some(u) = self.n(i).up { i = u; w.push(i) } w.reverse(); w };
+        let (x, y) = (way(a), way(b));
+        let k = x.iter().zip(&y).take_while(|(p, q)| p == q).count();
+        match (x.get(k), y.get(k)) { (None, _) => true, (_, None) => false, (Some(p), Some(q)) => { let up = x[k - 1]; self.n(up).kids.iter().find(|n| *n == p || *n == q) == Some(p) } }
+    }
+    pub fn by_id(&self, doc: N, id: &str) -> Option<N> {
+        let list = self.ids.get(id)?;
+        let mut hits = list.iter().copied().filter(|n| self.root(*n) == doc);
+        let first = hits.next()?;
+        // Si hay varios, el que va antes.
+        Some(hits.fold(first, |a, b| if self.goes_before(b, a) { b } else { a }))
     }
 
     // --- Entrada y salida -----------------------------------------------
@@ -176,7 +183,7 @@ impl Dom {
                 let svg = svg && !matches!(e.tag.as_str(), "foreignobject") || matches!(e.tag.as_str(), "svg" | "math");
                 self.m(i).svg = svg;
                 self.m(i).spent = spent && e.tag == "script";
-                for (k, v) in &e.attrs { let k = k.to_ascii_lowercase(); let k = self.atom(if svg { svg_name(&k) } else { &k }); let v: Rc<str> = Rc::from(v.as_str()); self.m(i).attrs.push((k, v)) }
+                for (k, v) in &e.attrs { let k = k.to_ascii_lowercase(); let k = self.atom(if svg { svg_name(&k) } else { &k }); let v: Rc<str> = Rc::from(v.as_str()); if &*k == "id" { self.known(i, &v, true) } self.m(i).attrs.push((k, v)) }
                 let to = if e.tag == "template" { let f = self.add(FRAGMENT, "#document-fragment", doc); self.m(i).inner = Some(f); f } else { i };
                 for c in &e.children { let k = self.load(c, doc, svg, spent); self.m(k).up = Some(to); self.m(to).kids.push(k) }
                 i
@@ -304,6 +311,7 @@ impl Dom {
         let inner = if &*name == "template" { inner.map(|f| self.copy(f, deep, doc)) } else { None };
         let m = self.m(c);
         m.attrs = attrs; m.text = text; m.svg = svg; m.inner = inner; m.spent = spent; m.typed = typed;
+        if let Some(v) = self.n(c).attrs.iter().find(|a| &*a.0 == "id").map(|a| a.1.clone()) { self.known(c, &v, true) }
         if deep { for k in kids { let k = self.copy(k, true, doc); self.m(k).up = Some(c); self.m(c).kids.push(k) } }
         c
     }
