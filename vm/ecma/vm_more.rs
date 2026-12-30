@@ -52,16 +52,15 @@ impl Vm {
     }
     fn tag_object(&mut self, code: &Rc<Code>, i: u32) -> Val {
         let at = (Rc::as_ptr(code) as usize, i);
-        if let Some(o) = self.tag_cache.get(&at) { return Obj(*o) }
+        let here = self.realm as usize;
+        if let Some(o) = self.realms[here].tags.get(&at) { return Obj(o.1) }
         let parts = code.tags[i as usize].clone();
         let raw = self.array(parts.iter().map(|p| Str(p.1.clone())).collect());
         let all = self.array(parts.into_iter().map(|p| p.0.map_or(Undef, Str)).collect());
         if let (Obj(r), Obj(a)) = (&raw, &all) {
             for i in [*r, *a] { self.o(i).fixed = true; self.o(i).frozen = true }
             self.o(*a).props.put(k::raw, raw.clone(), 0);
-            // El código vive mientras viva su función; se guarda también aquí.
-            std::mem::forget(code.clone());
-            self.tag_cache.insert(at, *a);
+            self.realms[here].tags.insert(at, (code.clone(), *a));
         }
         all
     }

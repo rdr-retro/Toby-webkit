@@ -611,8 +611,11 @@ pub fn load_with(
     let mut from = ask.from.clone();
     let mut body = ask.body.clone();
     for _hop in 0..6 {
-        let (raw, _status, final_url, mime) =
-            transfer(&current, Some(jar), body.take().as_ref(), false, true, referer(&from, &current))?;
+        let got = transfer(&current, Some(jar), body.take().as_ref(), false, true, referer(&from, &current));
+        // Lo que no se puede abrir también tiene su página: dice qué ha pasado.
+        let told = |html: String, url: String| Ok((web::render_viewport(&html, &url, 1.0, false, viewport), url, None));
+        let (raw, status, final_url, mime) = match got { Ok(g) => g, Err(e) => return told(crate::notice::unreachable(&current, &e), current) };
+        if status.starts_with(['4', '5']) && raw.iter().all(u8::is_ascii_whitespace) { return told(crate::notice::refused(&final_url, &status), final_url) }
         let html = web::decode_html(&raw, &mime);
         // Standard <meta http-equiv="refresh"> redirect (e.g. Google -> ?gbv=1).
         if let Some(target) = meta_refresh_url(&html) {

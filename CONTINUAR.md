@@ -66,6 +66,30 @@ Cada `<iframe>` es otro mundo de JavaScript (`World` en `page.rs`) dentro del hi
 
 Es aislamiento entre mundos de un mismo motor, no entre procesos.
 
+## Lienzo y medidas
+
+`vm/ecma/canvas.rs` dibuja `<canvas>` en dos dimensiones con tiny-skia, y `canvas.js` son sus clases, que se cargan al nombrarlas. Lo dibujado viaja al pintor con un nombre (`lienzo:número:versión`). Quien aloja el motor pone las letras, las imágenes y la colocación: `android::letters`, `photo` y `place`. Falta: WebGL, degradado cónico y filtros.
+
+Cuando un script pregunta dónde está algo, `lay_out` coloca su documento en ese momento, si ha cambiado. Hay un tope de 1,5 s por suceso.
+
+## Velocidad
+
+Speedometer 3.1 es la medida. El 30 de diciembre de 2026 pasó de no acabar a completarse; en un i5-1135G7, de 0,90 a unos 3,5–3,8 (Chrome y Safari andan por 20–40). Lo que más ayudó:
+
+- Tabla de `id` al día y selectores leídos una vez.
+- `compute_style` recuerda estilos; `render_node` reutiliza las cajas de lo que no cambia (`Piece`); `Dom::export` comparte las copias. La prueba `what_is_kept_draws_the_same_as_starting_over` lo compara con empezar de cero: si se toca algo de esto, tiene que seguir fallando al romperlo a propósito.
+- Las sombras con el mismo texto comparten sus reglas (`Part`).
+- `desktop/heap.rs`, reparto de memoria propio.
+- `sweep` libera marcos cerrados y nodos sueltos; solo entre sucesos.
+
+Lo siguiente: el intérprete (más de la mitad del tiempo) y colocar solo lo que cambia.
+
+## Avisos
+
+`desktop/notice.rs` hace la página que se ve cuando un sitio no se puede abrir. En el teléfono la enseña `WebActivity.showNotice`.
+
+`asteroid-apps/navegador/native/lib.rs` (la app para teléfonos Android de verdad, fuera de ASTEROID) no está puesta al día con el motor nuevo y no compila.
+
 ## Captcha de Google
 
 Se prueba en `https://www.google.com/recaptcha/api2/demo`, no con búsquedas (bloquean la conexión). La casilla se ve y arrancan sus dos marcos y su `Worker`. La cuadrícula de imágenes se ha probado con una copia local de su estructura. `TOBY_REGISTRO=faltas` apunta lo que una página busca y aquí no existe. El ratón se cuenta como ocurre (pulsar, mover, soltar), nunca inventado. Falta comprobar a mano qué pasa al marcarla: la casilla y las imágenes las resuelve la persona, nunca el programa.

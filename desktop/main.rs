@@ -49,6 +49,7 @@ mod chrome;
 mod edit;
 mod keys;
 mod marks;
+mod notice;
 mod fields;
 mod fonts;
 mod heap;

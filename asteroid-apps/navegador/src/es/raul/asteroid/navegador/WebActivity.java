@@ -48,6 +48,8 @@ public final class WebActivity extends Activity {
     private int menuColor = Color.WHITE;
     private ScrollView scroll;
     private PageView page;
+    private LinearLayout notice;
+    private TextView noticeTitle, noticeText, noticeDetail;
     private final java.util.Map<String, Bitmap> images = new java.util.HashMap<>();
     private final java.util.Set<String> loading = new java.util.HashSet<>();
     private float density;
@@ -180,6 +182,8 @@ public final class WebActivity extends Activity {
         FrameLayout document = new FrameLayout(this);
         document.setPadding(0, dp(80), 0, dp(86));
         document.addView(page, new FrameLayout.LayoutParams(-1, -2));
+        buildNotice();
+        document.addView(notice, new FrameLayout.LayoutParams(-1, -2));
         scroll.addView(document, new ScrollView.LayoutParams(-1, -2));
         content.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
         control = new ImageButton(this);
@@ -256,6 +260,78 @@ public final class WebActivity extends Activity {
             tabs.add(new Bundle());
             open(getIntent());
         }
+    }
+
+    /** Lo que se ve cuando una página no se puede abrir. */
+    private void buildNotice() {
+        notice = new LinearLayout(this);
+        notice.setOrientation(LinearLayout.VERTICAL);
+        notice.setPadding(dp(28), dp(40), dp(28), dp(24));
+        notice.setVisibility(View.GONE);
+        noticeTitle = noticeLine(24, 0xff173d79, 0);
+        noticeTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        noticeText = noticeLine(16, 0xff233750, 12);
+        TextView again = new TextView(this);
+        again.setText("Reintentar");
+        again.setGravity(Gravity.CENTER);
+        again.setTextSize(16);
+        again.setTypeface(Typeface.DEFAULT_BOLD);
+        again.setTextColor(Color.WHITE);
+        GradientDrawable blue = new GradientDrawable();
+        blue.setCornerRadius(dp(26));
+        blue.setColor(0xff1762df);
+        again.setBackground(blue);
+        again.setFocusable(true);
+        again.setOnClickListener(v -> load());
+        LinearLayout.LayoutParams place = new LinearLayout.LayoutParams(-1, dp(52));
+        place.topMargin = dp(24);
+        notice.addView(again, place);
+        noticeDetail = noticeLine(13, 0xff6b7c93, 24);
+    }
+
+    private TextView noticeLine(int size, int color, int above) {
+        TextView line = new TextView(this);
+        line.setTextSize(size);
+        line.setTextColor(color);
+        LinearLayout.LayoutParams place = new LinearLayout.LayoutParams(-1, -2);
+        place.topMargin = dp(above);
+        notice.addView(line, place);
+        return line;
+    }
+
+    /** Título y explicación, según lo que haya fallado. */
+    static String[] reason(String error, String host) {
+        String e = error == null ? "" : error;
+        if (e.contains("UnknownHost") || e.contains("resolve ") || e.contains("lookup address") || e.contains("(6)"))
+            return new String[] {"No se encuentra este sitio", "No existe ningún sitio en «" + host
+                + "», o no hay conexión a Internet. Comprueba que la dirección está bien escrita."};
+        if (e.contains("Timeout") || e.contains("timed out") || e.contains("(28)"))
+            return new String[] {"El sitio tarda demasiado", "«" + host + "» no ha contestado a tiempo. Prueba dentro de un rato."};
+        if (e.contains("SSL") || e.contains("Certif") || e.contains("(35)") || e.contains("(60)"))
+            return new String[] {"La conexión no es segura", "No se ha podido comprobar que «" + host
+                + "» sea quien dice ser. Comprueba la fecha y la hora del teléfono."};
+        if (e.contains("HTTP 404") || e.contains("HTTP 410"))
+            return new String[] {"Esta página no existe", "«" + host + "» funciona, pero no tiene nada en esta dirección."};
+        if (e.contains("HTTP 5"))
+            return new String[] {"El sitio tiene un problema", "El fallo es de «" + host + "». Prueba dentro de un rato."};
+        if (e.contains("HTTP "))
+            return new String[] {"No se puede abrir esta página", "«" + host + "» no deja verla."};
+        if (e.contains("onnect") || e.contains("(7)") || e.contains("Socket"))
+            return new String[] {"No se puede conectar", "«" + host + "» no acepta la conexión. Puede estar apagado; prueba dentro de un rato."};
+        return new String[] {"No se puede abrir esta página", "No se ha podido cargar «" + host + "». Vuelve a intentarlo."};
+    }
+
+    private void showNotice(String url, String error) {
+        String host = android.net.Uri.parse(url).getHost();
+        String[] said = reason(error, host == null ? url : host);
+        noticeTitle.setText(said[0]);
+        noticeText.setText(said[1]);
+        noticeDetail.setText(error == null ? url : url + "\n" + error);
+        currentTitle = said[0];
+        updateNavigation();
+        page.setVisibility(View.GONE);
+        notice.setVisibility(View.VISIBLE);
+        scroll.scrollTo(0, 0);
     }
 
     private void rememberTab() {
@@ -591,13 +667,18 @@ public final class WebActivity extends Activity {
         pageColor = Color.WHITE;
         scroll.setBackgroundColor(pageColor);
         updateSystemBars();
+        notice.setVisibility(View.GONE);
         page.setVisibility(View.INVISIBLE);
         int width = (int) (getResources().getDisplayMetrics().widthPixels / density);
         int height = (int) (getResources().getDisplayMetrics().heightPixels / density);
         pending = worker.submit(() -> {
             try {
                 JSONObject result = new JSONObject(Engine.load(url, width, height));
-                if (result.has("error")) throw new JSONException(result.getString("error"));
+                if (result.has("error")) {
+                    String error = result.getString("error");
+                    runOnUiThread(() -> { if (generation == request) showNotice(url, error); });
+                    return;
+                }
                 String actual = result.getString("url");
                 if (actual.length() > 8192) throw new JSONException("Dirección demasiado larga");
                 int bg = result.getInt("background");
@@ -619,9 +700,7 @@ public final class WebActivity extends Activity {
             } catch (Exception | LinkageError e) {
                 runOnUiThread(() -> {
                     if (generation != request) return;
-                    Toast.makeText(WebActivity.this,
-                        "No se pudo abrir la página: " + e.getMessage(),
-                        Toast.LENGTH_LONG).show();
+                    showNotice(url, e.getMessage());
                 });
             }
         });

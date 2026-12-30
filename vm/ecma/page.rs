@@ -1088,7 +1088,7 @@ fn sweep(vm: &mut Vm) {
     let (alive, back) = (alive.into_inner(), back.into_inner());
     for r in ended.into_iter().filter(|r| !back.contains(r)) {
         let global = vm.realms[0].global;
-        vm.realms[r as usize] = super::vm::Realm { global, lex: Default::default(), protos: vm.realms[0].protos.clone(), walk_next: Undef, array_iter: Undef, eval: vm.realms[0].eval, helpers: Undef };
+        vm.realms[r as usize] = super::vm::Realm { global, lex: Default::default(), protos: vm.realms[0].protos.clone(), walk_next: Undef, array_iter: Undef, eval: vm.realms[0].eval, helpers: Undef, tags: Default::default() };
         let d = data(vm);
         (d.protos[r as usize], d.bases[r as usize]) = (HashMap::new(), [None; 12]);
         d.watching.remove(&r);
@@ -1102,7 +1102,7 @@ fn sweep(vm: &mut Vm) {
     for n in &gone { p.scrolls.remove(n); p.ordered.remove(n); p.frames.remove(n); }
     let gone: HashSet<N> = gone.into_iter().collect();
     crate::web::forget(|h| dom::from_handle(h).is_some_and(|n| gone.contains(&n)));
-    if std::env::var_os("TOBY_REGISTRO").is_some() { let left = page(vm).worlds.iter().filter(|w| w.doc != none).count(); eprintln!("  [limpieza] {} nodos fuera, {} dentro, {left} mundos, {} objetos", gone.len(), dom(vm).used(), vm.heap.count) }
+    if std::env::var_os("TOBY_REGISTRO").is_some() { let left = page(vm).worlds.iter().filter(|w| w.doc != none).count(); for w in page(vm).worlds.iter().filter(|w| w.dead && w.doc != none) { eprintln!("  [limpieza] sigue vivo: {}", w.url) } eprintln!("  [limpieza] {} nodos fuera, {} dentro, {left} mundos, {} objetos", gone.len(), dom(vm).used(), vm.heap.count) }
 }
 
 // --- De fuera -------------------------------------------------------------

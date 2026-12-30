@@ -44,7 +44,7 @@ pub fn realm(vm: &mut Vm) -> u16 {
     for i in 0..12 { vm.o(protos[p::Typed0 + i]).proto = Some(protos[p::Typed]) }
     for i in [p::GenFunction, p::AsyncFunction, p::AsyncGenFunction] { vm.o(protos[i]).proto = Some(protos[p::Function]) }
     let global = plain(vm, Some(op), Class::Plain);
-    let new = Realm { global, lex: Default::default(), protos, walk_next: Undef, array_iter: Undef, eval: 0, helpers: Undef };
+    let new = Realm { global, lex: Default::default(), protos, walk_next: Undef, array_iter: Undef, eval: 0, helpers: Undef, tags: Default::default() };
     if place.is_some() { vm.realms[r as usize] = new } else { vm.realms.push(new) }
     let old = std::mem::replace(&mut vm.realm, r);
     vm.nest += 1;
