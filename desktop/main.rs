@@ -52,35 +52,27 @@ mod fonts;
 mod flow;
 mod layout;
 mod paint;
+mod view;
 mod window;
 mod woff;
 
 use chrome::MenuAction;
-use fields::{field_at, FieldRect, Fields, Outcome};
+use fields::{Fields, Outcome};
 use fonts::FontBook;
 use layout::{compute_layout, paint_page, Fragment, LinkRect, Tree};
 use paint::Canvas;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
-use tiny_skia::Pixmap;
+use view::{page_room, After, Out, View};
 use window::{CursorShape, Event, Key, Window};
 
 const DEFAULT_URL: &str = "https://www.google.com/";
 const MAX_HISTORY: usize = 15;
 const WHEEL_STEP: f32 = 60.0;
-
-/// Lo que hace el navegador tras un suceso si la página no lo impide.
-#[derive(Debug, Clone)]
-enum After {
-    Nothing,
-    Follow(String),
-    Press(usize, Option<(f32, f32, f32, f32)>),
-    Send(web::forms::Request),
-}
 
 type Load = (u64, android::Ask, (f32, f32));
 
@@ -94,11 +86,6 @@ enum WorkerMsg {
         page_id: u64,
         result: Result<android::Loaded, String>,
     },
-}
-
-struct PageView {
-    page_title: String,
-    tree: Tree,
 }
 
 #[derive(Clone)]
@@ -122,78 +109,23 @@ impl TabState {
     }
 }
 
-type NewFace = (u64, web::FontFace, Option<Vec<u8>>);
-
 struct Browser {
-    jar: PathBuf,
-    fonts: FontBook,
-    /// Fuentes de la página: las pedidas, y por dónde llegan.
-    faces: Vec<web::FontFace>,
-    asked_faces: Vec<web::FontFace>,
-    face_line: (mpsc::Sender<NewFace>, mpsc::Receiver<NewFace>),
+    /// La página: todo lo que se ve y se toca dentro de la ventana.
+    v: View,
     history: Vec<String>,
     /// Qué página puso cada paso: varios pueden ser de la misma.
     docs: Vec<u64>,
     hist_index: usize,
-    current_url: String,
-    page_bg: Option<u32>,
-    page_id: u64,
     latest_id: Arc<AtomicU64>,
-    view: Option<PageView>,
-    images: HashMap<String, image::RgbaImage>,
-    image_dims: HashMap<String, (u32, u32)>,
-    pending_images: HashSet<String>,
-    pixmap_cache: HashMap<String, Pixmap>,
-    frags: Vec<Fragment>,
-    root: usize,
-    links: Vec<LinkRect>,
-    fields: Fields,
-    /// Página a la que pertenece lo escrito.
-    fields_page: u64,
-    seen: Vec<FieldRect>,
-    /// Qué elemento hay en cada sitio y qué zonas se desplazan por dentro.
-    hits: Vec<((f32, f32, f32, f32), usize)>,
-    scrollers: Vec<layout::Scroller>,
-    /// Scripts de la página abierta, que siguen atendiendo.
-    open: Option<web::OpenPage>,
-    /// Lo que se hará cuando la página conteste a un suceso.
-    waiting: Option<(u64, Instant, After)>,
-    sent: u64,
-    told: Option<usize>,
-    /// Medida que conoce la página, y desde cuándo la ventana tiene la suya.
-    told_size: (u32, u32),
-    size_since: (Instant, (u32, u32)),
-    /// Lo último que sabe la página de sus medidas, el desplazamiento y el ratón.
-    told_boxes: Vec<(String, [f32; 4])>,
-    told_scroll: f32,
-    told_mouse: (f32, f32),
-    /// Elemento donde se ha apretado el botón, si la página ya lo sabe.
-    held: Option<String>,
-    held_at: (f32, f32),
-    new_images: Vec<(String, u32, u32)>,
-    /// Elemento que la página quiere que se vea, en cuanto esté colocado.
-    reveal: Option<String>,
-    /// Última vez que la persona ha tocado la página.
-    touched: Option<Instant>,
-    content_height: f32,
-    scroll_y: f32,
-    loading: bool,
     loading_since: Instant,
-    error: Option<String>,
-    layout_dirty: bool,
-    /// Hay que volver a pintar la página.
-    paint_dirty: bool,
     /// Solo ha cambiado la barra o el menú: la página ya pintada vale.
     chrome_dirty: bool,
     page_layer: Option<Canvas>,
     win_size: (u32, u32),
     req_tx: mpsc::Sender<Load>,
-    img_tx: mpsc::Sender<android::ImageLoaded>,
     menu: chrome::MenuUi,
-    mouse: (f32, f32),
     tabs: Vec<TabState>,
     current_tab: usize,
-    restore_scroll: Option<f32>,
     addr: chrome::AddressUi,
     marks: marks::Marks,
     mouse_down: bool,
@@ -260,7 +192,45 @@ fn spawn_worker(
     req_tx
 }
 
+impl std::ops::Deref for Browser { type Target = View; fn deref(&self) -> &View { &self.v } }
+impl std::ops::DerefMut for Browser { fn deref_mut(&mut self) -> &mut View { &mut self.v } }
+
 impl Browser {
+    /// La vista sabe cuánto sitio tiene y si hay algo encima.
+    fn sync(&mut self) {
+        self.v.size = self.page_size();
+        self.v.covered = self.menu.is_active();
+        self.v.away = self.addr.focused;
+    }
+    /// Hace lo que la vista ha pedido.
+    fn attend(&mut self, win: Option<&Window>) {
+        for o in std::mem::take(&mut self.v.out) {
+            match o {
+                // Con otra página en camino, lo que pidiera esta ya no cuenta.
+                Out::Go(ask) => return self.open(ask, true, win),
+                Out::Moved(url, step) => self.renamed(url, step),
+                Out::Back(n) => { let to = self.hist_index as i64 + n as i64; if n != 0 && to >= 0 { self.go_to(to as usize, win) } }
+                Out::Copy(s) => if let Some(w) = win { w.set_clipboard(&s) },
+                Out::Title => self.update_title(win),
+            }
+        }
+    }
+    fn handle_open(&mut self, win: Option<&Window>) { self.sync(); self.v.handle_open(); self.attend(win) }
+    fn click(&mut self, x: f32, y: f32, pressed: Option<usize>, win: Option<&Window>) { self.sync(); self.v.click(x, y, pressed); self.attend(win) }
+    fn settle(&mut self, outcome: Outcome, win: Option<&Window>) { self.v.settle(outcome); self.attend(win) }
+    fn tell(&mut self, act: web::live::Act, after: After, win: Option<&Window>) { self.v.tell(act, after); self.attend(win) }
+    fn chosen(&mut self, i: usize, win: Option<&Window>) { self.v.chosen(i); self.attend(win) }
+    fn field_key(&mut self, key: Key, ctrl: bool, alt: bool, shift: bool, win: Option<&Window>) -> bool {
+        self.sync();
+        let mut clip = |text: Option<String>| match (text, win) {
+            (Some(s), Some(w)) => { w.set_clipboard(&s); None }
+            (None, Some(w)) => w.get_clipboard(),
+            _ => None,
+        };
+        let used = self.v.field_key(key, ctrl, alt, shift, &mut clip);
+        self.attend(win);
+        used
+    }
     fn new(
         jar: PathBuf,
         fonts: FontBook,
@@ -269,73 +239,28 @@ impl Browser {
         img_tx: mpsc::Sender<android::ImageLoaded>,
         size: (u32, u32),
     ) -> Self {
+        let mut v = View::new(jar, fonts, img_tx, size);
+        (v.top, v.low) = (chrome::TOP_PAD, chrome::BOTTOM_PAD);
         Self {
-            jar,
-            fonts,
-            faces: Vec::new(),
-            asked_faces: Vec::new(),
-            face_line: mpsc::channel(),
+            v,
             history: Vec::new(),
             docs: Vec::new(),
             hist_index: 0,
-            current_url: String::new(),
-            page_bg: None,
-            page_id: 0,
             latest_id,
-            view: None,
-            images: HashMap::new(),
-            image_dims: HashMap::new(),
-            pending_images: HashSet::new(),
-            pixmap_cache: HashMap::new(),
-            frags: Vec::new(),
-            root: 0,
-            links: Vec::new(),
-            fields: Fields::default(),
-            fields_page: 0,
-            seen: Vec::new(),
-            hits: Vec::new(),
-            scrollers: Vec::new(),
-            open: None,
-            waiting: None,
-            sent: 0,
-            told: None,
-            told_size: size,
-            size_since: (Instant::now(), size),
-            told_boxes: Vec::new(),
-            told_scroll: 0.0,
-            told_mouse: (-100.0, -100.0),
-            held: None,
-            held_at: (0.0, 0.0),
-            new_images: Vec::new(),
-            reveal: None,
-            touched: None,
-            content_height: 0.0,
-            scroll_y: 0.0,
-            loading: false,
             loading_since: Instant::now(),
-            error: None,
-            layout_dirty: true,
-            paint_dirty: true,
             chrome_dirty: true,
             page_layer: None,
             win_size: size,
             req_tx,
-            img_tx,
             menu: chrome::MenuUi::new(),
-            mouse: (-100.0, -100.0),
             tabs: vec![TabState::fresh()],
             current_tab: 0,
-            restore_scroll: None,
             addr: chrome::AddressUi::new(),
             marks: marks::Marks::default(),
             mouse_down: false,
             maximized: false,
             quit_requested: false,
         }
-    }
-
-    fn max_scroll(&self) -> f32 {
-        (self.content_height - self.win_size.1 as f32).max(0.0)
     }
 
     fn live_title(&self) -> String {
@@ -352,10 +277,10 @@ impl Browser {
         }
         let title = self.live_title();
         if let Some(t) = self.tabs.get_mut(self.current_tab) {
-            t.url = self.current_url.clone();
+            t.url = self.v.current_url.clone();
             t.history = self.history.clone();
             t.hist_index = self.hist_index;
-            t.scroll_y = self.scroll_y;
+            t.scroll_y = self.v.scroll_y;
             t.title = title;
         }
     }
@@ -506,7 +431,8 @@ impl Browser {
                     self.chrome_dirty = true;
                 }
                 let list = self.fields.popup.as_ref().map(|p| p.control);
-                if self.fields.popup_click(self.win_size, x, y) {
+                let size = self.win_size;
+                if self.fields.popup_click(size, x, y) {
                     self.fields.pressed = None;
                     if let Some(i) = list { self.chosen(i, win) }
                     return;
@@ -531,7 +457,8 @@ impl Browser {
             MenuAction::Reload => self.reload(win),
             MenuAction::Star => {
                 if self.bar().star.is_some() {
-                    self.marks.toggle(&self.current_url, &self.live_title());
+                    let title = self.live_title();
+                    self.marks.toggle(&self.v.current_url, &title);
                 }
             }
             MenuAction::OpenMark(i) => {
@@ -576,102 +503,6 @@ impl Browser {
         }
     }
 
-    fn scroll_by(&mut self, delta: f32) {
-        let next = (self.scroll_y + delta).clamp(0.0, self.max_scroll());
-        if (next - self.scroll_y).abs() > 0.01 {
-            self.scroll_y = next;
-            self.paint_dirty = true;
-        }
-    }
-
-    /// Control bajo el ratón; mientras carga otra página ya no valen.
-    fn live_field(&self, x: f32, y: f32) -> Option<&FieldRect> {
-        if self.fields_page != self.page_id { return None }
-        let top = self.hit(x, y)?;
-        let owner = self.view.as_ref()?.tree.elems.get(top)?.control;
-        field_at(&self.seen, x, y).filter(|r| r.control < self.fields.controls.len() && owner == Some(r.control))
-    }
-
-    /// Elemento que se ve en ese sitio.
-    fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        if self.fields_page != self.page_id { return None }
-        self.hits.iter().rev().find(|(r, _)| x >= r.0 && x <= r.2 && y >= r.1 && y <= r.3).map(|h| h.1)
-    }
-
-    fn handle_of(&self, n: usize) -> Option<String> {
-        self.view.as_ref()?.tree.elems.get(n).map(|e| e.handle.clone()).filter(|h| !h.is_empty())
-    }
-
-    fn click(&mut self, x: f32, y: f32, pressed: Option<usize>, win: Option<&Window>) {
-        let Some(n) = self.hit(x, y) else { return };
-        let Some(link) = self.view.as_ref().map(|v| v.tree.elems[n].link.clone()) else { return };
-        let field = self.live_field(x, y).filter(|r| pressed == Some(r.control)).map(|r| (r.control, r.elem.map(|_| r.area)));
-        let after = match field {
-            Some((i, area)) => After::Press(i, area.or_else(|| self.seen.iter().find(|r| r.control == i && r.elem.is_some()).map(|r| r.area))),
-            None if !link.is_empty() => After::Follow(link),
-            None => After::Nothing,
-        };
-        let Some(target) = self.handle_of(n).filter(|_| self.open.is_some()) else { return self.finish(after, win) };
-        let mut form = None;
-        if let After::Press(i, _) = &after {
-            let c = self.fields.controls[*i].clone();
-            if c.disabled { return }
-            // Una lista la abre la ventana; casillas y opciones las cambia la página.
-            if c.tag == "select" { self.finish(after.clone(), win) }
-            if c.submits() { form = c.form.and_then(|f| self.fields.form_handle(f)) }
-        }
-        let after = match after {
-            After::Press(i, _) if !self.fields.controls[i].submits() && self.fields.controls[i].kind != "reset" => After::Nothing,
-            a => a,
-        };
-        // Un clic empieza y acaba en el mismo sitio, aunque la página haya cambiado
-        // el elemento mientras tanto.
-        let far = (x - self.held_at.0).hypot(y - self.held_at.1) > 5.0;
-        let held = match self.held.take() { Some(h) if h != target && far => { self.held = Some(h); return } h => h.is_some() };
-        self.tell(web::live::Act::Click { target, at: (x, y - chrome::TOP_PAD), form, held }, after, win);
-    }
-
-    /// Cuenta un suceso a la página y deja pendiente lo de después.
-    fn tell(&mut self, act: web::live::Act, after: After, win: Option<&Window>) {
-        if !matches!(act, web::live::Act::Resize(_)) { self.touched = Some(Instant::now()) }
-        match self.open.as_mut().and_then(|o| o.send(act)) {
-            Some(n) => {
-                self.sent = n;
-                if !matches!(after, After::Nothing) { self.waiting = Some((n, Instant::now(), after)) }
-            }
-            None => self.finish(after, win),
-        }
-    }
-
-    fn finish(&mut self, after: After, win: Option<&Window>) {
-        match after {
-            After::Nothing => {}
-            After::Follow(link) => {
-                if let Some(id) = self.inside(&link) {
-                    if let Some(y) = self.view.as_ref().and_then(|v| layout::top_of(&v.tree, &self.frags, self.root, &id)) {
-                        self.scroll_y = y.clamp(0.0, self.max_scroll());
-                        self.paint_dirty = true;
-                    }
-                } else if !link.starts_with("javascript:") {
-                    self.follow(&link, win);
-                }
-            }
-            After::Press(i, area) => {
-                let base = self.current_url.clone();
-                let done = self.fields.activate(i, area, &base);
-                self.settle(done, win);
-            }
-            After::Send(r) => self.settle(Outcome::Send(r), win),
-        }
-    }
-
-    /// Sitio de esta misma página al que lleva un enlace con `#`.
-    fn inside(&self, link: &str) -> Option<String> {
-        let (page, id) = link.split_once('#')?;
-        let here = self.current_url.split('#').next().unwrap_or("");
-        (page.is_empty() || page == here).then(|| String::from_utf8_lossy(&android::percent_decode(id)).into_owned())
-    }
-
     /// Sitio de la página: al lado del menú lateral si está abierto.
     fn page_size(&self) -> (u32, u32) {
         let (w, h) = self.win_size;
@@ -679,72 +510,6 @@ impl Browser {
         (w.saturating_sub(menu).max(1), h)
     }
 
-    /// Cuando la medida se queda quieta, la página aplica sus reglas de ancho.
-    fn tell_size(&mut self) {
-        let now = self.page_size();
-        if self.size_since.1 != now {
-            self.size_since = (Instant::now(), now);
-            self.layout_dirty = true;
-        }
-        if now != self.told_size && self.size_since.0.elapsed() >= Duration::from_millis(80) && self.open.is_some() {
-            self.told_size = now;
-            self.tell(web::live::Act::Resize(page_room(now)), After::Nothing, None);
-        }
-    }
-
-    /// Lo que la página conviene que sepa, sin esperar respuesta.
-    fn whisper(&mut self, act: web::live::Act) {
-        if let Some(o) = self.open.as_mut() { let _ = o.send(act); }
-    }
-    fn tell_rest(&mut self) {
-        if self.open.is_none() || self.loading { return }
-        if (self.scroll_y - self.told_scroll).abs() > 0.5 {
-            self.told_scroll = self.scroll_y;
-            self.whisper(web::live::Act::Scroll(self.scroll_y));
-        }
-        if self.mouse != self.told_mouse && !self.menu.is_active() {
-            self.told_mouse = self.mouse;
-            let (x, y) = self.mouse;
-            if let Some(target) = self.hit(x, y).and_then(|n| self.handle_of(n)) { self.whisper(web::live::Act::Hover { target, at: (x, y - chrome::TOP_PAD), down: self.held.is_some() }) }
-        }
-        if !self.new_images.is_empty() {
-            let list = std::mem::take(&mut self.new_images);
-            self.whisper(web::live::Act::Images(list));
-        }
-    }
-    /// Con la página recién colocada, le dice dónde está cada cosa.
-    fn tell_boxes(&mut self) {
-        let Some(view) = self.view.as_ref().filter(|_| self.fields_page == self.page_id) else { return };
-        if self.open.is_none() && self.reveal.is_none() { return }
-        let list = layout::boxes(&view.tree, &self.frags, self.root);
-        if let Some(y) = self.reveal.take().and_then(|h| list.iter().find(|b| b.0 == h).map(|b| b.1[1])) { self.restore_scroll = Some(y.max(0.0)) }
-        if self.open.is_some() && list != self.told_boxes {
-            self.told_boxes = list.clone();
-            self.whisper(web::live::Act::Layout(list));
-        }
-    }
-    /// Cumple lo que pide la página, si le toca pedirlo.
-    fn grant(&mut self, wish: web::live::Wish, win: Option<&Window>) {
-        use web::live::Wish;
-        match wish {
-            Wish::ScrollTo(y) => { self.restore_scroll = Some(y.max(0.0)); self.paint_dirty = true }
-            Wish::Reveal(h) => { self.reveal = Some(h); self.layout_dirty = true }
-            Wish::Focus(h) if !self.addr.focused => {
-                let at = h.and_then(|h| self.fields.controls.iter().position(|c| c.handle == h));
-                match at { Some(i) => self.fields.focus_on(i), None => { self.fields.blur(); } }
-                self.told = self.fields.focus.as_ref().map(|f| f.control);
-                self.paint_dirty = true;
-            }
-            // Solo se copia por algo que ha hecho la persona, no porque la página quiera.
-            Wish::Copy(s) if self.touched.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) => if let Some(w) = win { w.set_clipboard(&s) },
-            Wish::Back(n) => {
-                let to = self.hist_index as i64 + n as i64;
-                if n != 0 && to >= 0 { self.go_to(to as usize, win) }
-            }
-            Wish::Moved(url, step) => self.renamed(url, step),
-            Wish::Focus(_) | Wish::Copy(_) => {}
-        }
-    }
     /// La página cambia su dirección sin cargar otra: solo dentro de su sitio.
     fn renamed(&mut self, url: String, step: web::live::Step) {
         use web::live::Step;
@@ -780,160 +545,6 @@ impl Browser {
             self.sync_address_loaded(&url);
             self.chrome_dirty = true;
         } else { self.navigate(&url, false, win) }
-    }
-
-    /// Lo que ha cambiado en la página desde la última vez.
-    fn handle_open(&mut self, win: Option<&Window>) {
-        self.take_faces();
-        self.tell_size();
-        self.tell_rest();
-        if let Some(wishes) = self.open.as_mut().and_then(|o| o.early.take()) {
-            for w in wishes { self.grant(w, win) }
-        }
-        while let Some(u) = self.open.as_ref().and_then(|o| o.updates.try_recv().ok()) {
-            let ready = u.seq >= self.sent;
-            if let Some(page) = &u.page { self.refresh(page, ready) }
-            let here = self.page_id;
-            for w in u.wishes { self.grant(w, win) }
-            if self.page_id != here { return }
-            if let Some(url) = u.effects.navigation {
-                self.waiting = None;
-                let url = web::resolve_url(&self.current_url, &url);
-                if self.inside(&url).is_none() || !url.contains('#') { self.follow(&url, win); return }
-            }
-            if let Some(h) = u.effects.submit {
-                let base = self.current_url.clone();
-                if let Some(f) = self.fields.form_at(&h) {
-                    self.waiting = None;
-                    let out = self.fields.submit(Some(f), None, &base);
-                    self.settle(out, win);
-                    return;
-                }
-            }
-            if let (Some(ok), Some((n, _, after))) = (u.allowed, self.waiting.clone()) {
-                if u.seq >= n {
-                    self.waiting = None;
-                    if ok { self.finish(after, win) }
-                }
-            }
-            if u.page.is_some() { self.update_title(win) }
-        }
-        // Una página que no contesta no puede dejar muerto un enlace.
-        if let Some((_, since, after)) = self.waiting.clone() {
-            if since.elapsed() > Duration::from_secs(3) {
-                self.waiting = None;
-                self.finish(after, win);
-            }
-        }
-    }
-
-    /// Cambia la página abierta por su versión nueva sin perder el sitio.
-    fn refresh(&mut self, page: &web::Page, ready: bool) {
-        let url = self.current_url.clone();
-        let scrolls: HashMap<String, f32> = self.view.iter().flat_map(|v| v.tree.elems.iter().filter(|e| e.scroll > 0.0).map(|e| (e.handle.clone(), e.scroll))).collect();
-        if ready { self.fields.untouch() }
-        self.apply_page(page, &url);
-        if let Some(v) = &mut self.view {
-            for e in &mut v.tree.elems {
-                if let Some(s) = scrolls.get(&e.handle) { e.scroll = *s }
-            }
-        }
-    }
-
-    /// Enlace pulsado en la página: la siguiente sabe de dónde se viene.
-    fn follow(&mut self, href: &str, win: Option<&Window>) {
-        let ask = android::Ask { url: href.to_owned(), body: None, from: self.current_url.clone() };
-        self.open(ask, true, win);
-    }
-
-    fn settle(&mut self, outcome: Outcome, win: Option<&Window>) {
-        self.paint_dirty = true;
-        if let Outcome::Send(r) = outcome {
-            let ask = android::Ask { url: r.url, body: r.body, from: self.current_url.clone() };
-            self.open(ask, true, win);
-        }
-    }
-
-    /// Tecla para el campo donde se está escribiendo. `false`: no era suya.
-    fn field_key(&mut self, key: Key, ctrl: bool, alt: bool, shift: bool, win: Option<&Window>) -> bool {
-        if self.menu.is_active() || self.fields_page != self.page_id { return false }
-        let Some(view) = &self.view else { return false };
-        let mut clip = |text: Option<String>| match (text, win) {
-            (Some(s), Some(w)) => { w.set_clipboard(&s); None }
-            (None, Some(w)) => w.get_clipboard(),
-            _ => None,
-        };
-        let base = self.current_url.clone();
-        let before = self.fields.focus.as_ref().map(|f| (f.control, f.edit.text.clone()));
-        let out = self.fields.key(key, ctrl, alt, shift, &view.tree, &self.fonts, &self.seen, &base, &mut clip);
-        if out == Outcome::Ignored { return false }
-        let at = before.as_ref().map(|b| b.0);
-        let target = at.and_then(|i| self.fields.controls.get(i)).map(|c| c.handle.clone()).filter(|h| !h.is_empty() && self.open.is_some());
-        match (out, target, before) {
-            // Intro: la página decide antes si se envía.
-            (Outcome::Send(r), Some(target), Some((i, _))) => {
-                let c = &self.fields.controls[i];
-                let form = c.form.and_then(|f| self.fields.form_handle(f));
-                let button = c.form.and_then(|f| web::forms::default_button(&self.fields.controls, f)).map(|b| self.fields.controls[b].handle.clone());
-                let act = if c.writable() { web::live::Act::Enter { target, button, form } } else { web::live::Act::Click { target, at: (0.0, 0.0), form, held: false } };
-                self.tell(act, After::Send(r), win);
-            }
-            (Outcome::Done, Some(target), Some((i, old))) => {
-                let c = &self.fields.controls[i];
-                if c.writable() {
-                    if c.value != old { let act = web::live::Act::Type { target, key: key_name(key, shift), value: c.value.clone() }; self.tell(act, After::Nothing, win) }
-                    else if key == Key::Return { self.tell(web::live::Act::Enter { target, button: None, form: None }, After::Nothing, win) }
-                } else if matches!(key, Key::Space | Key::Return) && !c.submits() && c.tag != "select" {
-                    // La casilla la cambia la página; aquí ya se ve cambiada.
-                    self.tell(web::live::Act::Click { target, at: (0.0, 0.0), form: None, held: false }, After::Nothing, win);
-                } else if c.tag == "select" { self.chosen(i, win) }
-            }
-            (out, _, _) => self.settle(out, win),
-        }
-        self.paint_dirty = true;
-        self.tell_focus();
-        if key == Key::Tab { self.reveal() }
-        true
-    }
-
-    fn chosen(&mut self, i: usize, win: Option<&Window>) {
-        let c = &self.fields.controls[i];
-        if let Some(at) = c.choices.iter().position(|o| o.2) {
-            let act = web::live::Act::Choose { target: c.handle.clone(), at };
-            self.tell(act, After::Nothing, win);
-        }
-    }
-
-    /// Avisa a la página de en qué campo se está.
-    fn tell_focus(&mut self) {
-        let now = self.fields.focus.as_ref().map(|f| f.control);
-        if now == self.told || self.open.is_none() { return }
-        self.told = now;
-        let act = match now.and_then(|i| self.fields.controls.get(i)) { Some(c) => web::live::Act::Focus(c.handle.clone()), None => web::live::Act::Blur };
-        self.tell(act, After::Nothing, None);
-    }
-
-    /// Rueda sobre una zona que se desplaza por dentro, si le queda recorrido.
-    fn scroll_inside(&mut self, x: f32, y: f32, by: f32) -> bool {
-        let Some(view) = &mut self.view else { return false };
-        for z in self.scrollers.iter().rev().filter(|z| x >= z.area.0 && x <= z.area.2 && y >= z.area.1 && y <= z.area.3) {
-            let Some(e) = view.tree.elems.get_mut(z.elem) else { continue };
-            let to = (e.scroll + by).clamp(0.0, z.most);
-            if (to - e.scroll).abs() > 0.5 {
-                e.scroll = to;
-                self.paint_dirty = true;
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Mueve la página para que se vea el campo elegido.
-    fn reveal(&mut self) {
-        let Some(i) = self.fields.focus.as_ref().map(|f| f.control) else { return };
-        let Some(r) = self.seen.iter().find(|r| r.control == i && r.elem.is_some()).map(|r| r.area) else { return };
-        let (top, bottom) = (chrome::TOP_PAD + 10.0, self.win_size.1 as f32 - 20.0);
-        if r.1 < top { self.scroll_by(r.1 - top) } else if r.3 > bottom { self.scroll_by(r.3 - bottom) }
     }
 
     fn navigate(&mut self, target: &str, push_history: bool, win: Option<&Window>) {
@@ -980,42 +591,18 @@ impl Browser {
         // WebActivity.load(): `stopEditing(); address.setText(HOME.equals(url) ? "" : url);`
         self.addr.unfocus();
         self.addr.set_url_display(&resolved);
-        self.current_url = resolved.clone();
-        self.page_id = self.page_id.wrapping_add(1).max(1);
+        self.sync();
+        let (page_id, vp) = self.v.start(&resolved);
+        self.v.out.clear();
         self.docs.truncate(self.hist_index);
         self.docs.resize(self.history.len(), 0);
-        if let Some(d) = self.docs.get_mut(self.hist_index) { *d = self.page_id }
-        self.latest_id.store(self.page_id, Ordering::Relaxed);
-        self.loading = true;
+        if let Some(d) = self.docs.get_mut(self.hist_index) { *d = page_id }
+        self.latest_id.store(page_id, Ordering::Relaxed);
         self.loading_since = Instant::now();
-        self.error = None;
-        self.images.clear();
-        self.fonts.clear_web();
-        self.faces.clear();
-        self.asked_faces.clear();
-        self.image_dims.clear();
-        self.pending_images.clear();
-        self.pixmap_cache.clear();
-        self.links.clear();
-        self.scroll_y = 0.0;
-        self.content_height = 0.0;
         if let Some(w) = win {
             w.set_title(&format!("Cargando {resolved} — Toby nav"));
         }
-        self.told_size = self.page_size();
-        let vp = page_room(self.told_size);
-        self.fields.blur();
-        self.open = None;
-        self.waiting = None;
-        self.told = None;
-        self.told_boxes.clear();
-        self.told_scroll = 0.0;
-        self.new_images.clear();
-        self.reveal = None;
-        self.touched = None;
-        self.held = None;
-        self.sent = 0;
-        let _ = self.req_tx.send((self.page_id, android::Ask { url: resolved, ..ask }, vp));
+        let _ = self.req_tx.send((page_id, android::Ask { url: resolved, ..ask }, vp));
     }
 
     fn go_back(&mut self, win: Option<&Window>) {
@@ -1045,58 +632,6 @@ impl Browser {
         };
         if let Some(w) = win {
             w.set_title(&title);
-        }
-    }
-
-    fn apply_page(&mut self, page: &web::Page, url: &str) {
-        let tree = Tree::from_visuals(&page.visuals, url);
-        let candidates = tree.image_candidates();
-        let mut to_fetch = Vec::new();
-        for key in candidates {
-            if !self.images.contains_key(&key) && self.pending_images.insert(key.clone()) {
-                to_fetch.push(key);
-            }
-        }
-        if !to_fetch.is_empty() {
-            android::fetch_images_async(
-                to_fetch,
-                url.to_owned(),
-                Some(self.jar.clone()),
-                self.page_id,
-                self.img_tx.clone(),
-            );
-        }
-        let old = std::mem::replace(&mut self.fields, Fields::new(&page.sending, &page.controls));
-        if self.fields_page == self.page_id {
-            self.fields.carry(old);
-        }
-        self.fields_page = self.page_id;
-        self.seen.clear();
-        self.page_bg = page.background;
-        self.view = Some(PageView {
-            page_title: page.title.clone(),
-            tree,
-        });
-        self.faces = page.faces.clone();
-        self.ask_faces();
-        self.layout_dirty = true;
-        self.paint_dirty = true;
-    }
-
-    /// Pide las fuentes que hacen falta para el texto que hay.
-    fn ask_faces(&mut self) {
-        let Some(view) = self.view.as_ref().filter(|_| !self.faces.is_empty()) else { return };
-        for f in layout::faces_used(&view.tree, &self.faces) {
-            if self.asked_faces.contains(&f) || self.asked_faces.len() >= 60 { continue }
-            self.asked_faces.push(f.clone());
-            let (tx, id) = (self.face_line.0.clone(), self.page_id);
-            std::thread::spawn(move || { let data = android::fetch_font(&f.url); let _ = tx.send((id, f, data)); });
-        }
-    }
-    fn take_faces(&mut self) {
-        while let Ok((id, face, data)) = self.face_line.1.try_recv() {
-            let Some(data) = data.filter(|_| id == self.page_id) else { continue };
-            if self.fonts.add(&face, data) { (self.layout_dirty, self.paint_dirty) = (true, true) }
         }
     }
 
@@ -1145,23 +680,6 @@ impl Browser {
                 self.update_title(win);
                 self.paint_dirty = true;
             }
-        }
-    }
-
-    fn handle_image(&mut self, msg: android::ImageLoaded) {
-        if msg.page_id != self.page_id {
-            return;
-        }
-        self.pending_images.remove(&msg.key);
-        let dims = (msg.image.width(), msg.image.height());
-        if dims.0 > 0 && dims.1 > 0 {
-            if self.image_dims.get(&msg.key).copied() != Some(dims) {
-                self.image_dims.insert(msg.key.clone(), dims);
-                self.layout_dirty = true;
-            }
-            self.new_images.push((msg.key.clone(), dims.0, dims.1));
-            self.images.insert(msg.key, msg.image);
-            self.paint_dirty = true;
         }
     }
 
@@ -1215,30 +733,14 @@ impl Browser {
             return;
         }
         let page = self.menu_action_at(x, y) == MenuAction::PassToPage && !self.menu.is_active();
-        self.fields.pressed = None;
-        if !page {
-            self.paint_dirty |= self.fields.blur();
-        } else if self.fields.popup.is_none() {
-            match self.live_field(x, y).cloned() {
-                Some(r) => if let Some(view) = &self.view { self.fields.press(&r, x, y, &view.tree, &self.fonts); }
-                None => { self.fields.blur(); }
-            }
-            // La página sabe que se pulsa cuando se pulsa, no al soltar.
-            self.held = self.hit(x, y).and_then(|n| self.handle_of(n)).filter(|_| self.open.is_some());
-            if let Some(target) = self.held.clone() {
-                self.touched = Some(Instant::now());
-                (self.told_mouse, self.held_at) = ((x, y), (x, y));
-                self.whisper(web::live::Act::Down { target, at: (x, y - chrome::TOP_PAD) });
-            }
-            self.tell_focus();
-            self.paint_dirty = true;
-        }
+        self.sync();
+        if page { self.v.press(x, y) } else { self.fields.pressed = None; let was = self.fields.blur(); self.paint_dirty |= was }
         if !self.menu.is_active() && chrome::in_address(x, y, self.menu.progress, w) {
             if !self.addr.focused {
                 self.addr.focus_select_all();
             } else {
                 self.addr
-                    .click_to_caret(&self.fonts, x, w, self.menu.progress, false);
+                    .click_to_caret(&self.v.fonts, x, w, self.menu.progress, false);
             }
             self.chrome_dirty = true;
         } else if self.addr.focused {
@@ -1255,11 +757,10 @@ impl Browser {
             return;
         }
         if self.mouse_down {
-            if let Some(view) = &self.view {
-                self.paint_dirty |= self.fields.drag(&self.seen, x, y, &view.tree, &self.fonts);
-            }
+            self.v.drag(x, y);
         }
-        self.paint_dirty |= self.fields.popup.is_some();
+        let open = self.fields.popup.is_some();
+        self.paint_dirty |= open;
         if self.addr.dragging && self.mouse_down && self.addr.focused {
             self.addr.caret = self
                 .addr
@@ -1282,8 +783,7 @@ impl Browser {
         }
         let action = self.menu_action_at(x, y);
         self.handle_menu_action(action, x, y, win);
-        // Soltado fuera de donde vale un clic.
-        if let Some(target) = self.held.take() { self.whisper(web::live::Act::Up { target, at: (x, y - chrome::TOP_PAD) }) }
+        self.v.let_go(x, y);
         self.chrome_dirty = true;
     }
 
@@ -1371,134 +871,11 @@ impl Browser {
         out
     }
 
-    fn render_page(&mut self) -> Canvas {
-        if self.fields_page == self.page_id || !self.loading {
-            if let Some(view) = &mut self.view { view.tree.sync(&self.fields); }
-        }
-
-        let (w, h) = self.page_size();
-        let page_canvas = if self.view.is_some() {
-            if self.layout_dirty {
-                if let Some(view) = &self.view {
-                    let (frags, root, _) = compute_layout(
-                        &view.tree,
-                        &self.fonts,
-                        &self.image_dims,
-                        page_room((w, h)),
-                    );
-                    self.frags = frags;
-                    self.root = root;
-                }
-                self.tell_boxes();
-                self.layout_dirty = false;
-            }
-            if let Some(view) = &self.view {
-                if let Some(sy) = self.restore_scroll.take() {
-                    self.scroll_y = sy;
-                }
-                let mut rendered = paint_page(
-                    &view.tree,
-                    &self.frags,
-                    self.root,
-                    &self.fonts,
-                    &self.images,
-                    &mut self.pixmap_cache,
-                    (w, h),
-                    self.page_bg,
-                    self.scroll_y,
-                    chrome::TOP_PAD,
-                );
-                self.content_height = rendered
-                    .content_height
-                    .max(view_height(&self.frags, self.root) + chrome::TOP_PAD)
-                    + chrome::BOTTOM_PAD;
-                let clamped = self.scroll_y.clamp(0.0, self.max_scroll());
-                if (clamped - self.scroll_y).abs() > 0.01 {
-                    self.scroll_y = clamped;
-                    rendered = paint_page(
-                        &view.tree,
-                        &self.frags,
-                        self.root,
-                        &self.fonts,
-                        &self.images,
-                        &mut self.pixmap_cache,
-                        (w, h),
-                        self.page_bg,
-                        self.scroll_y,
-                        chrome::TOP_PAD,
-                    );
-                }
-                self.links = rendered.links;
-                self.seen = rendered.fields;
-                // Un botón que la página ha quitado no se queda con el teclado.
-                if self.fields.focus.as_ref().is_some_and(|f| !self.fields.controls[f.control].writable() && !self.seen.iter().any(|r| r.control == f.control)) {
-                    self.fields.blur();
-                }
-                self.hits = rendered.hits;
-                self.scrollers = rendered.scrollers;
-                self.fields.paint_popup(&mut rendered.canvas, &self.fonts, (w, h), self.mouse);
-                Some(rendered.canvas)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let page = match page_canvas {
-            Some(c) => c,
-            None => {
-                // Status / error screen painted with our own fonts (no OS widgets).
-                let bg = self.page_bg.unwrap_or(0xffff_ffff);
-                let mut canvas = Canvas::new(w, h, bg);
-                let key = FontBook::key_for_status();
-                let mut lines = Vec::new();
-                if self.loading {
-                    lines.push(format!("Cargando {}", self.current_url));
-                } else if let Some(err) = &self.error {
-                    lines.push("No se pudo cargar la pagina".to_owned());
-                    lines.push(self.current_url.clone());
-                    lines.push(err.clone());
-                } else {
-                    lines.push("Toby nav".to_owned());
-                }
-                let max_w = (w as f32 - 80.0).max(80.0);
-                let mut y = chrome::TOP_PAD + 20.0;
-                let lh = 28.0f32;
-                for line in lines {
-                    let mut cur = String::new();
-                    for word in line.split_whitespace() {
-                        let cand = if cur.is_empty() {
-                            word.to_owned()
-                        } else {
-                            format!("{cur} {word}")
-                        };
-                        if self.fonts.measure(key, &cand) > max_w && !cur.is_empty() {
-                            canvas.draw_text(&self.fonts, key, 0xff20_2732, &cur, 40.0, y, lh);
-                            y += lh + 6.0;
-                            cur = word.to_owned();
-                        } else {
-                            cur = cand;
-                        }
-                    }
-                    if !cur.is_empty() {
-                        canvas.draw_text(&self.fonts, key, 0xff20_2732, &cur, 40.0, y, lh);
-                        y += lh + 6.0;
-                    }
-                }
-                canvas
-            }
-        };
-
-        self.paint_dirty = false;
-        page
-    }
-
     fn render_chrome(&mut self, page: &Canvas) -> Canvas {
         let w = self.win_size.0;
         let ar = chrome::address_rect(w as f32, self.menu.progress);
         self.addr
-            .ensure_caret_visible(&self.fonts, (ar.2 - 28.0).max(1.0));
+            .ensure_caret_visible(&self.v.fonts, (ar.2 - 28.0).max(1.0));
         let tabs = self.tab_labels();
         chrome::compose_frame(
             self.win_size,
@@ -1513,38 +890,6 @@ impl Browser {
             self.maximized,
             self.mouse,
         )
-    }
-}
-
-/// Sitio que le queda a la página bajo la barra.
-fn page_room((w, h): (u32, u32)) -> (f32, f32) {
-    (w as f32, (h as f32 - chrome::TOP_PAD).max(50.0))
-}
-
-/// Nombre de una tecla como lo espera una página.
-fn key_name(key: Key, shift: bool) -> String {
-    match key {
-        Key::Char(c) if shift => c.to_uppercase().to_string(),
-        Key::Char(c) => c.to_string(),
-        Key::Space => " ".into(),
-        Key::Backspace => "Backspace".into(),
-        Key::Delete => "Delete".into(),
-        Key::Return => "Enter".into(),
-        _ => "Unidentified".into(),
-    }
-}
-
-fn view_height(frags: &[Fragment], root: usize) -> f32 {
-    frags.get(root).map(|f| f.h).unwrap_or(0.0)
-}
-
-trait StatusFont {
-    fn key_for_status() -> fonts::FontKey;
-}
-
-impl StatusFont for FontBook {
-    fn key_for_status() -> fonts::FontKey {
-        fonts::FontKey::new(18.0, false, false, false)
     }
 }
 
@@ -1632,7 +977,7 @@ fn run_headless_screenshot(
 ) -> Result<(), String> {
     let jar = prepare_jar();
     let fonts = FontBook::new();
-    let vp = page_room(size);
+    let vp = page_room(size, chrome::TOP_PAD);
     let (mut page, mut final_url) = android::load(url, &jar, vp, |_, _| {})?;
     let mut filled = Fields::new(&page.sending, &page.controls);
     if let Some(text) = typed {
@@ -1823,7 +1168,7 @@ fn run_presses(url: &str, out: &Path, size: (u32, u32), wait_ms: u64, presses: &
 /// Milisegundos por imagen de lo que más se repite al usar la ventana.
 fn run_bench(url: &str, size: (u32, u32)) -> Result<(), String> {
     let jar = prepare_jar();
-    let vp = page_room(size);
+    let vp = page_room(size, chrome::TOP_PAD);
     let (req_tx, _req) = mpsc::channel();
     let (img_tx, img_rx) = mpsc::channel();
     let mut b = Browser::new(jar.clone(), FontBook::new(), Arc::new(AtomicU64::new(0)), req_tx, img_tx, size);
@@ -2008,7 +1353,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
                 Event::MouseWheel(_, dy) => {
                     if browser.fields.popup_scroll(-dy.signum() as i32) {
                         browser.paint_dirty = true;
-                    } else if !browser.menu.is_active() && !browser.scroll_inside(browser.mouse.0, browser.mouse.1, -dy * WHEEL_STEP) {
+                    } else if !browser.menu.is_active() && { let (x, y) = browser.mouse; !browser.scroll_inside(x, y, -dy * WHEEL_STEP) } {
                         browser.scroll_by(-dy * WHEEL_STEP);
                     }
                 }
@@ -2315,7 +1660,7 @@ mod tests {
         b.current_url = "https://example.com/".to_owned();
         b.history = vec!["https://example.com/".to_owned()];
         b.hist_index = 0;
-        b.view = Some(PageView {
+        b.view = Some(view::PageView {
             page_title: "Example".to_owned(),
             tree: Tree::from_visuals(&[], "https://example.com/"),
         });

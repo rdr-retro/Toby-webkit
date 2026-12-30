@@ -728,7 +728,11 @@ fn carry(url: &str, jar: Option<&Path>, body: Option<&(String, Vec<u8>)>, image:
     cmd.args(["-w", "\n%{http_code}\n%{url_effective}\n%{content_type}\n%header{cache-control}"]);
     if let Some((kind, _)) = body {
         cmd.args(["-H", &format!("Content-Type: {kind}"), "--data-binary", "@-"]);
+        // Quien recibe un formulario puede comprobar de qué sitio sale.
+        let from = referer.as_deref().and_then(crate::web::ecma::net::origin);
+        cmd.args(["-H", &format!("Origin: {}", from.as_deref().unwrap_or("null"))]);
     }
+    if !image { cmd.args(["-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"]); }
     if let Some(r) = referer {
         cmd.arg("-e").arg(r);
     }
