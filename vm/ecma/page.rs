@@ -411,6 +411,24 @@ fn host(vm: &mut Vm, h: Id) {
     on!("b64", 1, |vm, c| { let s = vm.to_str(&c.a(vm, 0))?; let b: Vec<u8> = s.to_units().iter().map(|c| *c as u8).collect(); Ok(js(&b64(&b))) });
     on!("unb64", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; Ok(unb64(&s).map_or(Null, |b| Str(Str::latin(&b)))) });
     on!("randomBytes", 1, |vm, c| { let Obj(i) = c.a(vm, 0) else { return Ok(Undef) }; if let Class::Typed(b, k, off, _) = vm.r(i).class { let n = vm.typed_len(i) * k.size(); let r = random(n); if let Some(b) = vm.buffer(b) { b.borrow_mut()[off..off + n].copy_from_slice(&r) } } Ok(Undef) });
+    on!("cripto", 0, |vm, _| { let code = vm.load(include_str!("cripto.js"), "cripto", Mode::Lib)?; vm.run_code(code, None, None) });
+    on!("crypt", 7, |vm, c| {
+        use super::crypt;
+        let what = vm.text(&c.a(vm, 0))?;
+        let (a, d3, d4) = (c.a(vm, 1), c.a(vm, 3), c.a(vm, 4));
+        let key = { let v = c.a(vm, 2); bytes_of(vm, &v) };
+        let num = |vm: &mut Vm, i: usize| -> Res<usize> { let v = c.a(vm, i); let n = vm.to_num(&v)?; Ok(if n.is_finite() && n > 0.0 { n as usize } else { 0 }) };
+        let out = match what.as_str() {
+            "gcm" => { let (iv, data, extra) = (bytes_of(vm, &d3), bytes_of(vm, &d4), { let v = c.a(vm, 5); bytes_of(vm, &v) }); let tag = num(vm, 6)?; if tag % 8 != 0 { None } else { crypt::gcm(&key, &iv, &extra, &data, tag / 8, a.truth()) } }
+            "cbc" => { let (iv, data) = (bytes_of(vm, &d3), bytes_of(vm, &d4)); crypt::cbc(&key, &iv, &data, a.truth()) }
+            "ctr" => { let (iv, data) = (bytes_of(vm, &d3), bytes_of(vm, &d4)); let bits = num(vm, 5)?; crypt::ctr(&key, &iv, bits as u32, &data) }
+            "hmac" => { let (h, data) = (vm.text(&a)?, bytes_of(vm, &d3)); crypt::hmac(&h, &key, &data) }
+            "pbkdf2" => { let (h, salt) = (vm.text(&a)?, bytes_of(vm, &d3)); let (times, len) = (num(vm, 4)?, num(vm, 5)?); crypt::pbkdf2(&h, &key, &salt, times.min(10_000_000) as u32, len) }
+            "hkdf" => { let (h, salt, info) = (vm.text(&a)?, bytes_of(vm, &d3), bytes_of(vm, &d4)); let len = num(vm, 5)?; crypt::hkdf(&h, &key, &salt, &info, len) }
+            _ => None,
+        };
+        Ok(match out { Some(d) => bytes_val(vm, d), None => Null })
+    });
     on!("digest", 2, |vm, c| { let (a, v) = (vm.text(&c.a(vm, 0))?, c.a(vm, 1)); let b = bytes_of(vm, &v); Ok(match digest(&a, &b) { Some(d) => bytes_val(vm, d), None => Null }) });
     // Un símbolo interno, el mismo en todos los documentos.
     on!("shared", 1, |vm, c| { let k = vm.text(&c.a(vm, 0))?; if let Some(s) = page(vm).shared.get(&k) { return Ok(s.clone()) } let s = Val::Sym(vm.names.symbol(Str::new(&k))); page(vm).shared.insert(k, s.clone()); Ok(s) });
@@ -453,7 +471,7 @@ fn ask_of(vm: &mut Vm, c: &Cx) -> Res<(NetAsk, u8, bool)> {
     let creds = vm.to_num(&c.a(vm, 4))? as u8;
     let blind = c.a(vm, 5).truth();
     let from = world(vm).url.clone();
-    Ok((NetAsk { method, url, headers, body, cookies: false, from }, creds, blind))
+    Ok((NetAsk { method, url, headers, body, cookies: false, from, frame: false }, creds, blind))
 }
 fn reply_args(vm: &mut Vm, r: Result<NetReply, String>) -> Vec<Val> {
     match r {
@@ -820,7 +838,7 @@ fn fetch_frame(u: &str, from: &str, over: &[Option<String>], body: Option<(Strin
     if from.starts_with("https:") && !u.starts_with("https:") { return None }
     let mut headers = vec![("Accept".to_owned(), "text/html,application/xhtml+xml,*/*;q=0.8".to_owned())];
     let post = body.map(|(k, b)| { headers.push(("Content-Type".into(), k)); b });
-    let r = crate::android::exchange(&NetAsk { method: if post.is_some() { "POST" } else { "GET" }.into(), url: u.to_owned(), headers, body: post, cookies: true, from: from.to_owned() }).ok()?;
+    let r = crate::android::exchange(&NetAsk { method: if post.is_some() { "POST" } else { "GET" }.into(), url: u.to_owned(), headers, body: post, cookies: true, from: from.to_owned(), frame: true }).ok()?;
     let get = |k: &str| r.headers.iter().filter(|h| h.0.eq_ignore_ascii_case(k)).map(|h| h.1.as_str()).collect::<Vec<_>>();
     if !may_frame(&r.url, &get("x-frame-options"), &get("content-security-policy"), over) { return None }
     let kind = get("content-type").last().copied().unwrap_or("").to_owned();
@@ -1582,7 +1600,7 @@ fn picture_size(b: &[u8]) -> Option<(u32, u32)> {
     let t = String::from_utf8_lossy(&b[..b.len().min(2000)]).into_owned();
     t.contains("<svg").then(|| { let n = |k: &str| t.split_once(&format!("{k}=\"")).and_then(|x| x.1.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()); (n(" width").unwrap_or(300), n(" height").unwrap_or(150)) })
 }
-fn digest(name: &str, data: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn digest(name: &str, data: &[u8]) -> Option<Vec<u8>> {
     match name { "SHA-1" => Some(sha1(data)), "SHA-256" => Some(sha256(data)), "SHA-384" => Some(sha512(data, true)), "SHA-512" => Some(sha512(data, false)), _ => None }
 }
 fn padded(d: &[u8], block: usize) -> Vec<u8> { let mut m = d.to_vec(); m.push(0x80); let n = block / 8; while m.len() % block != block - n { m.push(0) } let bits = (d.len() as u128) * 8; m.extend_from_slice(&bits.to_be_bytes()[16 - n..]); m }

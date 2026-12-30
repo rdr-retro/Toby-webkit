@@ -26,6 +26,8 @@ mod android {
         pub body: Option<Vec<u8>>,
         pub cookies: bool,
         pub from: String,
+    /// Es la página de un marco, y no algo que pide un script.
+    pub frame: bool,
     }
     #[derive(Debug, Clone)]
     pub struct NetReply {

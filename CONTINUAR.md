@@ -102,9 +102,12 @@ Webs reales (Wikipedia, BBC, GitHub, MDN, El País, Rust, Debian, Hacker News, P
 
 - **Ventanas de otros sitios** («Continuar con…»): `window.open` abre una pestaña y la original sigue viva (`TabState.kept`). Hablan con `Word` y `Act::Window`: solo copias, con el sitio de origen puesto por el navegador y comprobando a quién van. Solo se abre una por cada cosa que hace la persona. `opener` y las ventanas se ven desde JavaScript con `remote` (`dom.js`).
 - **Preguntas** (`confirm`, `prompt`, `alert`): `dialog.rs`. Los scripts esperan; dicen siempre qué sitio pregunta.
+- **`crypto.subtle`** (`crypt.rs` y `cripto.js`): Facebook e Instagram cifran la contraseña en la página. Se comprueba con claves hechas por otra biblioteca (`pruebas/claves.js`). Faltan generar claves RSA y la curva P-521.
+- Cada petición dice de dónde sale (`Sec-Fetch-*`): sin eso Facebook contesta con un error.
+- **No abrir en pruebas automáticas páginas que incrustan a Google** (LinkedIn, Netflix, Spotify con reCAPTCHA…): también es llamar a Google.
 - **Recordar la sesión**: `vault.rs`. Se borra todo desde Ajustes.
 - Pruebas: `cargo test -- --ignored acceso --test-threads=1` (un sitio y un proveedor de verdad en este equipo) y `--ignored almacen` (almacén de claves real).
-- Falta: `SameSite` en las cookies, llaves de acceso (passkeys), `crypto.subtle` más allá de los resúmenes, y que la contraseña se pueda guardar.
+- Falta: `SameSite` en las cookies, llaves de acceso (passkeys), y que la contraseña se pueda guardar.
 
 ## Avisos
 

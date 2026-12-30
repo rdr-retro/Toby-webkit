@@ -69,7 +69,7 @@ fn guard_with(mut ask: NetAsk, creds: u8, blind: bool, send: &dyn Fn(&NetAsk) ->
 
 #[test]
 fn other_sites_are_read_only_with_their_permission() {
-    let ask = |url: &str, method: &str, headers: &[(&str, &str)]| NetAsk { method: method.into(), url: url.into(), headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: None, cookies: false, from: "https://a.org/p".into() };
+    let ask = |url: &str, method: &str, headers: &[(&str, &str)]| NetAsk { method: method.into(), url: url.into(), headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: None, cookies: false, from: "https://a.org/p".into(), frame: false };
     let reply = |a: &NetAsk, h: &[(&str, &str)]| Ok(NetReply { status: 200, message: String::new(), url: a.url.clone(), headers: h.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: vec![] });
     let seen = std::cell::RefCell::new(Vec::new());
     let closed = |a: &NetAsk| { seen.borrow_mut().push((a.method.clone(), a.cookies)); reply(a, &[]) };

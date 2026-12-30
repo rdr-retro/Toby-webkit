@@ -306,6 +306,8 @@ pub struct NetAsk {
     pub body: Option<Vec<u8>>,
     pub cookies: bool,
     pub from: String,
+    /// Es la página de un marco, y no algo que pide un script.
+    pub frame: bool,
 }
 #[derive(Debug, Clone)]
 pub struct NetReply {
@@ -411,7 +413,7 @@ pub fn exchange(ask: &NetAsk) -> Result<NetReply, String> {
     }
     if let Some(from) = referer(&ask.from, &ask.url) { cmd.arg("-e").arg(from); }
     let near = relation(Some(&ask.from), &ask.url);
-    for h in [format!("Sec-Fetch-Site: {near}"), format!("Sec-Fetch-Mode: {}", if near == "same-origin" { "same-origin" } else { "cors" }), "Sec-Fetch-Dest: empty".into()] { cmd.arg("-H").arg(h); }
+    for h in [format!("Sec-Fetch-Site: {near}"), format!("Sec-Fetch-Mode: {}", if ask.frame { "navigate" } else if near == "same-origin" { "same-origin" } else { "cors" }), format!("Sec-Fetch-Dest: {}", if ask.frame { "iframe" } else { "empty" })] { cmd.arg("-H").arg(h); }
     match (&ask.body, ask.method.as_str()) {
         (_, "HEAD") => { cmd.arg("-I"); }
         (Some(b), m) => {

@@ -2383,6 +2383,13 @@ mod tests {
     }
 
     #[test]
+    fn what_a_page_locks_others_can_open() {
+        let (mut b, _rx) = alive(&format!("<!doctype html><p id=o>-</p><script>{}</script>", include_str!("../vm/ecma/pruebas/claves.js")));
+        until(&mut b, "termina", |b| says(b, "todo") || says(b, "mal:"));
+        assert!(says(&b, "todo cuadra"), "{:?}", b.view.as_ref().unwrap().tree.elems.iter().find(|e| e.id == "o").map(|e| e.children.iter().filter_map(|c| if let layout::Child::Text(t) = c { Some(t.clone()) } else { None }).collect::<String>()));
+    }
+
+    #[test]
     fn many_turned_boxes_are_all_turned() {
         let one = "<b style='display:inline-block;width:20px;height:4px;background:#f00;transform:rotate(90deg)'></b>";
         let (mut b, _rx) = alive(&format!("<!doctype html><body style='margin:0;line-height:30px;width:400px'>{}<script>1</script>", one.repeat(60)));
