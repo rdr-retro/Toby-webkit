@@ -602,10 +602,13 @@ impl Default for Style {
 /// de quien las hereda. Casi ninguno pone, así que casi siempre es un préstamo.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct Vars(Option<std::sync::Arc<VarStep>>);
+/// Una variable que cuenta con otra que no existe: es como si no estuviera,
+/// y tapa a la que hubiera por encima.
+const LOST: &str = "\0nada";
 #[derive(Debug)]
 struct VarStep { own: HashMap<String, String>, up: Vars }
 impl Vars {
-    fn get(&self, name: &str) -> Option<&String> { let mut at = self; while let Some(s) = &at.0 { if let Some(v) = s.own.get(name) { return Some(v) } at = &s.up } None }
+    fn get(&self, name: &str) -> Option<&String> { let mut at = self; while let Some(s) = &at.0 { if let Some(v) = s.own.get(name) { return (v != LOST).then_some(v) } at = &s.up } None }
 }
 
 #[derive(Clone, Debug)]
@@ -690,7 +693,13 @@ fn apply_decls(
         let resolved;
         let mut value = value.as_str();
         if value.contains("var(") {
-            resolved = resolve_with(value, &|name| style.vars.get(name).map(String::as_str));
+            let Some(done) = resolve_whole(value, &|name| style.vars.get(name).map(String::as_str)) else {
+                // Le falta una variable: la propiedad entera no vale y se queda
+                // como si nadie la hubiera escrito.
+                style.keyword(key, "unset", parent);
+                continue;
+            };
+            resolved = done;
             value = resolved.trim();
             // Una variable que no existe deja la propiedad como estaba.
             if value.is_empty() {
@@ -712,7 +721,7 @@ fn take_vars<'a>(style: &mut Style, decls: impl Iterator<Item = &'a (String, Str
     own.sort_by_key(|v| v.2);
     let raw: HashMap<&str, &str> = own.iter().map(|v| (v.0, v.1)).collect();
     // Se guardan ya resueltas: quien las hereda recibe el valor de aquí.
-    let done = raw.iter().map(|(name, value)| (name.to_string(), if value.contains("var(") { resolve_with(value, &|n| if n == *name { style.vars.get(n).map(String::as_str) } else { raw.get(n).copied().or_else(|| style.vars.get(n).map(String::as_str)) }) } else { value.to_string() })).collect();
+    let done = raw.iter().map(|(name, value)| (name.to_string(), if value.contains("var(") { resolve_whole(value, &|n| if n == *name { style.vars.get(n).map(String::as_str) } else { raw.get(n).copied().or_else(|| style.vars.get(n).map(String::as_str)) }).unwrap_or_else(|| LOST.into()) } else { value.to_string() })).collect();
     style.vars = Vars(Some(std::sync::Arc::new(VarStep { own: done, up: style.vars.clone() })));
 }
 
@@ -724,6 +733,7 @@ fn inherit(parent: &Style) -> Style {
             italic: parent.layout.italic,
             fill: parent.layout.fill,
             pre: parent.layout.pre,
+            pre_kind: parent.layout.pre_kind,
             nowrap: parent.layout.nowrap,
             text_transform: parent.layout.text_transform,
             mono: parent.layout.mono,
@@ -2082,6 +2092,14 @@ fn resolve_with<'v>(input: &str, vars: &dyn Fn(&str) -> Option<&'v str>) -> Stri
     resolve_bounded(input, vars, 0, &mut 512)
 }
 
+thread_local! { static LACKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+/// Como `resolve_with`, pero nada si falta alguna variable sin repuesto.
+fn resolve_whole<'v>(input: &str, vars: &dyn Fn(&str) -> Option<&'v str>) -> Option<String> {
+    LACKS.set(false);
+    let out = resolve_with(input, vars);
+    (!LACKS.get()).then_some(out)
+}
+
 fn resolve_bounded<'v>(
     input: &str,
     vars: &dyn Fn(&str) -> Option<&'v str>,
@@ -2122,7 +2140,7 @@ fn resolve_bounded<'v>(
         };
         let name = name.trim();
         let lookup = name.strip_prefix("--").unwrap_or(name);
-        let value = vars(lookup).or(fallback).unwrap_or("");
+        let value = vars(lookup).filter(|v| *v != LOST).or(fallback).unwrap_or_else(|| { LACKS.set(true); "" });
         out.push_str(&resolve_bounded(value, vars, level + 1, budget));
         if out.len() > 4_000_000 {
             return String::new();
@@ -4207,7 +4225,7 @@ impl Look {
             "text-align" => match s.align { Align::Left => "start", Align::Center => "center", Align::Right => "right", Align::Justify => "justify" }.into(),
             "text-transform" => ["none", "uppercase", "lowercase", "capitalize"].get(g.text_transform as usize).copied().unwrap_or("none").into(),
             "text-decoration-line" => match (s.underline, s.strike) { (false, false) => "none", (true, false) => "underline", (false, true) => "line-through", _ => "underline line-through" }.into(),
-            "white-space" => self.said.get(k).cloned().unwrap_or(if g.pre { "pre-wrap" } else if g.nowrap { "nowrap" } else { "normal" }.into()),
+            "white-space" => self.said.get(k).cloned().unwrap_or(if g.pre { match g.pre_kind { 0 => "pre", 1 => "pre-wrap", _ => "pre-line" } } else if g.nowrap { "nowrap" } else { "normal" }.into()),
             "z-index" => if g.z_set { g.z_index.to_string() } else { "auto".into() },
             "float" => match s.float { Float::None => "none", Float::Left => "left", Float::Right => "right" }.into(),
             "clear" => ["none", "left", "right", "both"].get(g.clear as usize).copied().unwrap_or("none").into(),

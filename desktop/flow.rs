@@ -396,6 +396,7 @@ impl<'a> Flow<'a> {
                 }
             }
         };
+        if s.layout.dots && s.layout.overflow_hidden { self.dot(mark, n, width) }
         let ch = height.unwrap_or_else(|| self.hold_height(n, &e, content));
         let f = &mut self.frags[mark];
         (f.cw, f.ch, f.m) = (fin(width), fin(ch), e.m);
@@ -405,6 +406,27 @@ impl<'a> Flow<'a> {
         self.tail = tail;
         self.depth -= 1;
         mark
+    }
+
+    /// Acaba en puntos suspensivos las líneas que no caben.
+    fn dot(&mut self, mark: usize, n: usize, width: f32) {
+        let kids = self.frags[mark].children.clone();
+        let mut full: Vec<f32> = Vec::new();
+        for c in kids {
+            let (x, y, w) = (self.frags[c].x, self.frags[c].y, self.frags[c].w);
+            if full.iter().any(|l| (l - y).abs() < 1.0) && x > 0.0 { self.frags[c].text = self.frags[c].text.take().map(|_| String::new()); self.frags[c].w = 0.0; continue }
+            if x + w <= width + 0.5 { continue }
+            let node = self.frags[c].node;
+            let Some(text) = self.frags[c].text.clone() else { continue };
+            let f = self.elems[node].font_key();
+            let room = width - x - self.fonts.measure(self.elems[n].font_key(), "…");
+            let mut keep = 0;
+            for (i, ch) in text.char_indices() { let end = i + ch.len_utf8(); if self.fonts.measure(f, &text[..end]) > room { break } keep = end }
+            let cut = format!("{}…", text[..keep].trim_end());
+            self.frags[c].w = self.fonts.measure(f, &cut);
+            self.frags[c].text = Some(cut);
+            full.push(y);
+        }
     }
 
     /// Cajas que miden lo que su contenido aunque haya más sitio.
@@ -642,9 +664,29 @@ impl<'a> Flow<'a> {
         let f = e.font_key();
         let gap = self.fonts.measure(f, " ");
         if e.style.layout.pre {
+            let kind = e.style.layout.pre_kind;
             for (i, line) in raw.split('\n').enumerate() {
-                if i > 0 { out.push(Piece::Break { node: n }); }
+                if i > 0 { out.push(Piece::Break { node: n }); *space = 0.0; }
                 if line.is_empty() { continue; }
+                if kind > 0 {
+                    // Se parte por los espacios; los del principio de una línea se ven.
+                    let mut rest = line;
+                    let mut first = i > 0;
+                    while !rest.is_empty() {
+                        let word = rest.trim_start_matches([' ', '\t', '\r']);
+                        let blank = rest.len() - word.len();
+                        let end = word.find([' ', '\t', '\r']).unwrap_or(word.len());
+                        let show = first && kind == 1;
+                        let text = if show { format!("{}{}", " ".repeat(blank), &word[..end]) } else { word[..end].to_owned() };
+                        let before = if blank == 0 || first { 0.0 } else if kind == 1 { gap * blank as f32 } else { gap };
+                        if text.is_empty() { *space = before.max(*space); break }
+                        let w = self.fonts.measure(f, &text);
+                        let before = before.max(std::mem::take(space));
+                        out.push(Piece::Word { node: n, text, w, space: before, split: before > 0.0 });
+                        (rest, first) = (&word[end..], false);
+                    }
+                    continue;
+                }
                 let text = line.replace('\t', "    ").replace('\r', "");
                 let w = self.fonts.measure(f, &text);
                 out.push(Piece::Word { node: n, text, w, space: 0.0, split: false });
@@ -1115,5 +1157,15 @@ mod tests {
         at(&all, 1, (0.0, 0.0, 93.33, 9.0));
         at(&all, 2, (103.33, 0.0, 206.0, 9.0));
         at(&all, 3, (350.0, 9.0, 50.0, 9.0));
+    }
+
+    #[test]
+    fn written_spaces_can_still_wrap() {
+        let line = |css: &str, text: &str| boxes(&format!("<p style='z-index:1;font:10px/20px a;width:100px;{css}'>{text}</p>"), 400.0)["1"].3;
+        let long = "uno dos tres cuatro cinco seis siete ocho";
+        assert!(line("white-space:pre-wrap", long) >= 40.0);
+        assert_eq!(line("white-space:pre", long), 20.0);
+        assert_eq!(line("white-space:pre-line", "a\n   b"), 40.0);
+        assert_eq!(line("padding:var(--no) 5px;height:9px", "a"), 9.0);
     }
 }

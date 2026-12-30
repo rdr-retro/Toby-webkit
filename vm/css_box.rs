@@ -66,6 +66,11 @@ pub(crate) struct Geometry {
     pub fill: Option<u32>,
     pub italic: bool,
     pub pre: bool,
+    /// Además de respetar lo escrito: 1, corta las líneas largas (`pre-wrap`);
+    /// 2, junta los espacios y solo respeta los saltos (`pre-line`).
+    pub pre_kind: u8,
+    /// Lo que no cabe acaba en puntos suspensivos.
+    pub dots: bool,
     /// 0 static, 1 relative, 2 absolute, 3 fixed, 4 sticky.
     pub position: u8,
     /// top, right, bottom, left en px de dispositivo (None = auto).
@@ -171,7 +176,7 @@ impl Default for Geometry {
             translate_pct: (0., 0.), weight: 0, letter: 0., rotate: 0., scale: (1., 1.), shadows: Vec::new(), origin: (0.5, 0.5), wrap: false, min_pct: None, bg_image: String::new(),
             text_transform: 0,
             family: 0, mono: false, list_style: 1, list_item: false, contents: false, moves: false,
-            off: Offsets::default(), pad_pct: [None; 4], margin_pct: [None; 4], row_gap: 0., reverse: false,
+            pre_kind: 0, dots: false, off: Offsets::default(), pad_pct: [None; 4], margin_pct: [None; 4], row_gap: 0., reverse: false,
             basis: None, basis_pct: None, align_content: 0, justify_items: 0, justify_self: 0,
             clear: 0, break_word: false, columns: Tracks::default(), rows: Tracks::default(),
             auto_columns: Tracks::default(), auto_rows: Tracks::default(), flow_column: false,
@@ -468,7 +473,7 @@ impl Style {
             "text-align" => (self.align, g.moves) = (from.align, f.moves),
             "text-transform" => g.text_transform = f.text_transform,
             "text-decoration" | "text-decoration-line" => (self.underline, self.strike) = (from.underline, from.strike),
-            "white-space" => (g.pre, g.nowrap) = (f.pre, f.nowrap),
+            "white-space" => (g.pre, g.pre_kind, g.nowrap) = (f.pre, f.pre_kind, f.nowrap),
             "visibility" => g.hidden = f.hidden,
             "list-style" | "list-style-type" => g.list_style = f.list_style,
             "background" | "background-color" => {
@@ -740,13 +745,15 @@ impl Style {
                 }
             }
             "white-space" => {
-                self.layout.pre = matches!(v, "pre" | "pre-wrap" | "break-spaces");
+                self.layout.pre = matches!(v, "pre" | "pre-wrap" | "break-spaces" | "pre-line");
+                self.layout.pre_kind = match v { "pre-wrap" | "break-spaces" => 1, "pre-line" => 2, _ => 0 };
                 self.layout.nowrap = v == "nowrap";
             }
             "text-decoration" | "text-decoration-line" => {
                 self.underline = v.contains("underline");
                 self.strike = v.contains("line-through");
             }
+            "text-overflow" => self.layout.dots = v.contains("ellipsis"),
             "text-transform" => {
                 self.layout.text_transform = match v {
                     "uppercase" => 1,
@@ -1022,9 +1029,9 @@ impl Style {
                 { let g = &mut self.layout; (g.translate, g.translate_pct, g.rotate, g.scale) = ((0., 0.), (0., 0.), 0., (1., 1.)) }
                 while let Some(open) = rest.find('(') {
                     let name = rest[..open].trim().rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '-').next().unwrap_or("");
-                    let Some(close) = rest[open..].find(')') else { break };
+                    let Some(close) = super::matching_paren(rest, open + 1).map(|c| c - open) else { break };
                     let args = &rest[open + 1..open + close];
-                    let vals: Vec<&str> = args.split(',').map(str::trim).collect();
+                    let vals: Vec<&str> = split(args, ',').into_iter().map(str::trim).collect();
                     let set = |g: &mut Geometry, axis: usize, val: &str, size: f32, vp: (f32, f32)| {
                         if let Some(p) = pct_signed(val) {
                             if axis == 0 { g.translate_pct.0 = p; } else { g.translate_pct.1 = p; }
