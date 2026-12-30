@@ -153,6 +153,7 @@ impl Dom {
     fn load(&mut self, t: &Tree, doc: N, svg: bool, spent: bool) -> N {
         match t {
             Tree::Text(s) => self.text_node(Str::new(s), doc),
+            Tree::Element(e) if e.tag == "!--" => { let i = self.text_node(Str::new(match e.children.first() { Some(Tree::Text(s)) => s, _ => "" }), doc); let name = self.atom("#comment"); let n = self.m(i); (n.kind, n.name) = (COMMENT, name); i }
             Tree::Element(e) => {
                 let i = self.add(ELEMENT, &e.tag, doc);
                 let svg = svg && !matches!(e.tag.as_str(), "foreignobject") || matches!(e.tag.as_str(), "svg" | "math");
@@ -186,10 +187,11 @@ impl Dom {
         let mut in_head = !had;
         for i in rest {
             let early = self.n(i).kind == ELEMENT && matches!(&*self.n(i).name, "meta" | "title" | "link" | "base" | "style" | "script" | "noscript" | "template");
+            let note = self.n(i).kind == COMMENT;
             let blank = self.n(i).kind == TEXT && self.n(i).text.text().trim().is_empty();
-            in_head &= early || blank;
+            in_head &= early || blank || note;
             // Los scripts sueltos se quedan donde estaban: su sitio importa.
-            let to = if in_head && early && !matches!(&*self.n(i).name, "script" | "noscript") { head } else if blank && in_head { continue } else { body };
+            let to = if in_head && note { head } else if in_head && early && !matches!(&*self.n(i).name, "script" | "noscript") { head } else if blank && in_head { continue } else { body };
             self.m(i).up = Some(to);
             self.m(to).kids.push(i);
         }
@@ -571,7 +573,7 @@ pub fn install(vm: &mut Vm, h: Id) {
         Ok(wrap(vm, i))
     });
     on!(h, "make", 3, |vm, c| { let v = c.a(vm, 0); let d = need(vm, &v)?; let kind = vm.to_num(&c.a(vm, 1))? as u8; let s = vm.to_str(&c.a(vm, 2))?; let dm = dom(vm); let i = match kind { TEXT => dm.text_node(s, d), COMMENT => { let i = dm.add(COMMENT, "#comment", d); dm.m(i).text = s; i } DOCTYPE => dm.add(DOCTYPE, &s.text(), d), _ => dm.add(FRAGMENT, "#document-fragment", d) }; Ok(wrap(vm, i)) });
-    on!(h, "parseDoc", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; let t = crate::web::parse_document(&s); let i = dom(vm).document(&t); let mut all = vec![i]; let dm = dom(vm); while let Some(k) = all.pop() { dm.m(k).spent = true; all.extend(dm.n(k).kids.iter().copied()) } Ok(wrap(vm, i)) });
+    on!(h, "parseDoc", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; let t = crate::web::parse_noted(&s); let i = dom(vm).document(&t); let mut all = vec![i]; let dm = dom(vm); while let Some(k) = all.pop() { dm.m(k).spent = true; all.extend(dm.n(k).kids.iter().copied()) } Ok(wrap(vm, i)) });
     on!(h, "focus", 1, |vm, c| { let v = c.a(vm, 0); let n = node(vm, &v); if c.n > 0 { data(vm).focus = n } let me = (data(vm).doc_of)(vm); let f = data(vm).focus.filter(|f| { let d = dom(vm); d.connected(*f) && d.n(*f).doc == me }); Ok(wrap_opt(vm, f)) });
     on!(h, "watch", 1, |vm, c| { let w = c.a(vm, 0).truth(); let r = vm.realm; let d = data(vm); if w { d.watching.insert(r); } else { d.watching.remove(&r); } d.dom.watched = !d.watching.is_empty(); Ok(Undef) });
     on!(h, "changes", 0, |vm, _| {

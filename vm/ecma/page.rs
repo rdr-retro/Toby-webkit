@@ -643,7 +643,7 @@ fn load_frame(vm: &mut Vm, n: N, html: &str, url: &str) {
     let (mut deep, mut at) = (0, Some(n));
     while let Some(h) = at { deep += 1; let d = dom(vm).n(h).doc; let r = doc_realm(vm, d); at = page(vm).worlds[r as usize].host }
     if page(vm).worlds.len() >= MOST_WORLDS || deep > 5 { return note(vm, "marcos: demasiados".into()) }
-    let doc = dom(vm).document(&crate::web::parse_document(html));
+    let doc = dom(vm).document(&crate::web::parse_noted(html));
     let r = new_world(vm, doc, url, Some(n), crate::web::quirky(html));
     if std::env::var_os("TOBY_REGISTRO").is_some() { let z = page(vm).worlds[r as usize].size; eprintln!("  [marco] n{n} {}x{}, {} bytes, sandbox {:?}: {}", z.0, z.1, html.len(), dom(vm).attr(n, "sandbox"), url.chars().take(160).collect::<String>()) }
     let inner = frames_in(vm, r);

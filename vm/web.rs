@@ -276,7 +276,11 @@ fn close_to(stack: &mut Vec<Element>, index: usize) {
     }
 }
 
-fn parse_document(src: &str) -> Element {
+fn parse_document(src: &str) -> Element { parse_with(src, false) }
+/// Como `parse_document`, con los comentarios: cada uno, un elemento `!--` con
+/// su texto. Para dibujar sobran; los scripts los ven.
+fn parse_noted(src: &str) -> Element { parse_with(src, true) }
+fn parse_with(src: &str, notes: bool) -> Element {
     let mut p = Parser::new(src);
     let mut stack = vec![Element {
         handle: None,
@@ -285,12 +289,23 @@ fn parse_document(src: &str) -> Element {
         children: vec![],
     }];
     while p.peek().is_some() {
+        let mut note = |text: String| if notes { stack.last_mut().unwrap().children.push(Node::Element(Element { handle: None, tag: "!--".into(), attrs: vec![], children: vec![Node::Text(text)] })) };
         if p.eat_str("<!--") {
-            while p.peek().is_some() && !p.eat_str("-->") {
+            let from = p.pos;
+            // `<!-->` y `<!--->` ya están cerrados.
+            if p.eat('>') || p.eat_str("->") { note(String::new()); continue }
+            let mut end = p.chars.len();
+            while p.peek().is_some() {
+                let at = p.pos;
+                if p.eat_str("-->") || p.eat_str("--!>") { end = at; break }
                 p.pos += 1;
             }
+            note(p.chars[from..end].iter().collect());
         } else if p.eat_str("<!") || p.eat_str("<?") {
+            let from = p.pos - (p.chars[p.pos - 1] == '?') as usize;
             p.skip_to_end();
+            let text: String = p.chars[from..p.pos].iter().collect();
+            if !text.get(..7).is_some_and(|t| t.eq_ignore_ascii_case("doctype")) { note(text.trim_end_matches('>').to_owned()) }
         } else if p.eat_str("</") {
             let name = p.read_name();
             p.skip_to_end();
@@ -2155,7 +2170,7 @@ fn parse_fragment(html: &str) -> Vec<Node> {
         }
         el.children.iter().find_map(body_children)
     }
-    let root = Node::Element(parse_document(html));
+    let root = Node::Element(parse_noted(html));
     if let Some(children) = body_children(&root) {
         return children;
     }
