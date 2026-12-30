@@ -744,6 +744,7 @@ fn inherit(parent: &Style) -> Style {
             moves: parent.layout.moves,
             hidden: parent.layout.hidden,
             untouchable: parent.layout.untouchable,
+            no_pick: parent.layout.no_pick,
             pointer: parent.layout.pointer,
             break_word: parent.layout.break_word,
             spacing: parent.layout.spacing,

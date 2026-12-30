@@ -32,7 +32,7 @@ pub enum Event {
     MouseWheel(f32, f32),
 }
 
-/// Process-local fallback clipboard (also backs X11 when xclip/xsel is absent).
+/// Lo que se ha copiado en esta ventana. En X11 se lo da ella a quien lo pida.
 static FALLBACK_CLIP: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 pub struct Window {
@@ -1099,6 +1099,12 @@ mod imp {
             prop_return: *mut *mut u8,
         ) -> c_int;
         fn XFree(data: *mut c_void) -> c_int;
+        fn XSetSelectionOwner(dpy: *mut c_void, selection: c_ulong, owner: c_ulong, time: c_ulong) -> c_int;
+        fn XGetSelectionOwner(dpy: *mut c_void, selection: c_ulong) -> c_ulong;
+        fn XConvertSelection(dpy: *mut c_void, selection: c_ulong, target: c_ulong, property: c_ulong, requestor: c_ulong, time: c_ulong) -> c_int;
+        fn XDeleteProperty(dpy: *mut c_void, win: c_ulong, property: c_ulong) -> c_int;
+        fn XCheckTypedWindowEvent(dpy: *mut c_void, win: c_ulong, kind: c_int, event: *mut XEvent) -> c_int;
+        fn XSetErrorHandler(f: Option<extern "C" fn(*mut c_void, *mut c_void) -> c_int>) -> *mut c_void;
         fn XLookupString(
             event: *mut XKeyEvent,
             buffer: *mut c_char,
@@ -1179,6 +1185,32 @@ mod imp {
         data: [c_long; 5],
     }
 
+    #[repr(C)]
+    struct XSelectionRequestEvent {
+        type_: c_int, serial: c_ulong, send_event: c_int, display: *mut c_void, owner: c_ulong,
+        requestor: c_ulong, selection: c_ulong, target: c_ulong, property: c_ulong, time: c_ulong,
+    }
+    #[repr(C)]
+    struct XSelectionEvent {
+        type_: c_int, serial: c_ulong, send_event: c_int, display: *mut c_void,
+        requestor: c_ulong, selection: c_ulong, target: c_ulong, property: c_ulong, time: c_ulong,
+    }
+    #[repr(C)]
+    struct XPropertyEvent {
+        type_: c_int, serial: c_ulong, send_event: c_int, display: *mut c_void, window: c_ulong,
+        atom: c_ulong, time: c_ulong, state: c_int,
+    }
+    /// Quien pide lo copiado puede cerrarse antes de recibirlo: no es motivo para
+    /// que se cierre el navegador, que es lo que Xlib hace si no se le dice nada.
+    extern "C" fn shrug(_: *mut c_void, _: *mut c_void) -> c_int { 0 }
+
+    /// Las pruebas usan otro: no se toca lo que la persona tenga copiado.
+    const BOARD: &std::ffi::CStr = if cfg!(test) { c"TOBY_PRUEBA" } else { c"CLIPBOARD" };
+    const PROPERTY_NOTIFY: c_int = 28;
+    const SELECTION_CLEAR: c_int = 29;
+    const SELECTION_REQUEST: c_int = 30;
+    const SELECTION_NOTIFY: c_int = 31;
+    const PROPERTY_CHANGE_MASK: c_long = 1 << 22;
     const ZPIXMAP: c_int = 2;
     const KEY_PRESS: c_int = 2;
     const BUTTON_PRESS: c_int = 4;
@@ -1218,6 +1250,8 @@ mod imp {
         ibeam: c_ulong,
         sides: c_ulong,
         cursor: CursorShape,
+        /// Hora de la última tecla o clic, con la que se pide el portapapeles.
+        stamp: c_ulong,
     }
 
     impl Window {
@@ -1251,7 +1285,9 @@ mod imp {
                     | BUTTON_RELEASE_MASK
                     | POINTER_MOTION_MASK
                     | EXPOSURE_MASK
-                    | STRUCTURE_NOTIFY_MASK;
+                    | STRUCTURE_NOTIFY_MASK
+                    | PROPERTY_CHANGE_MASK;
+                XSetErrorHandler(Some(shrug));
                 XSelectInput(dpy, win, mask);
                 let wm_protocols = XInternAtom(dpy, c"WM_PROTOCOLS".as_ptr(), 0);
                 let wm_delete = XInternAtom(dpy, c"WM_DELETE_WINDOW".as_ptr(), 0);
@@ -1299,6 +1335,7 @@ mod imp {
                     ibeam,
                     sides,
                     cursor: CursorShape::Arrow,
+                    stamp: 0,
                 };
                 w.set_title(title);
                 XFlush(dpy);
@@ -1437,56 +1474,101 @@ mod imp {
             }
         }
 
+        fn atom(&self, name: &std::ffi::CStr) -> c_ulong { unsafe { XInternAtom(self.dpy, name.as_ptr(), 0) } }
+
+        /// Lo copiado, aquí o en otro programa: se le pide a quien lo tenga.
         pub fn get_clipboard(&self) -> Option<String> {
-            use std::process::{Command, Stdio};
-            let tries: [(&str, &[&str]); 2] = [
-                ("xclip", &["-selection", "clipboard", "-o"]),
-                ("xsel", &["-b", "--output"]),
-            ];
-            for (cmd, args) in tries {
-                if let Ok(out) = Command::new(cmd)
-                    .args(args)
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output()
-                {
-                    if out.status.success() {
-                        if let Ok(s) = String::from_utf8(out.stdout) {
-                            if !s.is_empty() {
-                                return Some(s);
-                            }
-                        }
+            let mine = || FALLBACK_CLIP.lock().ok().map(|s| s.clone()).filter(|s| !s.is_empty());
+            unsafe {
+                let clip = self.atom(BOARD);
+                let owner = XGetSelectionOwner(self.dpy, clip);
+                if owner == self.win { return mine() }
+                if owner == 0 { return None }
+                for kind in [self.atom(c"UTF8_STRING"), self.atom(c"STRING")] {
+                    if let Some(b) = self.ask_clipboard(clip, kind) {
+                        let text = if kind == self.atom(c"STRING") { String::from_utf8(b).unwrap_or_else(|e| e.into_bytes().iter().map(|c| *c as char).collect()) } else { String::from_utf8_lossy(&b).into_owned() };
+                        return Some(text).filter(|t| !t.is_empty());
                     }
                 }
+                None
             }
-            FALLBACK_CLIP.lock().ok().map(|s| s.clone())
         }
 
-        pub fn set_clipboard(&self, text: &str) {
-            use std::io::Write;
-            use std::process::{Command, Stdio};
-            if let Ok(mut fb) = FALLBACK_CLIP.lock() {
-                *fb = text.to_owned();
-            }
-            let tries: [(&str, &[&str]); 2] = [
-                ("xclip", &["-selection", "clipboard", "-i"]),
-                ("xsel", &["-b", "--input"]),
-            ];
-            for (cmd, args) in tries {
-                if let Ok(mut child) = Command::new(cmd)
-                    .args(args)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(text.as_bytes());
-                    }
-                    let _ = child.wait();
-                    break;
+        unsafe fn ask_clipboard(&self, clip: c_ulong, kind: c_ulong) -> Option<Vec<u8>> {
+            let spot = self.atom(c"TOBY_PEGAR");
+            XDeleteProperty(self.dpy, self.win, spot);
+            XConvertSelection(self.dpy, clip, kind, spot, self.win, 0);
+            XFlush(self.dpy);
+            let ev = self.await_event(SELECTION_NOTIFY)?;
+            let n = &*(&ev as *const XEvent as *const XSelectionEvent);
+            if n.property == 0 { return None }
+            let (first, sort) = self.take_property(spot)?;
+            if sort != self.atom(c"INCR") { return Some(first) }
+            // Un texto muy largo llega por partes; la última, vacía.
+            let mut all = Vec::new();
+            loop {
+                loop {
+                    let ev = self.await_event(PROPERTY_NOTIFY)?;
+                    let p = &*(&ev as *const XEvent as *const XPropertyEvent);
+                    if p.atom == spot && p.state == 0 { break }
                 }
+                let (part, _) = self.take_property(spot)?;
+                if part.is_empty() || all.len() > 64 << 20 { return Some(all) }
+                all.extend(part);
             }
+        }
+
+        /// Espera un suceso concreto sin tocar los demás: como mucho, un segundo.
+        unsafe fn await_event(&self, kind: c_int) -> Option<XEvent> {
+            let start = std::time::Instant::now();
+            loop {
+                let mut ev: XEvent = std::mem::zeroed();
+                if XCheckTypedWindowEvent(self.dpy, self.win, kind, &mut ev) != 0 { return Some(ev) }
+                if start.elapsed().as_millis() > 1000 { return None }
+                let mut fd = PollFd { fd: XConnectionNumber(self.dpy), events: 1, got: 0 };
+                poll(&mut fd, 1, 10);
+            }
+        }
+
+        unsafe fn take_property(&self, spot: c_ulong) -> Option<(Vec<u8>, c_ulong)> {
+            let mut out = Vec::new();
+            loop {
+                let (mut sort, mut format, mut count, mut left, mut data) = (0, 0, 0, 0, ptr::null_mut());
+                let ok = XGetWindowProperty(self.dpy, self.win, spot, (out.len() / 4) as c_long, 1 << 20, 0, 0, &mut sort, &mut format, &mut count, &mut left, &mut data);
+                if ok != 0 || sort == 0 { return None }
+                if format == 8 && !data.is_null() { out.extend_from_slice(std::slice::from_raw_parts(data, count as usize)) }
+                if !data.is_null() { XFree(data.cast()); }
+                if left == 0 || format != 8 || count == 0 { XDeleteProperty(self.dpy, self.win, spot); XFlush(self.dpy); return Some((out, sort)) }
+            }
+        }
+
+        /// Copiar: esta ventana lo guarda y se lo da a quien lo pida.
+        pub fn set_clipboard(&self, text: &str) {
+            if let Ok(mut fb) = FALLBACK_CLIP.lock() { *fb = text.to_owned() }
+            unsafe {
+                XSetSelectionOwner(self.dpy, self.atom(BOARD), self.win, self.stamp);
+                XFlush(self.dpy);
+            }
+        }
+
+        /// Otro programa quiere pegar lo que se copió aquí.
+        unsafe fn give_clipboard(&self, r: &XSelectionRequestEvent) {
+            let (all, utf8) = (self.atom(c"TARGETS"), self.atom(c"UTF8_STRING"));
+            let kinds = [utf8, self.atom(c"text/plain;charset=utf-8"), self.atom(c"text/plain"), self.atom(c"STRING")];
+            let spot = if r.property == 0 { r.target } else { r.property };
+            let mut done = spot;
+            if r.target == all {
+                let list = [all, kinds[0], kinds[1], kinds[2], kinds[3]];
+                XChangeProperty(self.dpy, r.requestor, spot, 4, 32, PROP_MODE_REPLACE, list.as_ptr().cast(), list.len() as c_int);
+            } else if kinds.contains(&r.target) {
+                let text = FALLBACK_CLIP.lock().map(|s| s.clone()).unwrap_or_default();
+                XChangeProperty(self.dpy, r.requestor, spot, r.target, 8, PROP_MODE_REPLACE, text.as_ptr(), text.len() as c_int);
+            } else { done = 0 }
+            let reply = XSelectionEvent { type_: SELECTION_NOTIFY, serial: 0, send_event: 1, display: self.dpy, requestor: r.requestor, selection: r.selection, target: r.target, property: done, time: r.time };
+            let mut ev: XEvent = std::mem::zeroed();
+            ptr::copy_nonoverlapping((&reply as *const XSelectionEvent).cast::<u8>(), (&mut ev as *mut XEvent).cast::<u8>(), std::mem::size_of::<XSelectionEvent>());
+            XSendEvent(self.dpy, r.requestor, 0, 0, &mut ev);
+            XFlush(self.dpy);
         }
 
         /// Sends an EWMH client message to the root window.
@@ -1629,6 +1711,7 @@ mod imp {
                     match ty {
                         KEY_PRESS => {
                             let ke = &mut xev as *mut XEvent as *mut XKeyEvent;
+                            self.stamp = (*ke).time;
                             let mut keysym: c_ulong = 0;
                             let mut buf = [0i8; 16];
                             let n = XLookupString(
@@ -1682,6 +1765,7 @@ mod imp {
                         }
                         BUTTON_PRESS => {
                             let be = &xev as *const XEvent as *const XKeyEvent;
+                            self.stamp = (*be).time;
                             match (*be).keycode {
                                 1 => self.events.push(Event::MouseDown(
                                     (*be).x as f32,
@@ -1707,6 +1791,8 @@ mod imp {
                                 .push(Event::MouseMove((*me).x as f32, (*me).y as f32));
                         }
                         EXPOSE => self.present(),
+                        SELECTION_REQUEST => self.give_clipboard(&*(&xev as *const XEvent as *const XSelectionRequestEvent)),
+                        SELECTION_CLEAR => if XGetSelectionOwner(self.dpy, self.atom(BOARD)) != self.win { if let Ok(mut s) = FALLBACK_CLIP.lock() { s.clear() } },
                         CONFIGURE_NOTIFY => {
                             let ce = &xev as *const XEvent as *const XConfigureEvent;
                             let nw = (*ce).width.max(1) as u32;
@@ -2546,5 +2632,20 @@ mod imp {
             msg_void_u8(self.view, "setNeedsDisplay:", 0);
             msg_void(pool, "drain");
         }
+    }
+}
+
+/// Necesita pantalla, así que se pasa a mano: `cargo test -- --ignored copied`.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore]
+fn what_is_copied_reaches_another_window() {
+    let long = "ñandú 🙂 ".repeat(100_000);
+    let mut a = Window::new("a", 100, 100).unwrap();
+    for text in ["Hola, ¿qué tal?\nDos líneas", long.as_str()] {
+        a.set_clipboard(text);
+        let other = std::thread::spawn(|| Window::new("b", 100, 100).unwrap().get_clipboard());
+        while !other.is_finished() { a.poll(); a.wait(5); }
+        assert!(other.join().unwrap().as_deref() == Some(text));
     }
 }

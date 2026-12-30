@@ -100,6 +100,8 @@ impl ElementData {
 
 pub struct Tree {
     pub elems: Vec<ElementData>,
+    /// Texto elegido con el ratón.
+    pub marked: crate::pick::Marked,
 }
 
 fn is_control(e: &ElementData) -> bool { matches!(e.tag.as_str(), "input" | "textarea" | "button" | "select") }
@@ -221,7 +223,7 @@ impl Tree {
                 }
             }
         }
-        Self { elems }
+        Self { elems, marked: Default::default() }
     }
 
     /// Pone en los controles lo que se ha escrito y marcado.
@@ -310,6 +312,8 @@ pub struct Rendered {
     /// Qué elemento se ve en cada sitio; manda el último pintado.
     pub hits: Vec<((f32, f32, f32, f32), usize)>,
     pub scrollers: Vec<Scroller>,
+    /// Los textos que se ven, para poder elegirlos.
+    pub spots: Vec<crate::pick::Spot>,
     pub content_height: f32,
 }
 
@@ -325,6 +329,8 @@ struct Painter<'a> {
     fields: Vec<FieldRect>,
     hits: Vec<((f32, f32, f32, f32), usize)>,
     scrollers: Vec<Scroller>,
+    spots: Vec<crate::pick::Spot>,
+    marked: &'a crate::pick::Marked,
     /// Lo que se pinta después, por encima de lo normal.
     layers: Vec<Layer>,
     /// Grupos transparentes que quedan: cada uno cuesta un lienzo.
@@ -364,6 +370,8 @@ pub fn paint_page(
         fields: Vec::new(),
         hits: Vec::new(),
         scrollers: Vec::new(),
+        spots: Vec::new(),
+        marked: &tree.marked,
         layers: Vec::new(),
         veils: MOST_VEILS,
         around: (0.0, 0.0),
@@ -378,6 +386,7 @@ pub fn paint_page(
         fields: p.fields,
         hits: p.hits,
         scrollers: p.scrollers,
+        spots: p.spots,
         content_height: p.bottom,
     }
 }
@@ -534,6 +543,13 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
         let px = base_x + b.x;
         let py = base_y + b.y;
         self.bottom = self.bottom.max(py + scroll_y + b.h);
+        if !g.no_pick && self.canvas.intersects(px, py, b.w.max(1.0), line_h) {
+            self.spots.push(crate::pick::Spot { frag: idx, key, area: (px, py, px + b.w, py + line_h) });
+            if let Some((from, to, more)) = self.marked.get(&idx).filter(|m| m.1 <= text.len()) {
+                let (l, r) = (fonts.measure(key, &text[..*from]), fonts.measure(key, &text[..*to]));
+                self.canvas.fill_rect(px + l, py, r - l + more, line_h, crate::edit::SELECTION_BG);
+            }
+        }
         if alpha_of(s.color) != 0 {
             let tw = fonts.measure(key, text);
             let baseline = self.canvas.draw_text(fonts, key, s.color, text, px, py, line_h);

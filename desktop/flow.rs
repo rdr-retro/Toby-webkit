@@ -32,6 +32,8 @@ pub struct Fragment {
     pub anon: bool,
     /// Sitio de una caja posicionada, que se coloca al final.
     pub holder: bool,
+    /// Saltos de línea escritos que van detrás de este texto.
+    pub breaks: u8,
 }
 
 /// Lo que impone quien contiene, con relleno y borde pero sin margen.
@@ -790,6 +792,7 @@ impl<'a> Flow<'a> {
                     let blank = self.leading(node).0;
                     let h = self.close_line(mark, n, &pieces, &mut line, &mut open, l - ox, room, used, y, align, strut);
                     y += if empty { blank } else { h };
+                    if let Some(last) = self.frags[mark].children.last().copied() { let b = &mut self.frags[last].breaks; *b = b.saturating_add(1).min(3) }
                     (used, empty, cutter) = (0.0, true, None);
                     for f in std::mem::take(&mut late) { self.float(mark, f, width, y, floats, (ox, oy)) }
                     (l, r) = floats.gap(oy + y, strut, ox, ox + width);

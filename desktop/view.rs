@@ -93,6 +93,12 @@ pub struct View {
     /// Elemento donde se ha apretado el botón, si la página ya lo sabe.
     pub held: Option<String>,
     pub held_at: (f32, f32),
+    /// Texto elegido, el de la página en orden y el que se ve.
+    pub pick: Option<crate::pick::Pick>,
+    pub bits: Vec<crate::pick::Bit>,
+    pub spots: Vec<crate::pick::Spot>,
+    /// La última vez que se apretó, dónde, y cuántas van seguidas.
+    pub pressed: (Option<Instant>, (f32, f32), u8),
     pub new_images: Vec<(String, u32, u32)>,
     /// Elemento que la página quiere que se vea, en cuanto esté colocado.
     pub reveal: Option<String>,
@@ -151,6 +157,10 @@ impl View {
             told_mouse: (-100.0, -100.0),
             held: None,
             held_at: (0.0, 0.0),
+            pick: None,
+            bits: Vec::new(),
+            spots: Vec::new(),
+            pressed: (None, (0.0, 0.0), 0),
             new_images: Vec::new(),
             reveal: None,
             touched: None,
@@ -194,6 +204,8 @@ impl View {
         self.new_images.clear();
         self.reveal = None;
         self.touched = None;
+        self.pick = None;
+        self.spots.clear();
         self.held = None;
         self.sent = 0;
         (self.page_id, page_room(self.size, self.top))
@@ -212,6 +224,7 @@ impl View {
         self.mouse = (x, y);
         self.fields.pressed = None;
         if self.fields.popup.is_some() { return }
+        self.pick_from(x, y);
         match self.live_field(x, y).cloned() {
             Some(r) => if let Some(view) = &self.view { self.fields.press(&r, x, y, &view.tree, &self.fonts); }
             None => { self.fields.blur(); }
@@ -229,11 +242,53 @@ impl View {
     /// Se mueve con el botón apretado: elige texto.
     pub fn drag(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
+        self.pick_to(x, y);
         if let Some(view) = &self.view { self.paint_dirty |= self.fields.drag(&self.seen, x, y, &view.tree, &self.fonts) }
+    }
+    /// Empieza a elegir texto, salvo en un campo o donde la página no deja.
+    fn pick_from(&mut self, x: f32, y: f32) {
+        let again = self.pressed.0.is_some_and(|t| t.elapsed() < Duration::from_millis(450)) && (x - self.pressed.1.0).hypot(y - self.pressed.1.1) < 5.0;
+        self.pressed = (Some(Instant::now()), (x, y), if again { self.pressed.2 % 3 + 1 } else { 1 });
+        self.pick = None;
+        let Some(view) = self.view.as_ref().filter(|_| self.fields_page == self.page_id && !self.layout_dirty) else { return };
+        if self.live_field(x, y).is_some() || self.hit(x, y).is_some_and(|n| view.tree.elems[n].style.layout.no_pick) { return }
+        self.bits = crate::pick::index(&view.tree.elems, &self.frags, self.root);
+        self.pick = crate::pick::Pick::start(&self.spots, &self.bits, &self.frags, &self.fonts, (x, y), self.pressed.2);
+    }
+    fn pick_to(&mut self, x: f32, y: f32) {
+        let Some(p) = self.pick.as_mut().filter(|p| p.dragging) else { return };
+        if p.is_empty() && (x - self.pressed.1.0).hypot(y - self.pressed.1.1) < 3.0 { return }
+        self.paint_dirty |= p.follow(&self.spots, &self.bits, &self.frags, &self.fonts, (x, y));
+        // Al llegar al borde, la página sigue.
+        let (top, low) = (self.top + 12.0, self.size.1 as f32 - 12.0);
+        if y < top { self.scroll_by((y - top).max(-60.0)) } else if y > low { self.scroll_by((y - low).min(60.0)) }
+    }
+    pub fn unpick(&mut self) { if self.pick.take().is_some() { self.paint_dirty = true } }
+    /// Lo que hay elegido en la página.
+    pub fn picked(&self) -> Option<String> {
+        let (view, p) = (self.view.as_ref()?, self.pick.as_ref().filter(|p| !p.is_empty())?);
+        Some(p.text(&view.tree.elems, &self.bits, &self.frags)).filter(|t| !t.is_empty())
+    }
+    pub fn over_text(&self, x: f32, y: f32) -> bool {
+        self.spots.iter().any(|s| x >= s.area.0 && x <= s.area.2 && y >= s.area.1 && y <= s.area.3)
+    }
+    fn pick_key(&mut self, key: Key, ctrl: bool, alt: bool, clip: &mut dyn FnMut(Option<String>) -> Option<String>) -> bool {
+        match key {
+            Key::Char(c) if ctrl && !alt && c.eq_ignore_ascii_case(&'c') => { let Some(t) = self.picked() else { return false }; clip(Some(t)); true }
+            Key::Char(c) if ctrl && !alt && c.eq_ignore_ascii_case(&'a') => {
+                let Some(view) = &self.view else { return false };
+                self.bits = crate::pick::index(&view.tree.elems, &self.frags, self.root);
+                self.pick = crate::pick::Pick::all(&self.bits);
+                self.paint_dirty = true;
+                true
+            }
+            _ => false,
+        }
     }
     /// Se suelta donde ya no vale un clic.
     pub fn let_go(&mut self, x: f32, y: f32) {
         if let Some(f) = &mut self.fields.focus { f.edit.dragging = false }
+        if let Some(p) = &mut self.pick { p.dragging = false }
         if let Some(target) = self.held.take() { self.whisper(web::live::Act::Up { target, at: (x, y - self.top) }) }
     }
 
@@ -268,6 +323,9 @@ impl View {
     }
 
     pub fn click(&mut self, x: f32, y: f32, pressed: Option<usize>) {
+        // Arrastrar para elegir texto no es pulsar lo que haya debajo.
+        let from = self.pressed.1;
+        if self.pick.as_ref().is_some_and(|p| p.dragging && !p.is_empty()) && (x - from.0).hypot(y - from.1) > 5.0 { return }
         let Some(n) = self.hit(x, y) else { return };
         let Some(link) = self.view.as_ref().map(|v| v.tree.elems[n].link.clone()) else { return };
         let field = self.live_field(x, y).filter(|r| pressed == Some(r.control)).map(|r| (r.control, r.elem.map(|_| r.area)));
@@ -484,7 +542,7 @@ impl View {
         let base = self.current_url.clone();
         let before = self.fields.focus.as_ref().map(|f| (f.control, f.edit.text.clone()));
         let out = self.fields.key(key, ctrl, alt, shift, &view.tree, &self.fonts, &self.seen, &base, clip);
-        if out == Outcome::Ignored { return false }
+        if out == Outcome::Ignored { return self.pick_key(key, ctrl, alt, clip) }
         let at = before.as_ref().map(|b| b.0);
         let target = at.and_then(|i| self.fields.controls.get(i)).map(|c| c.handle.clone()).filter(|h| !h.is_empty() && self.open.is_some());
         match (out, target, before) {
@@ -646,10 +704,13 @@ impl View {
                     );
                     self.frags = frags;
                     self.root = root;
+                    self.spots.clear();
+                    if self.pick.is_some() { self.bits = crate::pick::index(&view.tree.elems, &self.frags, self.root) }
                 }
                 self.tell_boxes();
                 self.layout_dirty = false;
             }
+            if let Some(view) = &mut self.view { view.tree.marked = self.pick.as_ref().map(|p| p.marked(&self.bits, &self.frags)).unwrap_or_default() }
             if let Some(view) = &self.view {
                 if let Some(sy) = self.restore_scroll.take() {
                     self.scroll_y = sy;
@@ -694,6 +755,7 @@ impl View {
                 }
                 self.hits = rendered.hits;
                 self.scrollers = rendered.scrollers;
+                self.spots = rendered.spots;
                 self.fields.paint_popup(&mut rendered.canvas, &self.fonts, (w, h), self.mouse);
                 Some(rendered.canvas)
             } else {

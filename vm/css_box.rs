@@ -108,6 +108,8 @@ pub(crate) struct Geometry {
     pub origin_px: (f32, f32),
     /// `appearance: none`: sin los adornos de un control.
     pub bare: bool,
+    /// `user-select: none`: su texto no se elige con el ratón.
+    pub no_pick: bool,
     /// Recortada del todo (`clip: rect(0 0 0 0)`): está, pero no se ve.
     pub clipped: [bool; 2],
     pub wrap: bool,
@@ -179,7 +181,7 @@ impl Default for Geometry {
             hidden: false, overflow_hidden: false, scrolls: false, untouchable: false, pointer: false, max_height: None,
             flex_grow: 0., flex_shrink: 1., align_self: 0, order: 0,
             z_index: 0, z_set: false, shadow: None, translate: (0., 0.),
-            translate_pct: (0., 0.), weight: 0, letter: 0., rotate: 0., scale: (1., 1.), shadows: Vec::new(), origin: (0.5, 0.5), origin_px: (0., 0.), bare: false, clipped: [false; 2], wrap: false, min_pct: None, bg_image: String::new(),
+            translate_pct: (0., 0.), weight: 0, letter: 0., rotate: 0., scale: (1., 1.), shadows: Vec::new(), origin: (0.5, 0.5), origin_px: (0., 0.), bare: false, no_pick: false, clipped: [false; 2], wrap: false, min_pct: None, bg_image: String::new(),
             text_transform: 0,
             family: 0, mono: false, list_style: 1, list_item: false, contents: false, moves: false,
             pre_kind: 0, dots: false, off: Offsets::default(), pad_pct: [None; 4], margin_pct: [None; 4], row_gap: 0., reverse: false,
@@ -293,6 +295,7 @@ impl Style {
                 let kind = el.attr("type").unwrap_or("").to_ascii_lowercase();
                 let btn = t == "button" || matches!(kind.as_str(), "submit" | "button" | "reset");
                 self.display = Display::InlineBlock;
+                g.no_pick = true;
                 // La letra de los controles no es la de la página.
                 (self.size, self.bold, self.color) = (40. / 3. * d, false, 0xff000000);
                 (g.weight, g.letter, g.italic, g.mono, g.family, g.line, g.text_transform) = (0, 0., false, false, 0, None, 0);
@@ -463,7 +466,7 @@ impl Style {
     pub(super) fn keyword(&mut self, k: &str, v: &str, parent: &Style) -> bool {
         let same = v.eq_ignore_ascii_case("inherit");
         // Las que se heredan solas vuelven a lo del padre también con `unset`.
-        let flows = matches!(k, "color" | "font-size" | "font-weight" | "font-style" | "font" | "font-family" | "line-height" | "letter-spacing" | "text-align" | "text-transform" | "white-space" | "visibility" | "pointer-events" | "cursor" | "list-style" | "list-style-type" | "fill");
+        let flows = matches!(k, "color" | "font-size" | "font-weight" | "font-style" | "font" | "font-family" | "line-height" | "letter-spacing" | "text-align" | "text-transform" | "white-space" | "visibility" | "user-select" | "-webkit-user-select" | "-moz-user-select" | "pointer-events" | "cursor" | "list-style" | "list-style-type" | "fill");
         let from = if same || flows && matches!(v, "unset" | "revert" | "revert-layer") { parent.clone() }
             else if matches!(v, "initial" | "unset" | "revert" | "revert-layer") { Style { size: self.size, viewport: self.viewport, ..Style::default() } }
             else { return false };
@@ -505,6 +508,7 @@ impl Style {
             "opacity" => g.opacity = f.opacity,
             "overflow" => (g.overflow_hidden, g.scrolls) = (f.overflow_hidden, f.scrolls),
             "appearance" | "-webkit-appearance" | "-moz-appearance" => g.bare = f.bare,
+            "user-select" | "-webkit-user-select" | "-moz-user-select" => g.no_pick = f.no_pick,
             "clip" => g.clipped[0] = f.clipped[0],
             "clip-path" => g.clipped[1] = f.clipped[1],
             "pointer-events" => g.untouchable = f.untouchable,
@@ -983,6 +987,7 @@ impl Style {
                 if k != "overflow-x" { self.layout.scrolls = matches!(y.trim(), "auto" | "scroll") }
             }
             "appearance" | "-webkit-appearance" | "-moz-appearance" => self.layout.bare = v == "none",
+            "user-select" | "-webkit-user-select" | "-moz-user-select" => self.layout.no_pick = v == "none",
             "clip" => self.layout.clipped[0] = v.strip_prefix("rect(").and_then(|v| v.strip_suffix(')')).is_some_and(|v| {
                 let n: Vec<f32> = v.split([' ', ',']).filter(|w| !w.is_empty()).filter_map(|w| w.trim_end_matches("px").parse().ok()).collect();
                 n.len() == 4 && (n[2] <= n[0] || n[1] <= n[3])

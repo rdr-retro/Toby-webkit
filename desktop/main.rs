@@ -56,6 +56,7 @@ mod heap;
 mod flow;
 mod layout;
 mod paint;
+mod pick;
 mod view;
 mod window;
 mod woff;
@@ -719,6 +720,7 @@ impl Browser {
         {
             return CursorShape::Hand;
         }
+        if act == MenuAction::PassToPage && !self.menu.is_active() && self.v.over_text(x, y) { return CursorShape::IBeam }
         CursorShape::Arrow
     }
 
@@ -1491,6 +1493,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
 
                     match key {
                         Key::Escape => {
+                            browser.v.unpick();
                             browser.tell(web::live::Act::Key { target: None, key: "Escape".into() }, After::Nothing, Some(&win));
                             if browser.menu.tabs_view {
                                 browser.menu.hide_tabs_view();
@@ -2071,6 +2074,45 @@ mod tests {
         assert_eq!((at(120, 160), at(150, 160)), (0xff0000, 0xffffff), "un dibujo no se sale de su caja");
         assert_eq!((at(410, 10), at(440, 10), at(470, 10)), (0xffffff, 0xffffff, 0xff0000), "recortada del todo no se ve");
         assert_ne!(at(320, 50), 0xff0000, "cerrado no enseña lo de dentro");
+    }
+
+    #[test]
+    fn text_of_a_page_is_picked_with_the_mouse_and_copied() {
+        let html = "<!doctype html><body style='margin:0;font-size:20px;line-height:30px'>\
+            <p style='margin:0;width:230px'>Una frase <b>muy</b> larga que ocupa dos<br>o tres renglones</p>\
+            <div style='user-select:none'>nada</div><button>boton</button><h2 id=h style='margin:20px 0'><a id=l href='/otra'>Un enlace</a></h2><table><td>uno<td>dos</table><script>1</script>";
+        let (mut b, _rx) = alive(html);
+        b.render_frame();
+        let find = |b: &Browser, t: &str| b.spots.iter().find_map(|s| { let x = b.frags[s.frag].text.as_deref()?; let i = x.find(t)?; Some((s.area.0 + b.fonts.measure(s.key, &x[..i]) + 1.0, (s.area.1 + s.area.3) / 2.0, s.area.0 + b.fonts.measure(s.key, &x[..i + t.len()]) + 1.0)) }).unwrap_or_else(|| panic!("no se ve {t}"));
+        let drag = |b: &mut Browser, from: (f32, f32), to: (f32, f32)| { b.v.pressed.0 = None; b.handle_mouse_down(from.0, from.1); b.handle_mouse_move((from.0 + to.0) / 2.0, to.1); b.handle_mouse_move(to.0, to.1); b.handle_mouse_up(to.0, to.1, None); b.render_frame() };
+        let (a, z) = (find(&b, "frase"), find(&b, "tres"));
+        let before = b.render_frame().to_framebuffer();
+        let after = drag(&mut b, (a.0, a.1), (z.2, z.1)).to_framebuffer();
+        assert_eq!(b.picked().unwrap(), "frase muy larga que ocupa dos\no tres");
+        assert_ne!(before, after, "se ve lo elegido");
+        drag(&mut b, (z.2, z.1), (a.0, a.1));
+        assert_eq!(b.picked().unwrap(), "frase muy larga que ocupa dos\no tres", "también hacia atrás");
+        // Al cambiar de ancho los renglones son otros y lo elegido, lo mismo.
+        b.v.size.0 = 160; b.v.layout_dirty = true; b.render_frame();
+        assert_eq!(b.picked().unwrap(), "frase muy larga que ocupa dos\no tres");
+        b.v.size.0 = b.win_size.0; b.v.layout_dirty = true; b.render_frame();
+        // Dos veces, la palabra; tres, el párrafo; una, nada.
+        let m = find(&b, "larga");
+        b.v.pressed.0 = None;
+        for (n, want) in [None, Some("larga"), Some("Una frase muy larga que ocupa dos\no tres renglones")].into_iter().enumerate() {
+            b.handle_mouse_down(m.0 + 8.0, m.1); b.handle_mouse_up(m.0 + 8.0, m.1, None);
+            assert_eq!(b.picked().as_deref(), want, "{}", n + 1);
+        }
+        // Arrastrar sobre un enlace elige; no lo abre.
+        let l = find(&b, "enlace");
+        drag(&mut b, (l.0, l.1), (l.2, l.1));
+        assert_eq!((b.picked().as_deref(), b.current_url.as_str()), (Some("enlace"), "https://e.org/dir/"));
+        let mut kept = None;
+        assert!(b.v.field_key(Key::Char('a'), true, false, false, &mut |_| None));
+        assert!(b.v.field_key(Key::Char('c'), true, false, false, &mut |t| { kept = t; None }));
+        assert_eq!(kept.unwrap(), "Una frase muy larga que ocupa dos\no tres renglones\n\nUn enlace\n\nuno\tdos");
+        b.v.unpick();
+        assert!(!b.v.field_key(Key::Char('c'), true, false, false, &mut |_| panic!("nada que copiar")));
     }
 
     #[test]
