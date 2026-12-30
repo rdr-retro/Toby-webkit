@@ -51,12 +51,16 @@ mod keys;
 mod marks;
 mod fields;
 mod fonts;
+mod heap;
 mod flow;
 mod layout;
 mod paint;
 mod view;
 mod window;
 mod woff;
+
+#[global_allocator]
+static HEAP: heap::Own = heap::Own;
 
 use chrome::MenuAction;
 use fields::{Fields, Outcome};
