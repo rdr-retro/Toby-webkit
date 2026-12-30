@@ -102,6 +102,10 @@ pub(crate) struct Geometry {
     pub shadow: Option<(f32, f32, f32, u32)>,
     /// Todas las sombras de fuera: dx, dy, borroso, lo que crece y color.
     pub shadows: Vec<(f32, f32, f32, f32, u32)>,
+    /// Las que van por dentro del borde (`inset`).
+    pub insets: Vec<(f32, f32, f32, f32, u32)>,
+    /// Letras que caben en un campo si nadie dice su ancho.
+    pub letters: f32,
     /// translate en px y en % del propio tamaño.
     pub translate: (f32, f32),
     pub translate_pct: (f32, f32),
@@ -179,7 +183,7 @@ impl Default for Geometry {
             hidden: false, overflow_hidden: false, scrolls: false, untouchable: false, pointer: false, max_height: None,
             flex_grow: 0., flex_shrink: 1., align_self: 0, order: 0,
             z_index: 0, z_set: false, shadow: None, translate: (0., 0.),
-            translate_pct: (0., 0.), weight: 0, letter: 0., rotate: 0., scale: (1., 1.), shadows: Vec::new(), origin: (0.5, 0.5), origin_px: (0., 0.), bare: false, shrinks: false, motion: (None, false), no_pick: false, clipped: [false; 2], wrap: false, min_pct: None, 
+            translate_pct: (0., 0.), weight: 0, letter: 0., rotate: 0., scale: (1., 1.), shadows: Vec::new(), insets: Vec::new(), letters: 20., origin: (0.5, 0.5), origin_px: (0., 0.), bare: false, shrinks: false, motion: (None, false), no_pick: false, clipped: [false; 2], wrap: false, min_pct: None, 
             text_transform: 0,
             family: 0, mono: false, list_style: 1, list_item: false, contents: false, moves: false,
             pre_kind: 0, dots: false, off: Offsets::default(), pad_pct: [None; 4], margin_pct: [None; 4], row_gap: 0., reverse: false,
@@ -327,7 +331,7 @@ impl Style {
                     g.border_box = btn || kind == "search";
                     if !btn && t != "select" {
                         let cols = el.attr("size").or_else(|| el.attr("cols")).and_then(|n| n.parse::<u16>().ok()).unwrap_or(20);
-                        self.width = Some(cols as f32 * self.size * 0.55);
+                        g.letters = cols as f32;
                     }
                 }
             }
@@ -897,15 +901,15 @@ impl Style {
             "order" => self.layout.order = v.parse().unwrap_or(0),
             "z-index" => { let n = v.parse::<f64>().ok().map(|n| n.clamp(-2147483648., 2147483647.) as i32); (self.layout.z_index, self.layout.z_set) = (n.unwrap_or(0), n.is_some()) }
             "box-shadow" => {
-                let mut list = Vec::new();
+                let (mut list, mut inner) = (Vec::new(), Vec::new());
                 for one in split(v, ',') {
                     let parts: Vec<&str> = split(one, ' ').into_iter().map(str::trim).filter(|w| !w.is_empty()).collect();
-                    if parts.contains(&"inset") { continue }
                     let nums: Vec<f32> = parts.iter().filter_map(|w| if *w == "0" { Some(0.) } else { positive(w).or_else(|| px(w)) }).collect();
                     let col = parts.iter().find_map(|w| color(w)).unwrap_or(self.color);
-                    if nums.len() >= 2 && col >> 24 != 0 { list.push((nums[0], nums[1], nums.get(2).copied().unwrap_or(0.).max(0.), nums.get(3).copied().unwrap_or(0.), col)) }
+                    if nums.len() >= 2 && col >> 24 != 0 { if parts.contains(&"inset") { &mut inner } else { &mut list }.push((nums[0], nums[1], nums.get(2).copied().unwrap_or(0.).max(0.), nums.get(3).copied().unwrap_or(0.), col)) }
                 }
                 self.layout.shadows = list;
+                self.layout.insets = inner;
                 self.layout.shadow = self.layout.shadows.first().map(|s| (s.0, s.1, s.2, s.4));
             }
             "transform" => {

@@ -256,6 +256,22 @@ fn origin_of(url: &str) -> Option<(String, String)> {
     split_url(url).map(|(s, a, _)| (s, a))
 }
 
+/// De qué sitio a qué otro va una petición, como lo dice `Sec-Fetch-Site`. Los
+/// servidores lo miran para no atender lo que otra página pide sin permiso.
+fn relation(from: Option<&str>, to: &str) -> &'static str {
+    let Some(from) = from else { return "none" };
+    if origin_of(from) == origin_of(to) { return "same-origin" }
+    let own = |u: &str| {
+        let (scheme, _, host) = split_url(u)?;
+        let parts: Vec<&str> = host.split('.').collect();
+        if parts.iter().all(|p| p.parse::<u8>().is_ok()) || parts.len() < 2 { return Some((scheme, host)) }
+        // `ejemplo.co.uk`: el sitio son tres partes y no dos.
+        let n = if parts.len() > 2 && parts[parts.len() - 1].len() == 2 && matches!(parts[parts.len() - 2], "co" | "com" | "org" | "net" | "gov" | "gob" | "edu" | "ac" | "or" | "ne") { 3 } else { 2 };
+        Some((scheme, parts[parts.len() - n..].join(".")))
+    };
+    if own(from).is_some() && own(from) == own(to) { "same-site" } else { "cross-site" }
+}
+
 fn default_path_of(url: &str) -> String {
     if let Some(sep) = url.find("://") {
         let rest = &url[sep + 3..];
@@ -394,6 +410,8 @@ pub fn exchange(ask: &NetAsk) -> Result<NetReply, String> {
         cmd.arg("-b").arg(&mine).arg("-c").arg(&mine);
     }
     if let Some(from) = referer(&ask.from, &ask.url) { cmd.arg("-e").arg(from); }
+    let near = relation(Some(&ask.from), &ask.url);
+    for h in [format!("Sec-Fetch-Site: {near}"), format!("Sec-Fetch-Mode: {}", if near == "same-origin" { "same-origin" } else { "cors" }), "Sec-Fetch-Dest: empty".into()] { cmd.arg("-H").arg(h); }
     match (&ask.body, ask.method.as_str()) {
         (_, "HEAD") => { cmd.arg("-I"); }
         (Some(b), m) => {
@@ -769,6 +787,7 @@ fn carry(url: &str, jar: Option<&Path>, body: Option<&(String, Vec<u8>)>, image:
         cmd.args(["-H", &format!("Origin: {}", from.as_deref().unwrap_or("null"))]);
     }
     if !image { cmd.args(["-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"]); }
+    if !image { for h in [format!("Sec-Fetch-Site: {}", relation(referer.as_deref(), url)), "Sec-Fetch-Mode: navigate".into(), "Sec-Fetch-Dest: document".into()] { cmd.arg("-H").arg(h); } }
     if let Some(r) = referer {
         cmd.arg("-e").arg(r);
     }
@@ -1442,6 +1461,11 @@ mod tests {
         let _ = fs::remove_file(&jar);
     }
 
+    #[test]
+    fn a_request_says_how_far_it_goes() {
+        for (a, b, want) in [("https://a.b.org/x", "https://a.b.org/y", "same-origin"), ("https://a.b.org/", "https://c.b.org/", "same-site"), ("http://b.org/", "https://b.org/", "cross-site"), ("https://a.co.uk/", "https://b.co.uk/", "cross-site"), ("https://x.a.co.uk/", "https://a.co.uk/", "same-site"), ("http://127.0.0.1:1/", "http://127.0.0.1:2/", "same-site"), ("http://10.0.0.1/", "http://9.0.0.1/", "cross-site")] { assert_eq!(relation(Some(a), b), want, "{a} {b}") }
+        assert_eq!(relation(None, "https://a.org/"), "none");
+    }
     #[test]
     fn cookies_of_parallel_requests_are_joined() {
         let row = |n: &str, v: &str| format!("a.org\tFALSE\t/\tFALSE\t0\t{n}\t{v}\n");

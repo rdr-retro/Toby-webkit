@@ -470,6 +470,26 @@ impl Canvas {
         self.pixmap.fill_rect(all, &paint, Transform::identity(), mask.as_deref());
     }
 
+    /// Sombra por dentro: lo que queda entre la caja y otra más pequeña, movida.
+    /// Borrosa, en varias capas.
+    pub fn draw_inner_shadow(&mut self, (x, y, w, h): (f32, f32, f32, f32), round: Round, (dx, dy, blur, grow, color): (f32, f32, f32, f32, u32)) {
+        if w <= 0.0 || h <= 0.0 || !self.intersects(x, y, w, h) { return }
+        let steps = if blur < 0.5 { 1 } else { (blur.ceil() as usize).clamp(2, 16) };
+        let each = 1.0 - (1.0 - (alpha_of(color) as f32 / 255.0).min(0.999)).powf(1.0 / steps as f32);
+        let tone = color & 0xff_ffff | ((each * 255.0).round() as u32) << 24;
+        self.push_clip(x, y, w, h, round);
+        for i in 0..steps {
+            let k = grow + if steps == 1 { 0.0 } else { blur * ((i as f32 + 0.5) / steps as f32 - 0.5) };
+            let (l, t, r, b) = (x + dx + k, y + dy + k, x + dx + w - k, y + dy + h - k);
+            let mut p = PathBuilder::new();
+            let far = dx.abs().max(dy.abs()) + blur + grow.abs() + 2.0;
+            if let Some(r) = Rect::from_ltrb(x - far, y - far, x + w + far, y + h + far) { p.push_rect(r) }
+            if r > l && b > t { if let Some(i) = round_rect_path(l, t, r - l, b - t, round.less([k.max(0.0); 4])) { p.push_path(&i) } }
+            if let Some(p) = p.finish() { self.fill(&p, tone, FillRule::EvenOdd) }
+        }
+        self.pop_clip();
+    }
+
     /// Sombra de una caja: dx, dy, borroso, lo que crece y color. Debajo de la
     /// caja no se pinta, por si es transparente.
     pub fn draw_shadow(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, (dx, dy, blur, grow, color): (f32, f32, f32, f32, u32)) {

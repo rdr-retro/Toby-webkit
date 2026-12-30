@@ -175,6 +175,10 @@ impl<'a> Flow<'a> {
 
     fn replaced(&self, n: usize) -> bool { matches!(self.elems[n].tag.as_str(), "img" | "svg" | "video" | "input" | "textarea" | "select" | "canvas") || matches!(self.elems[n].tag.as_str(), "button" | "iframe") && self.elems[n].children.is_empty() }
 
+    /// Tiene medida propia y no se estira: una imagen sí, un campo o un botón no.
+    pub(super) fn rigid(&self, n: usize) -> bool { self.replaced(n) && !self.control(n) }
+    pub(super) fn control(&self, n: usize) -> bool { let e = &self.elems[n]; matches!(e.tag.as_str(), "button" | "select" | "textarea") || e.tag == "input" && !matches!(e.kind.as_str(), "checkbox" | "radio" | "range" | "image" | "color") }
+
     /// Medida propia de imágenes y controles.
     fn natural(&self, n: usize) -> (f32, f32) {
         let e = &self.elems[n];
@@ -199,7 +203,8 @@ impl<'a> Flow<'a> {
             _ if matches!(e.kind.as_str(), "button" | "submit" | "reset") || e.tag == "button" => {
                 (self.fonts.measure(f, if e.label.is_empty() { &e.value } else { &e.label }), line)
             }
-            _ => (150.0, line),
+            // Un campo mide lo que las letras que caben en él.
+            _ => (e.style.layout.letters * e.style.size * 0.55, line),
         }
     }
 

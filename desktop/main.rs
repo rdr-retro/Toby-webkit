@@ -2368,6 +2368,21 @@ mod tests {
     }
 
     #[test]
+    fn fields_and_buttons_fill_their_column() {
+        let html = "<!doctype html><style>body{margin:0}form{display:flex;flex-direction:column;width:300px}section{display:grid;width:300px}*{box-sizing:border-box}</style><form><input id=a><input id=b type=submit value=ya><button id=c>Entrar</button><button id=d style='align-self:flex-start'>x</button><input id=e type=checkbox></form><section><input id=f><button id=g>Entrar</button></section><input id=h style='display:block'><div id=s style='width:50px;height:50px;border-radius:5px;box-shadow:inset 0 0 0 2px #f00'></div><script>1</script>";
+        let (mut b, _rx) = alive(html);
+        let c = b.render_frame().to_framebuffer();
+        let v = b.view.as_ref().unwrap();
+        let list = layout::boxes(&v.tree, &b.frags, b.root);
+        let of = |id: &str| { let h = &v.tree.elems.iter().find(|e| e.id == id).unwrap().handle; list.iter().find(|x| x.0 == *h).unwrap().1 };
+        for id in ["a", "b", "c", "f", "g"] { assert_eq!(of(id)[2], 300.0, "{id}") }
+        assert!(of("d")[2] < 60.0 && of("e")[2] < 20.0 && (120.0..220.0).contains(&of("h")[2]), "{:?}", of("h"));
+        let s = of("s");
+        let at = |x: f32, y: f32| c[((s[1] + y) as usize + chrome::TOP_PAD as usize) * b.win_size.0 as usize + (s[0] + x) as usize] & 0xff_ffff;
+        assert_eq!((at(25.0, 1.0), at(1.0, 25.0), at(25.0, 25.0)), (0xff0000, 0xff0000, 0xffffff), "sombra por dentro");
+    }
+
+    #[test]
     fn many_turned_boxes_are_all_turned() {
         let one = "<b style='display:inline-block;width:20px;height:4px;background:#f00;transform:rotate(90deg)'></b>";
         let (mut b, _rx) = alive(&format!("<!doctype html><body style='margin:0;line-height:30px;width:400px'>{}<script>1</script>", one.repeat(60)));

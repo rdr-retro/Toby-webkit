@@ -633,6 +633,8 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
         crate::shade::paint_backdrop(&g.bg, area, round.less(bws), images, self.cache, &mut self.canvas);
     }
 
+    for sh in g.insets.iter().rev() { self.canvas.draw_inner_shadow((left + bws[3], top + bws[0], w - bws[1] - bws[3], h - bws[0] - bws[2]), round.less(bws), *sh) }
+
     let key = e.font_key();
     if control {
         paint_static_control(e, key, fonts, &mut self.canvas, left, top, w, h, bws, b.children.len(), s.color);

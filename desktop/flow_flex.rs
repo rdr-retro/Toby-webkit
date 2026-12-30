@@ -205,7 +205,7 @@ impl<'a> Flow<'a> {
                         1 => (tall - h) / 2.0,
                         2 => tall - h,
                         0 => {
-                            if own.is_some_and(|s| s.height.is_none() && s.layout.height_pct.is_none()) && !self.replaced(self.frags[f].node) { self.stretch(f, tall) }
+                            if own.is_some_and(|s| s.height.is_none() && s.layout.height_pct.is_none()) && !self.rigid(self.frags[f].node) { self.stretch(f, tall) }
                             0.0
                         }
                         _ => 0.0,
@@ -234,7 +234,10 @@ impl<'a> Flow<'a> {
             let e = i.node.map(|c| self.edges(c, width));
             let base = own.and_then(|s| s.layout.basis_pct.and_then(|p| Some(height? * p / 100.0 + s.layout.off.basis)).or(s.layout.basis.filter(|b| *b > 0.0)));
             let base = base.map(|b| b + e.as_ref().map_or(0.0, |e| e.m[0] + e.m[2]));
-            frags.push(self.item(n, *i, width, height, i.node.is_none().then_some(width).filter(|_| wide), base, !wide));
+            // Un campo o un botón también llenan el ancho, hasta su máximo.
+            let filled = i.node.is_none_or(|c| self.control(c) && self.elems[c].style.width.is_none() && self.elems[c].style.layout.width_pct.is_none());
+            let most = own.and_then(|s| s.layout.max_pct.map(|p| width * p / 100.0 + s.layout.off.max).or(s.layout.max_width)).unwrap_or(f32::MAX);
+            frags.push(self.item(n, *i, width, height, (filled && wide).then_some(width.min(most)), base, !wide));
         }
         let gaps = g.row_gap * frags.len().saturating_sub(1) as f32;
         let sum = |s: &Self| frags.iter().map(|f| s.frags[*f].h).sum::<f32>() + gaps;
@@ -395,7 +398,7 @@ impl<'a> Flow<'a> {
             let own = i.node.map(|c| &elems[c].style);
             let js = own.map_or(0, |s| s.layout.justify_self);
             let js = choose(js, g.justify_items);
-            let auto = own.is_some_and(|s| s.width.is_some() || s.layout.width_pct.is_some() || s.layout.auto_margin[1] || s.layout.auto_margin[3]) || i.node.is_some_and(|c| self.replaced(c));
+            let auto = own.is_some_and(|s| s.width.is_some() || s.layout.width_pct.is_some() || s.layout.auto_margin[1] || s.layout.auto_margin[3]) || i.node.is_some_and(|c| self.rigid(c));
             let full = js == 0 && !auto;
             // El máximo escrito también vale para una caja estirada.
             let most = own.and_then(|s| s.layout.max_pct.map(|p| room * p / 100.0 + s.layout.off.max).or(s.layout.max_width)).is_none_or(|m| m >= room);
@@ -420,7 +423,7 @@ impl<'a> Flow<'a> {
             let js = choose(own.map_or(0, |s| s.layout.justify_self), g.justify_items);
             let al = choose(own.map_or(0, |s| s.layout.align_self), g.items);
             let a = own.map_or([false; 4], |s| s.layout.auto_margin);
-            if al == 0 && !a[0] && !a[2] && own.is_some_and(|s| s.height.is_none() && s.layout.height_pct.is_none()) && !self.replaced(self.frags[f].node) { self.stretch(f, h) }
+            if al == 0 && !a[0] && !a[2] && own.is_some_and(|s| s.height.is_none() && s.layout.height_pct.is_none()) && !self.rigid(self.frags[f].node) { self.stretch(f, h) }
             let (sx, sy) = (w - self.frags[f].w, h - self.frags[f].h);
             let along = |free: f32, code: u8, before: bool, after: bool| match (before, after, code) { (true, true, _) | (false, false, 1) => free / 2.0, (true, false, _) | (false, false, 2) => free, _ => 0.0 };
             self.put(mark, f, xs[c[0]] + along(sx, js, a[3], a[1]), ys[c[2]] + along(sy, al, a[0], a[2]));
