@@ -41,9 +41,9 @@ mod android {
         Err(format!("sin red: {}", ask.url))
     }
     pub fn warm(_: &[String]) {}
-    /// Sin fuentes: cada letra, media eme.
+    /// Sin fuentes: cada letra es un cuadro de media eme.
     pub fn letters(_: u16, px: f32, _: bool, _: bool, _: bool, text: &str) -> crate::web::ecma::canvas::Letters {
-        crate::web::ecma::canvas::Letters { shapes: vec![], wide: text.chars().count() as f32 * px / 2., up: px * 0.9, down: px * 0.2 }
+        crate::web::ecma::canvas::Letters { shapes: (0..text.chars().count()).filter_map(|i| Some(tiny_skia::PathBuilder::from_rect(tiny_skia::Rect::from_xywh(i as f32 * px / 2., -px / 2., px / 2., px / 2.)?))).collect(), wide: text.chars().count() as f32 * px / 2., up: px * 0.9, down: px * 0.2 }
     }
     pub fn place(_: &crate::web::Page, _: &str, _: &std::collections::HashMap<String, (u32, u32)>, _: &std::collections::HashMap<String, f32>, _: (f32, f32)) -> Vec<(String, [f32; 4])> { vec![] }
     pub fn photo(_: &str) -> Option<(u32, u32, Vec<u8>)> { None }

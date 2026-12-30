@@ -255,6 +255,24 @@ impl Path {
     }
 }
 
+/// Una letra como polígonos.
+pub(super) fn flat(path: &tiny_skia::Path) -> Vec<Outline> {
+    use tiny_skia::PathSegment::*;
+    let (mut all, mut now): (Vec<Outline>, Outline) = (vec![], vec![]);
+    for s in path.segments() {
+        let a = now.last().copied().unwrap_or((0., 0.));
+        match s {
+            MoveTo(p) => { if now.len() > 2 { all.push(std::mem::take(&mut now)) } now = vec![(p.x, p.y)] }
+            LineTo(p) => now.push((p.x, p.y)),
+            QuadTo(b, c) => for i in 1..=4 { let t = i as f32 / 4.; let u = 1. - t; now.push((u * u * a.0 + 2. * u * t * b.x + t * t * c.x, u * u * a.1 + 2. * u * t * b.y + t * t * c.y)) },
+            CubicTo(b, c, d) => for i in 1..=6 { let t = i as f32 / 6.; let u = 1. - t; let k = (u * u * u, 3. * u * u * t, 3. * u * t * t, t * t * t); now.push((k.0 * a.0 + k.1 * b.x + k.2 * c.x + k.3 * d.x, k.0 * a.1 + k.1 * b.y + k.2 * c.y + k.3 * d.y)) },
+            Close => if now.len() > 2 { all.push(std::mem::take(&mut now)) },
+        }
+    }
+    if now.len() > 2 { all.push(now) }
+    all
+}
+
 /// Los tramos de un trazo: valen también los de dos puntos.
 pub(super) fn strokes(d: &str) -> Vec<Vec<(f32, f32)>> {
     if d.len() > 512 * 1024 { return vec![] }

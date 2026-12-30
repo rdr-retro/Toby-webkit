@@ -419,13 +419,15 @@ impl Canvas {
     }
 
     /// Pone encima un lienzo girado y escalado alrededor de un punto.
-    pub fn turn(&mut self, top: &Canvas, alpha: f32, degrees: f32, scale: (f32, f32), (x, y): (f32, f32)) {
+    pub fn turn(&mut self, top: &Canvas, alpha: f32, degrees: f32, scale: (f32, f32), (x, y): (f32, f32), at: (f32, f32, f32, f32)) {
         if scale.0 == 0.0 || scale.1 == 0.0 { return }
         let t = Transform::from_translate(x, y).pre_concat(Transform::from_rotate(degrees)).pre_concat(Transform::from_scale(scale.0, scale.1)).pre_concat(Transform::from_translate(-x, -y));
-        let Some(all) = Rect::from_xywh(0.0, 0.0, self.width() as f32, self.height() as f32) else { return };
+        let (l, u) = (at.0.max(0.0).floor(), at.1.max(0.0).floor());
+        let (r, d) = ((at.0 + at.2).min(self.width() as f32).ceil(), (at.1 + at.3).min(self.height() as f32).ceil());
+        let Some(all) = Rect::from_ltrb(l, u, r, d) else { return };
         let mask = self.mask_for(all);
-        let paint = tiny_skia::PixmapPaint { opacity: alpha.clamp(0.0, 1.0), quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
-        self.pixmap.draw_pixmap(0, 0, top.pixmap.as_ref(), &paint, t, mask.as_deref());
+        let paint = tiny_skia::Paint { shader: tiny_skia::Pattern::new(top.pixmap.as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Bilinear, alpha.clamp(0.0, 1.0), t), anti_alias: false, ..Default::default() };
+        self.pixmap.fill_rect(all, &paint, Transform::identity(), mask.as_deref());
     }
 
     /// Sombra de una caja: dx, dy, borroso, lo que crece y color. Debajo de la

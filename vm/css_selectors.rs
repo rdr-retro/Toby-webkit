@@ -327,7 +327,7 @@ impl Part {
     /// `rules`, ya en orden de prioridad.
     pub(super) fn new(rules: Vec<Rule>) -> Part {
         let ordered = rules.iter().any(|r| r.code.ordered());
-        let ink: Vec<Rule> = rules.iter().filter(|r| r.side == 0 && r.declarations.iter().any(|d| matches!(d.0.as_str(), "fill" | "stroke" | "stroke-width" | "fill-opacity" | "stroke-opacity") || d.0 == "display" && d.1 == "none")).cloned().collect();
+        let ink: Vec<Rule> = rules.iter().filter(|r| r.side == 0 && r.declarations.iter().any(|d| matches!(d.0.as_str(), "fill" | "stroke" | "stroke-width" | "fill-opacity" | "stroke-opacity" | "text-anchor") || d.0 == "display" && d.1 == "none")).cloned().collect();
         let inks = (!ink.is_empty()).then(|| Box::new(Part::indexed(ink)));
         let (own, rest): (Vec<Rule>, Vec<Rule>) = rules.into_iter().partition(|r| r.side == 0);
         let mut sides: [Vec<Rule>; 3] = Default::default();

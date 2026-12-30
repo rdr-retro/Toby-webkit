@@ -408,6 +408,14 @@ pub fn top_of(tree: &Tree, frags: &[Fragment], root: usize, id: &str) -> Option<
     find(&tree.elems, frags, root, 0.0, id, 0)
 }
 
+/// Lo que ocupa una caja con todo lo que lleva dentro.
+fn reach(frags: &[Fragment], i: usize, x: f32, y: f32, r: &mut [f32; 4], depth: usize) {
+    let f = &frags[i];
+    let (x, y) = (x + f.x, y + f.y);
+    *r = [r[0].min(x), r[1].min(y), r[2].max(x + f.w), r[3].max(y + f.h)];
+    if depth < 60 { for c in &f.children { reach(frags, *c, x, y, r, depth + 1) } }
+}
+
 /// Se ve girada o con otra escala.
 fn turned(g: &web::css_box::Geometry) -> bool { g.rotate % 360.0 != 0.0 || g.scale != (1.0, 1.0) }
 
@@ -470,18 +478,31 @@ fn stack(&mut self, from: usize) {
         let old = self.canvas.use_clips(l.clips);
         if turned(g) && self.veils > 0 {
             // Se pinta derecho en un lienzo aparte y se pone ya girado.
-            self.veils -= 1;
             let b = &self.frags[l.idx];
             let d = drift(&self.elems[b.node], b, l.around);
             let (x, y) = (l.x + b.x + d.0 + b.m[3], l.y + b.y + d.1 + b.m[0]);
-            let (x, y) = (x + (b.w - b.m[1] - b.m[3]) * g.origin.0, y + (b.h - b.m[0] - b.m[2]) * g.origin.1);
+            let (x, y) = (x + (b.w - b.m[1] - b.m[3]) * g.origin.0 + g.origin_px.0, y + (b.h - b.m[0] - b.m[2]) * g.origin.1 + g.origin_px.1);
+            // Solo el trozo donde cae: así caben muchas en una página.
+            let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+            reach(self.frags, l.idx, l.x + d.0, l.y + d.1, &mut r, 0);
+            let (sin, cos) = g.rotate.to_radians().sin_cos();
+            let mut to = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+            for (px, py) in [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])] {
+                let (px, py) = ((px - x) * g.scale.0, (py - y) * g.scale.1);
+                let (px, py) = (x + px * cos - py * sin, y + px * sin + py * cos);
+                to = [to[0].min(px), to[1].min(py), to[2].max(px), to[3].max(py)];
+            }
+            // Con sitio para las sombras.
+            let to = (to[0] - 48.0, to[1] - 48.0, to[2] - to[0] + 96.0, to[3] - to[1] + 96.0);
+            if !self.canvas.intersects(to.0, to.1, to.2, to.3) { self.canvas.use_clips(old); if !inside { self.bottom = bottom.max(r[3] + self.scroll_y) } continue }
+            if to.2 * to.3 > 40_000.0 { self.veils -= 1 }
             let mut top = self.canvas.clear_twin();
             let whole = top.clips().outer();
             top.use_clips(whole);
             let under = std::mem::replace(&mut self.canvas, top);
             self.paint(l.idx, l.x, l.y, l.shift, 0);
             let top = std::mem::replace(&mut self.canvas, under);
-            self.canvas.turn(&top, g.opacity, g.rotate, g.scale, (x, y));
+            self.canvas.turn(&top, g.opacity, g.rotate, g.scale, (x, y), to);
         } else if g.opacity < 1.0 && self.veils > 0 {
             self.veils -= 1;
             let top = self.canvas.clear_twin();
@@ -535,6 +556,7 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
         return;
     }
 
+    if !b.anon && !b.holder && (g.clipped[0] && matches!(g.position, 2 | 3) || g.clipped[1]) { return }
     if !b.anon && !b.holder && depth > 0 && (g.position != 0 && g.z_index >= 0 || g.position == 3 || g.opacity < 1.0 || turned(g)) {
         let (y, shift, clips) = if g.position == 3 { (base_y + shift, 0.0, self.canvas.clips().outer()) } else { (base_y, shift, self.canvas.clips()) };
         self.layers.push(Layer { idx, x: base_x, y, shift, z: if g.position == 0 { 0 } else { g.z_index }, turn: b.node, clips, around });
@@ -602,9 +624,11 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
             let scale = (b.cw / vw.max(0.001)).min(b.ch / vh.max(0.001));
             let tx = cx + (b.cw - vw * scale) * 0.5 - vx * scale;
             let ty = cy + (b.ch - vh * scale) * 0.5 - vy * scale;
+            if g.overflow_hidden { self.canvas.push_clip(cx, cy, b.cw, b.ch, 0.0) }
             for (fill, group) in e.polygons.iter() {
                 self.canvas.fill_svg_group(group, scale, tx, ty, *fill);
             }
+            if g.overflow_hidden { self.canvas.pop_clip() }
         }
     } else if e.tag == "video" {
         if b.cw > 0.0 && b.ch > 0.0 {
@@ -813,6 +837,14 @@ fn paint_static_control(
             lh,
         );
         canvas.pop_clip();
+        if !s.layout.bare && w > 24.0 {
+            // La flecha de que hay más para elegir.
+            let (x, y) = (left + w - bws[1] - 12.0, top + h * 0.5);
+            for (a, b) in [(-4.0, 0.0), (0.0, 4.0)] {
+                let (ya, yb) = if a < 0.0 { (-2.0, 2.0) } else { (2.0, -2.0) };
+                canvas.fill_svg_group(&[vec![(x + a, y + ya - 0.8), (x + b, y + yb - 0.8), (x + b, y + yb + 0.8), (x + a, y + ya + 0.8)]], 1.0, 0.0, 0.0, fg);
+            }
+        }
         return;
     }
 

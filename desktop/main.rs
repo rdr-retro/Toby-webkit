@@ -908,6 +908,7 @@ struct Cli {
     bench: bool,
     /// Textos que se pulsan, en orden, antes de la captura.
     presses: Vec<String>,
+    alive: bool,
     /// Texto que se escribe en el primer campo y se envía.
     typed: Option<String>,
     url: String,
@@ -921,6 +922,7 @@ fn parse_cli() -> Result<Cli, String> {
         self_test: false,
         bench: false,
         presses: Vec::new(),
+        alive: false,
         typed: None,
         url: DEFAULT_URL.to_owned(),
     };
@@ -943,11 +945,13 @@ fn parse_cli() -> Result<Cli, String> {
             "--escribe" => cli.typed = Some(args.next().ok_or("--escribe requiere un texto")?),
             "--pulsa" => cli.presses.push(args.next().ok_or("--pulsa requiere un texto")?),
             "--hasta" => std::env::set_var("TOBY_HASTA", args.next().ok_or("--hasta requiere un trozo de dirección")?),
+            // La página viva, como en la ventana, y no solo su primera imagen.
+            "--viva" => cli.alive = true,
             "--banco" => cli.bench = true,
             "--self-test" => cli.self_test = true,
             "-h" | "--help" => {
                 println!(
-                    "asteroid-desktop [URL]\n  --screenshot out.png [--size WxH] [--wait MS] [--escribe TEXTO] [--pulsa TEXTO]... [URL]\n  --self-test"
+                    "asteroid-desktop [URL]\n  --screenshot out.png [--size WxH] [--wait MS] [--escribe TEXTO] [--pulsa TEXTO]... [--viva] [URL]\n  --self-test"
                 );
                 std::process::exit(0);
             }
@@ -1583,7 +1587,7 @@ fn start() -> i32 {
         }
         return 0;
     }
-    if let (Some(out), false) = (&cli.screenshot, cli.presses.is_empty() && std::env::var_os("TOBY_MENU").is_none()) {
+    if let (Some(out), false) = (&cli.screenshot, !cli.alive && cli.presses.is_empty() && std::env::var_os("TOBY_MENU").is_none()) {
         if let Err(e) = run_presses(&cli.url, out, cli.size, cli.wait_ms, &cli.presses, cli.typed.as_deref()) {
             eprintln!("Fallo: {e}");
             return 1;
@@ -2045,6 +2049,52 @@ mod tests {
         b.hist_index = 1;
         b.go_back(None);
         assert_eq!(rx.try_recv().unwrap().1.url, "https://e.org/antes");
+    }
+
+    #[test]
+    fn small_things_of_a_page_are_where_they_should() {
+        let html = "<!doctype html><body style='margin:0'>\
+            <div style='display:flex;height:20px'><b style='width:10px;height:10px;background:#f00'></b> &nbsp; <b style='width:10px;height:10px;background:#00f'></b></div>\
+            <div style='display:grid;height:40px;grid-auto-flow:column;max-height:40px;grid-template-columns:20px 20px'><i style='height:32px;background:#0f0'></i><i style='height:50%;align-self:start;background:#f0f'></i></div>\
+            <div style='position:absolute;left:200px;top:0;width:10px;height:100px;background:#f00;transform:rotate(90deg);transform-origin:5px 100px'></div>\
+            <div style='position:absolute;left:0;top:100px;min-height:10px;width:50px'><div><div style='height:10px;margin-bottom:40px;background:#0f0'></div></div><div id=low style='margin-top:30px;height:10px;background:#00f'></div></div>\
+            <svg width=40 height=20 style='position:absolute;left:100px;top:150px'><rect width=90 height=20 fill=#f00 /></svg>\
+            <details style='position:absolute;left:300px;top:0;width:90px'><summary>t</summary><p style='background:#f00;height:50px'>x</p></details>\
+            <a style='position:absolute;left:400px;top:0;width:20px;height:20px;background:#f00;clip:rect(1px,1px,1px,1px)'></a><a style='position:absolute;left:430px;top:0;width:20px;height:20px;background:#f00;clip-path:inset(50%)'></a><a style='position:absolute;left:460px;top:0;width:20px;height:20px;background:#f00;clip-path:inset(10%)'></a><script>1</script>";
+        let (mut b, _rx) = alive(html);
+        let c = b.render_frame().to_framebuffer();
+        let at = |x: usize, y: usize| c[(y + chrome::TOP_PAD as usize) * b.win_size.0 as usize + x] & 0xff_ffff;
+        assert!(at(12, 5) == 0xffffff && (14..40).any(|x| at(x, 5) == 0x0000ff), "un espacio fijo separa");
+        assert_eq!((at(30, 25), at(30, 50)), (0xff00ff, 0xffffff), "un alto en % es de su hueco");
+        assert_eq!((at(290, 100), at(205, 50)), (0xff0000, 0xffffff), "gira alrededor de un punto en píxeles");
+        assert_eq!((at(5, 105), at(5, 140), at(5, 155)), (0x00ff00, 0xffffff, 0x0000ff), "dos márgenes seguidos son uno");
+        assert_eq!((at(120, 160), at(150, 160)), (0xff0000, 0xffffff), "un dibujo no se sale de su caja");
+        assert_eq!((at(410, 10), at(440, 10), at(470, 10)), (0xffffff, 0xffffff, 0xff0000), "recortada del todo no se ve");
+        assert_ne!(at(320, 50), 0xff0000, "cerrado no enseña lo de dentro");
+    }
+
+    #[test]
+    fn many_turned_boxes_are_all_turned() {
+        let one = "<b style='display:inline-block;width:20px;height:4px;background:#f00;transform:rotate(90deg)'></b>";
+        let (mut b, _rx) = alive(&format!("<!doctype html><body style='margin:0;line-height:30px;width:400px'>{}<script>1</script>", one.repeat(60)));
+        let c = b.render_frame().to_framebuffer();
+        let wide = b.win_size.0 as usize;
+        let longest = (chrome::TOP_PAD as usize..chrome::TOP_PAD as usize + 120).map(|y| (0..400).fold((0, 0), |(run, most), x| if c[y * wide + x] & 0xff_ffff == 0xff0000 { (run + 1, most.max(run + 1)) } else { (0, most) }).1).max().unwrap();
+        assert!((2..=5).contains(&longest), "{longest}");
+    }
+
+    #[test]
+    fn a_page_that_watches_its_fields_notices_the_person() {
+        // Como hacen las bibliotecas: una propiedad propia que apunta lo que pone el script.
+        let html = "<!doctype html><body style='margin:0'><input id=c type=checkbox style='position:absolute;left:0;top:0;margin:0;width:40px;height:40px'><input id=t style='position:absolute;left:0;top:50px;width:200px;height:30px'><p id=o style='margin-top:100px'>-</p><script>\
+            function watch(e,k){var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,k),last=d.get.call(e);Object.defineProperty(e,k,{configurable:true,get(){return d.get.call(this)},set(v){last=v;d.set.call(this,v)}});return ()=>{var n=d.get.call(e),r=n!==last;last=n;return r}}\
+            var a=watch(document.getElementById('c'),'checked'),b=watch(t,'value'),said='';c.addEventListener('click',()=>{said+=a()?'marca ':'nada ';document.getElementById('o').textContent=said});t.addEventListener('input',()=>{said+=b()?'letra ':'nada ';document.getElementById('o').textContent=said});</script>";
+        let (mut b, _rx) = alive(html);
+        b.render_frame();
+        for (x, y) in [(20.0, 20.0), (60.0, 65.0)] { b.handle_mouse_down(x, y + chrome::TOP_PAD); b.handle_mouse_up(x, y + chrome::TOP_PAD, None); }
+        until(&mut b, "marca", |b| says(b, "marca"));
+        b.field_key(Key::Char('a'), false, false, false, None);
+        until(&mut b, "escribe", |b| says(b, "marca letra"));
     }
 
     #[test]

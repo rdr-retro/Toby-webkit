@@ -22,7 +22,7 @@ impl<'a> Flow<'a> {
                 Child::Text(_) => {
                     let from = at;
                     while at < kids.len() && matches!(kids[at], Child::Text(_)) { at += 1 }
-                    if kids[from..at].iter().any(|c| matches!(c, Child::Text(t) if !t.trim().is_empty())) { out.push(Item { node: None, from, to: at }) }
+                    if kids[from..at].iter().any(|c| matches!(c, Child::Text(t) if !blank(t))) { out.push(Item { node: None, from, to: at }) }
                 }
             }
         }
@@ -412,9 +412,11 @@ impl<'a> Flow<'a> {
         let xs = starts(&columns, g.gap, g.justify, (width - total(&columns, g.gap)).max(0.0));
         let used = total(&rows, g.row_gap);
         let ys = starts(&rows, g.row_gap, g.align_content, height.map_or(0.0, |h| (h - used).max(0.0)));
-        for ((i, c), f) in plan.cells.iter().zip(frags) {
+        for ((i, c), mut f) in plan.cells.iter().zip(frags) {
             let (w, h) = (area(&columns, c[0], c[1], g.gap), area(&rows, c[2], c[3], g.row_gap));
             let own = i.node.map(|c| &elems[c].style);
+            // Un alto en % es de su hueco, que no se sabía hasta ahora.
+            if own.is_some_and(|s| s.layout.height_pct.is_some()) { let wide = self.frags[f].w; f = self.item(n, *i, w, Some(h), Some(wide), None, false) }
             let js = choose(own.map_or(0, |s| s.layout.justify_self), g.justify_items);
             let al = choose(own.map_or(0, |s| s.layout.align_self), g.items);
             let a = own.map_or([false; 4], |s| s.layout.auto_margin);

@@ -88,6 +88,10 @@ Lo siguiente: el intérprete (más de la mitad del tiempo) y colocar solo lo que
 
 Para Google se descarga la página una sola vez, se guarda fuera del repositorio con sus hojas y sin sus scripts, y se abre en local en Firefox (`--headless --screenshot`) y en Toby. Así salió lo del 30 de diciembre: `height: 100%` de la ventana, `rows` de los textos, `currentColor`, sombras con `rgba()`, giros y escalas, `letter-spacing`, grosores de las fuentes variables y direcciones entre comillas con dibujos dentro. Falta comprobar los scripts de Google con esa página: eso lo prueba Raúl.
 
+Con Speedometer se comparan todas sus páginas, también en uso (tareas añadidas, gráficas pintadas). Dos cuidados: `--screenshot` a secas no usa la página viva y las medidas dan 0, así que hay que añadir `--viva`; y Firefox hace la foto al terminar la carga, así que hay que retrasarla con una imagen lenta. De ahí salieron el `&nbsp;` entre botones, los altos en % dentro de una rejilla, `transform-origin` en píxeles, el texto dentro de los SVG, `<details>`, los controles desactivados y la flecha de las listas.
+
+Lo que cambia la persona en un campo (`put` en `dom.js`) usa la propiedad de serie y no la que haya puesto un script encima: React vigila sus campos así, y si no, no se entera de que se ha escrito o marcado algo.
+
 ## Avisos
 
 `desktop/notice.rs` hace la página que se ve cuando un sitio no se puede abrir. En el teléfono la enseña `WebActivity.showNotice`.

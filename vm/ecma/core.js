@@ -159,6 +159,11 @@
   // --- Idiomas: español e inglés, lo justo para fechas, números y plurales ---
   var MES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'], MON = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
   var DIA = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'], DAY = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  // Unidades: las que se escriben igual en los dos idiomas, y las que no.
+  var CORTA = { meter: 'm', kilometer: 'km', centimeter: 'cm', millimeter: 'mm', mile: 'mi', gram: 'g', kilogram: 'kg', bit: 'bit', kilobit: 'kb', megabit: 'Mb', gigabit: 'Gb', byte: 'byte', kilobyte: 'kB', megabyte: 'MB', gigabyte: 'GB', terabyte: 'TB', millisecond: 'ms', hectare: 'ha' };
+  var SHORT = { liter: 'L', milliliter: 'mL', second: 'sec', minute: 'min', hour: 'hr', day: 'day', week: 'wk', month: 'mth', year: 'yr', foot: 'ft', inch: 'in', yard: 'yd', pound: 'lb', ounce: 'oz', degree: 'deg' };
+  var CORTO = { liter: 'l', milliliter: 'ml', second: 's', minute: 'min', hour: 'h', day: 'd', week: 'sem.', month: 'm.', year: 'a.', foot: 'ft', inch: 'in', yard: 'yd', pound: 'lb', ounce: 'oz', degree: '°' };
+  var LARGA = { meter: 'metro', kilometer: 'kilómetro', centimeter: 'centímetro', millimeter: 'milímetro', mile: 'milla', gram: 'gramo', kilogram: 'kilogramo', liter: 'litro', second: 'segundo', minute: 'minuto', hour: 'hora', day: 'día', week: 'semana', year: 'año', foot: 'pie', inch: 'pulgada', degree: 'grado' };
   function pick(l){ if (Array.isArray(l)) l = l[0]; return l === undefined ? 'es-ES' : String(l); }
   function two(n){ return n < 10 ? '0' + n : String(n); }
   function group(s, sep, min){ if (s.length < min) return s; var out = ''; while (s.length > 3) { out = sep + s.slice(-3) + out; s = s.slice(0, -3); } return s + out; }
@@ -177,7 +182,8 @@
     if (o.useGrouping !== false) n = group(n, es ? '.' : ',', es ? 5 : 4);
     var out = n + (f ? (es ? ',' : '.') + f : '') + tail;
     if (money) { var sym = { EUR: '€', USD: es ? 'US$' : '$', GBP: '£', JPY: '¥' }[o.currency] || o.currency; out = es ? out + ' ' + sym : sym + out; }
-    if (pct) out += es ? ' %' : '%'; if (o.style === 'unit') out += ' ' + o.unit;
+    if (pct) out += es ? ' %' : '%'; if (o.style === 'unit') { var long = o.unitDisplay === 'long', u = String(o.unit), many = Math.abs(v) !== 1, tie = o.unitDisplay === 'narrow' && !es ? '' : ' ';
+      out += (u === 'percent' ? '%' : u === 'celsius' && !long ? (es ? ' ' : '') + '°C' : u === 'fahrenheit' && !long ? (es ? ' ' : '') + '°F' : tie + u.split('-per-').map(function(k, i){ return long ? (es ? LARGA[k] || k : k) + (many && !i ? 's' : '') : CORTA[k] ? CORTA[k] : es ? CORTO[k] || k : (SHORT[k] || k) + (many && !i && /^(day|week|month|year)$/.test(k) && tie ? 's' : ''); }).join(long ? es ? ' por ' : ' per ' : '/')); }
     return (v < 0 && /[1-9]/.test(out) ? '-' : o.signDisplay === 'always' ? '+' : '') + out;
   }
   function date(d, l, o, want){

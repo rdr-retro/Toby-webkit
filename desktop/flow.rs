@@ -82,6 +82,8 @@ enum Piece {
 
 /// Margen que se junta: lo mayor de los positivos y de los negativos.
 type Margin = (f32, f32);
+/// Solo espacios de los que se juntan; el fijo (`&nbsp;`) sí ocupa.
+pub(super) fn blank(t: &str) -> bool { t.trim_matches([' ', '\n', '\t', '\r', '\u{c}']).is_empty() }
 fn join(a: Margin, b: Margin) -> Margin { (a.0.max(b.0), a.1.min(b.1)) }
 fn margin(v: f32) -> Margin { (v.max(0.0), v.min(0.0)) }
 fn size(m: Margin) -> f32 { m.0 + m.1 }
@@ -388,10 +390,10 @@ impl<'a> Flow<'a> {
                         _ => (&mut mine, 0.0, 0.0),
                     };
                     let open_top = !own && e.p[0] == 0.0 && e.b[0] == 0.0;
-                    let open_low = !own && e.p[2] == 0.0 && e.b[2] == 0.0 && height.is_none() && s.layout.min_height <= 0.0;
+                    let open_low = !own && e.p[2] == 0.0 && e.b[2] == 0.0 && height.is_none();
                     let (mut h, low) = self.flow(mark, n, &elems[n].children, width, height_in, floats, (ox, oy), open_top);
                     if own { h = h.max(floats.below(0.0, 3) - oy) }
-                    if open_low { tail = low } else { h += size(low).max(-h) }
+                    if open_low && h + 0.5 >= s.layout.min_height { tail = low } else { h += size(low).max(-h) }
                     h
                 }
             }
@@ -494,7 +496,7 @@ impl<'a> Flow<'a> {
         let mut real = false;
         for (i, c) in children.iter().enumerate().skip(at) {
             match c {
-                Child::Text(t) => { if !t.trim_matches([' ', '\n', '\t', '\r', '\u{c}']).is_empty() { real = true } }
+                Child::Text(t) => { if !blank(t) { real = true } }
                 Child::Elem(c) => {
                     let e = &self.elems[*c];
                     if e.gone() || e.absolute() || e.style.float != Float::None { if i == at { real = true } } else if self.blocky(*c) { break } else { real = true }
@@ -515,7 +517,7 @@ impl<'a> Flow<'a> {
         let kids = &self.elems[n].children;
         for (i, c) in kids.iter().enumerate() {
             match c {
-                Child::Text(t) if t.trim().is_empty() => continue,
+                Child::Text(t) if blank(t) => continue,
                 Child::Text(_) => return own,
                 Child::Elem(c) => {
                     let ce = &self.elems[*c];

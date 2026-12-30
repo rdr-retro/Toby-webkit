@@ -959,6 +959,8 @@ fn is_block(tag: &str) -> bool {
             | "p"
             | "pre"
             | "section"
+            | "summary"
+            | "details"
             | "table"
             | "tbody"
             | "td"
@@ -1082,7 +1084,10 @@ fn visible_text(el: &Element) -> String {
 type Shapes = Vec<(u32, Vec<Vec<(f32, f32)>>)>;
 /// Color y trazo que un dibujo hereda de los grupos donde está.
 #[derive(Clone, Copy)]
-struct Ink { fill: Option<u32>, stroke: Option<u32>, wide: f32, alpha: f32, text: u32, m: [f32; 6] }
+struct Ink { fill: Option<u32>, stroke: Option<u32>, wide: f32, alpha: f32, text: u32, m: [f32; 6], fill_alpha: f32, line_alpha: f32, size: f32, bold: bool, anchor: u8, family: u16 }
+impl Ink {
+    fn new(fill: Option<u32>, text: u32, size: f32) -> Ink { Ink { fill, stroke: None, wide: 1., alpha: 1., text, m: [1., 0., 0., 1., 0., 0.], fill_alpha: 1., line_alpha: 1., size, bold: false, anchor: 0, family: 0 } }
+}
 
 /// `translate(…) scale(…)`: de fuera a dentro.
 fn transform_of(v: &str, mut m: [f32; 6]) -> [f32; 6] {
@@ -1127,29 +1132,31 @@ pub(crate) fn picture(text: &str) -> Option<((f32, f32), [f32; 4], Shapes)> {
     let mut out = Vec::new();
     let mut tones = HashMap::new();
     shades(el, &mut tones);
-    paths(el, Ink { fill: Some(0xff00_0000), stroke: None, wide: 1., alpha: 1., text: 0xff00_0000, m: [1., 0., 0., 1., 0., 0.] }, &tones, &mut out);
+    paths(el, Ink::new(Some(0xff00_0000), 0xff00_0000, 16.), &tones, &mut out);
     Some((size, view, out))
 }
 
 /// Las formas de un `<svg>`. El mismo dibujo con los mismos colores, que en una
 /// página se repite mucho, solo se calcula una vez.
-fn drawing(el: &Element, fill: Option<u32>, text: u32) -> std::sync::Arc<Shapes> {
+fn drawing(el: &Element, fill: Option<u32>, text: u32, size: f32) -> std::sync::Arc<Shapes> {
     fn sum(e: &Element, key: &mut Twin) {
         key.text(&e.tag);
         for (k, v) in &e.attrs { if k != "class" && !k.starts_with('\0') { key.text(k); key.text(v) } }
-        for c in &e.children { if let Node::Element(c) = c { sum(c, key) } }
+        let words = matches!(e.tag.as_str(), "text" | "tspan" | "a");
+        for c in &e.children { match c { Node::Element(c) => sum(c, key), Node::Text(t) if words => key.text(t), _ => {} } }
         key.word(3);
     }
     thread_local! { static DRAWN_ONCE: std::cell::RefCell<HashMap<(u64, u64), std::sync::Arc<Shapes>>> = Default::default(); }
     let mut key = Twin::new();
     key.word(fill.map_or(1 << 40, u64::from));
     key.word(text.into());
+    key.word(size.to_bits().into());
     sum(el, &mut key);
     let key = key.done();
     if let Some(s) = DRAWN_ONCE.with_borrow(|d| d.get(&key).cloned()) { return s }
     let (mut tones, mut out) = (HashMap::new(), Vec::new());
     shades(el, &mut tones);
-    paths(el, Ink { fill, stroke: None, wide: 1., alpha: 1., text, m: [1., 0., 0., 1., 0., 0.] }, &tones, &mut out);
+    paths(el, Ink::new(fill, text, size), &tones, &mut out);
     let out = std::sync::Arc::new(out);
     DRAWN_ONCE.with_borrow_mut(|d| { if d.len() > 1500 { d.clear() } d.insert(key, out.clone()); });
     out
@@ -1166,7 +1173,7 @@ fn dress<'a>(el: &'a Element, path: &mut Vec<&'a Element>, vars: &Vars, rules: &
         let mut own = String::new();
         // La última escrita manda, y lo escrito en el elemento, más.
         for r in rules.inked(path).iter().rev() { for (k, v, _) in r.declarations.iter().rev() {
-            if matches!(k.as_str(), "fill" | "stroke" | "stroke-width" | "opacity" | "display" | "fill-opacity" | "stroke-opacity") {
+            if matches!(k.as_str(), "fill" | "stroke" | "stroke-width" | "opacity" | "display" | "fill-opacity" | "stroke-opacity" | "text-anchor" | "font-size" | "font-weight" | "font") {
                 let v = if v.contains("var(") { resolve_with(v, &|n| vars.get(n).map(String::as_str)) } else { v.clone() };
                 if !v.trim().is_empty() { own += &format!("{k}:{};", v.trim()) }
             }
@@ -1192,11 +1199,14 @@ fn paths(el: &Element, mut ink: Ink, tones: &HashMap<String, u32>, out: &mut Sha
     let get = |k: &str| style.split(';').filter_map(|p| p.split_once(':')).find(|p| p.0.trim().eq_ignore_ascii_case(k)).map(|p| p.1.trim()).or_else(|| el.attr(k).map(str::trim));
     if get("display") == Some("none") { return }
     let paint = |v: Option<&str>, old: Option<u32>| match v { None | Some("inherit") => old, Some("none" | "transparent") => None, Some(v) if v.eq_ignore_ascii_case("currentcolor") => Some(ink.text), Some(v) => match v.strip_prefix("url(").map(|u| u.trim_matches(['#', '"', '\'', ')', ' '])) { Some(u) => tones.get(u.split(')').next().unwrap_or(u).trim_matches(['"', '\''])).copied(), None => css_values::color(v).or(old) } };
-    let part = |k: &str| get(k).and_then(|v| match v.strip_suffix('%') { Some(p) => p.parse::<f32>().ok().map(|p| p / 100.), None => v.parse().ok() }).map_or(1., |v: f32| v.clamp(0., 1.));
+    let share = |k: &str| get(k).and_then(|v| match v.strip_suffix('%') { Some(p) => p.parse::<f32>().ok().map(|p| p / 100.), None => v.parse().ok() }).map(|v: f32| v.clamp(0., 1.));
     let (fill, stroke) = (paint(get("fill"), ink.fill), paint(get("stroke"), ink.stroke));
     if let Some(w) = get("stroke-width").and_then(|v| v.trim_end_matches("px").parse().ok()) { ink.wide = w }
-    (ink.fill, ink.stroke, ink.alpha) = (fill, stroke, ink.alpha * part("opacity"));
+    (ink.fill, ink.stroke, ink.alpha) = (fill, stroke, ink.alpha * share("opacity").unwrap_or(1.));
+    (ink.fill_alpha, ink.line_alpha) = (share("fill-opacity").unwrap_or(ink.fill_alpha), share("stroke-opacity").unwrap_or(ink.line_alpha));
+    lettered(&get, &mut ink);
     if let Some(t) = el.attr("transform") { ink.m = transform_of(t, ink.m) }
+    if el.tag == "text" { return written(el, ink, tones, out) }
     let first = out.len();
     let see = |c: u32, k: f32| c & 0xff_ffff | (((c >> 24) as f32 * ink.alpha * k).round() as u32) << 24;
     let n = |k: &str| el.attr(k).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.);
@@ -1219,13 +1229,82 @@ fn paths(el: &Element, mut ink: Ink, tones: &HashMap<String, u32>, out: &mut Sha
     };
     if !shape.is_empty() || el.tag == "path" {
         // Los huecos de una letra van con ella: se rellenan juntos.
-        if let Some(c) = fill.filter(|_| el.tag != "line") { let c = see(c, part("fill-opacity")); if c >> 24 != 0 && !shape.is_empty() { out.push((c, shape.clone())) } }
-        if let Some(c) = stroke.filter(|_| ink.wide > 0.) { let c = see(c, part("stroke-opacity")); if c >> 24 != 0 { let lines = if el.tag == "path" { svg::strokes(el.attr("d").unwrap_or("")) } else { shape.clone() }; for line in &lines { trace(line, closed, ink.wide / 2., c, out) } } }
+        if let Some(c) = fill.filter(|_| el.tag != "line") { let c = see(c, ink.fill_alpha); if c >> 24 != 0 && !shape.is_empty() { out.push((c, shape.clone())) } }
+        if let Some(c) = stroke.filter(|_| ink.wide > 0.) { let c = see(c, ink.line_alpha); if c >> 24 != 0 { let lines = if el.tag == "path" { svg::strokes(el.attr("d").unwrap_or("")) } else { shape.clone() };
+            let half = ink.wide / 2.;
+            // Un círculo es un anillo: una forma y no una por tramo.
+            let ring = |k: f32| -> Option<Vec<(f32, f32)>> { let (rx, ry) = if el.tag == "circle" { (n("r") + k, n("r") + k) } else { (n("rx") + k, n("ry") + k) }; (rx > 0. && ry > 0.).then(|| round(n("cx"), n("cy"), rx, ry)) };
+            if matches!(el.tag.as_str(), "circle" | "ellipse") { out.push((c, [ring(half), ring(-half)].into_iter().flatten().collect())) } else { for line in &lines { trace(line, closed, half, c, out) } } } }
     }
     let m = ink.m;
     if m != [1., 0., 0., 1., 0., 0.] { for s in &mut out[first..] { for p in s.1.iter_mut().flatten() { *p = (m[0] * p.0 + m[2] * p.1 + m[4], m[1] * p.0 + m[3] * p.1 + m[5]) } } }
     for child in &el.children {
         if let Node::Element(c) = child { paths(c, ink, tones, out) }
+    }
+}
+/// La letra que un texto dentro de un dibujo hereda o cambia.
+fn lettered<'a>(get: &dyn Fn(&str) -> Option<&'a str>, ink: &mut Ink) {
+    if let Some(v) = get("font-size") {
+        let n = |s: &str| v.strip_suffix(s).and_then(|n| n.trim().parse::<f32>().ok());
+        if let Some(s) = n("rem").map(|n| n * 16.).or(n("em").map(|n| n * ink.size)).or(n("%").map(|n| n * ink.size / 100.)).or(n("px")).or(n("")) { if s >= 0. && s.is_finite() { ink.size = s } }
+    }
+    if let Some(v) = get("font-weight") { ink.bold = v == "bold" || v.parse::<f32>().is_ok_and(|n| n >= 600.) }
+    if let Some(v) = get("text-anchor") { ink.anchor = match v { "middle" => 1, "end" => 2, _ => 0 } }
+    if let Some(v) = get("font-family") { ink.family = css_box::family(v) }
+}
+/// Un `<text>`: sus trozos seguidos, y cada letra como una forma más.
+fn written(el: &Element, ink: Ink, tones: &HashMap<String, u32>, out: &mut Shapes) {
+    struct Bit { ink: Ink, text: String, x: Option<f32>, y: Option<f32>, dx: f32, dy: f32 }
+    fn gather(el: &Element, ink: Ink, top: bool, tones: &HashMap<String, u32>, bits: &mut Vec<Bit>) {
+        let style = el.attr("style").unwrap_or("");
+        let get = |k: &str| style.split(';').filter_map(|p| p.split_once(':')).find(|p| p.0.trim().eq_ignore_ascii_case(k)).map(|p| p.1.trim()).or_else(|| el.attr(k).map(str::trim));
+        let mut ink = ink;
+        if !top {
+            if get("display") == Some("none") { return }
+            lettered(&get, &mut ink);
+            match get("fill") { None | Some("inherit") => {} Some("none" | "transparent") => ink.fill = None, Some(v) if v.eq_ignore_ascii_case("currentcolor") => ink.fill = Some(ink.text), Some(v) => ink.fill = v.strip_prefix("url(#").and_then(|u| tones.get(u.trim_end_matches(')')).copied()).or_else(|| css_values::color(v)).or(ink.fill) }
+        }
+        let n = |k: &str| get(k).and_then(|v| { let v = v.split([' ', ',']).next().unwrap_or(v); match v.strip_suffix("em") { Some(e) => e.parse::<f32>().ok().map(|e| e * ink.size), None => v.trim_end_matches("px").parse().ok() } }).filter(|v| v.is_finite());
+        // La primera letra lleva el sitio; las demás van detrás.
+        let mut spot = (n("x"), n("y"), n("dx").unwrap_or(0.), n("dy").unwrap_or(0.));
+        for c in &el.children {
+            match c {
+                Node::Text(t) => {
+                    let mut text = String::new();
+                    for c in t.chars() { let c = if c.is_whitespace() && c != '\u{a0}' { ' ' } else { c }; if c != ' ' || !text.ends_with(' ') { text.push(c) } }
+                    if bits.last().is_none_or(|b| b.text.ends_with(' ')) || spot.0.is_some() { text = text.trim_start().to_owned() }
+                    if text.is_empty() { continue }
+                    bits.push(Bit { ink, text, x: spot.0, y: spot.1, dx: spot.2, dy: spot.3 });
+                    spot = (None, None, 0., 0.);
+                }
+                Node::Element(c) if matches!(c.tag.as_str(), "tspan" | "a") => {
+                    let from = bits.len();
+                    gather(c, ink, false, tones, bits);
+                    if let Some(b) = bits.get_mut(from) { (b.x, b.y, b.dx, b.dy) = (b.x.or(spot.0), b.y.or(spot.1), b.dx + spot.2, b.dy + spot.3); spot = (None, None, 0., 0.) }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut bits = Vec::new();
+    gather(el, ink, true, tones, &mut bits);
+    let all: Vec<_> = bits.iter().map(|b| crate::android::letters(b.ink.family, b.ink.size.clamp(0., 500.), b.ink.bold, false, false, &b.text)).collect();
+    let (mut x, mut y) = (0., 0.);
+    for (i, (b, l)) in bits.iter().zip(&all).enumerate() {
+        if let Some(v) = b.y { y = v }
+        if let Some(v) = b.x { x = v }
+        if i == 0 || b.x.is_some() {
+            // Se apoya en su principio, su centro o su final todo lo que va seguido.
+            let wide: f32 = l.wide + bits[i + 1..].iter().zip(&all[i + 1..]).take_while(|b| b.0.x.is_none()).map(|(b, l)| b.dx + l.wide).sum::<f32>();
+            x -= match b.ink.anchor { 1 => wide / 2., 2 => wide, _ => 0. };
+        }
+        (x, y) = (x + b.dx, y + b.dy);
+        if let Some(c) = b.ink.fill {
+            let c = c & 0xff_ffff | (((c >> 24) as f32 * b.ink.alpha * b.ink.fill_alpha).round() as u32) << 24;
+            let m = b.ink.m;
+            if c >> 24 != 0 && out.len() < 20_000 { for s in &l.shapes { out.push((c, svg::flat(s).into_iter().map(|p| p.into_iter().map(|p| { let (px, py) = (p.0 + x, p.1 + y); (m[0] * px + m[2] * py + m[4], m[1] * px + m[3] * py + m[5]) }).collect()).collect())) } }
+        }
+        x += l.wide;
     }
 }
 /// Una línea con grosor: un rectángulo por tramo y un círculo en cada unión.
@@ -1340,7 +1419,7 @@ impl Visual {
                 }
                 // Sin `fill`, la inicial es negra; `currentColor` es la de la letra.
                 let fill = if el.attr("fill") == Some("none") { None } else { Some(style.layout.fill.unwrap_or(style.color)) };
-                polygons = drawing(el, fill, style.color);
+                polygons = drawing(el, fill, style.color, style.size);
                 String::new()
             }
             _ => attr("placeholder").into(),
@@ -1572,7 +1651,15 @@ impl Builder {
     }
 }
 
+/// De un `<details>` cerrado solo se ve su título.
+fn folded(node: &Node, path: &[&Element]) -> bool {
+    let Some(up) = path.last().filter(|e| e.tag == "details" && e.attr("open").is_none()) else { return false };
+    let title = up.children.iter().find_map(|c| match c { Node::Element(c) if c.tag == "summary" => Some(std::sync::Arc::as_ptr(c)), _ => None });
+    !matches!(node, Node::Element(e) if Some(std::sync::Arc::as_ptr(e)) == title)
+}
+
 fn render_node<'a>(node: &'a Node, path: &mut Vec<&'a Element>, builder: &mut Builder, parent: &Style, rules: &css_selectors::Sheet, base: &str, density: f32) {
+    if folded(node, path) { return }
     let el = match node { Node::Element(el) if builder.lean && el.tag != "#document" => el, _ => return render_fresh(node, path, builder, parent, rules, base, density) };
     builder.order.1 += 1;
     let mut place = Twin::new();
@@ -1699,6 +1786,12 @@ fn render_fresh<'a>(
             builder.visuals.push(made.into());
             beside(el, path, builder, &style, rules, base, density, 1);
             builder.center |= el.tag == "center" || el.attr("align") == Some("center");
+            // El triángulo de un título que se abre y se cierra.
+            if el.tag == "summary" && style.display == Display::Block && style.layout.list_style != 0 {
+                if let Some(up) = path.len().checked_sub(2).map(|i| path[i]).filter(|e| e.tag == "details") {
+                    builder.visuals.push(Visual::Text(path.len() - builder.boxless, if up.attr("open").is_some() { "\u{25bc} " } else { "\u{25b6} " }.into()).into());
+                }
+            }
             match el.tag.as_str() {
                 "svg" => {}
                 "select" => {
@@ -4919,9 +5012,19 @@ mod tests {
     fn svg_shapes_keep_their_ink() {
         let page = render_html("<div style='color:#00ff00'><svg viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2><circle cx=12 cy=12 r=4 /><path d='M1 1h4' opacity=.5 /><rect width=5 height=5 fill=#ff0000 fill-opacity=.5 stroke=none /><defs><path fill=red d='M0 0h9v9z'/></defs></svg></div>", "", 800, 1.);
         let list = page.visuals.iter().find_map(|v| match &**v { Visual::Box { tag, polygons, .. } if tag == "svg" => Some(polygons.clone()), _ => None }).unwrap();
-        assert!(list.iter().filter(|p| p.0 == 0xff00ff00).count() > 40, "el círculo es solo contorno");
+        assert_eq!(list.iter().filter(|p| p.0 == 0xff00ff00).map(|p| p.1.iter().map(|r| r[0].0).collect::<Vec<_>>()).collect::<Vec<_>>(), [[17., 15.]], "el círculo es solo contorno, un anillo");
         assert_eq!(list.iter().filter(|p| p.0 == 0x8000ff00).count(), 1);
         assert_eq!(list.iter().filter(|p| p.0 & 0xffffff == 0xff0000).map(|p| (p.0 >> 24, p.1[0].len())).collect::<Vec<_>>(), [(0x80, 4)]);
+    }
+
+    #[test]
+    fn a_drawing_shows_its_words() {
+        let page = render_html("<style>.r{text-anchor:end}</style><svg width=200 height=50 font-size=10 fill-opacity=.5><text x=50 y=20 fill=#ff0000>12<tspan fill=#0000ff dx=5>3</tspan></text><g class=r><text x=100 dy='1em' fill=#00ff00>777</text></g></svg>", "", 800, 1.);
+        let list = page.visuals.iter().find_map(|v| match &**v { Visual::Box { tag, polygons, .. } if tag == "svg" => Some(polygons.clone()), _ => None }).unwrap();
+        let span = |c: u32| list.iter().filter(|p| p.0 == c).flat_map(|p| p.1.iter().flatten()).fold((f32::MAX, f32::MIN, f32::MIN), |r, p| (r.0.min(p.0), r.1.max(p.0), r.2.max(p.1)));
+        let (red, blue, green) = (span(0x80ff0000), span(0x800000ff), span(0x8000ff00));
+        assert!((50. ..52.).contains(&red.0) && (4.5..8.).contains(&(blue.0 - red.1)), "{red:?} {blue:?}");
+        assert!((98. ..100.5).contains(&green.1) && green.0 > 80. && (green.2 - 10.).abs() < 0.6, "acaba en su punto: {green:?}");
     }
 
     #[test]

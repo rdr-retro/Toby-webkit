@@ -104,6 +104,12 @@ pub(crate) struct Geometry {
     pub rotate: f32,
     pub scale: (f32, f32),
     pub origin: (f32, f32),
+    /// Lo que el origen lleva en píxeles.
+    pub origin_px: (f32, f32),
+    /// `appearance: none`: sin los adornos de un control.
+    pub bare: bool,
+    /// Recortada del todo (`clip: rect(0 0 0 0)`): está, pero no se ve.
+    pub clipped: [bool; 2],
     pub wrap: bool,
     pub min_pct: Option<f32>,
     pub bg_image: String,
@@ -173,7 +179,7 @@ impl Default for Geometry {
             hidden: false, overflow_hidden: false, scrolls: false, untouchable: false, pointer: false, max_height: None,
             flex_grow: 0., flex_shrink: 1., align_self: 0, order: 0,
             z_index: 0, z_set: false, shadow: None, translate: (0., 0.),
-            translate_pct: (0., 0.), weight: 0, letter: 0., rotate: 0., scale: (1., 1.), shadows: Vec::new(), origin: (0.5, 0.5), wrap: false, min_pct: None, bg_image: String::new(),
+            translate_pct: (0., 0.), weight: 0, letter: 0., rotate: 0., scale: (1., 1.), shadows: Vec::new(), origin: (0.5, 0.5), origin_px: (0., 0.), bare: false, clipped: [false; 2], wrap: false, min_pct: None, bg_image: String::new(),
             text_transform: 0,
             family: 0, mono: false, list_style: 1, list_item: false, contents: false, moves: false,
             pre_kind: 0, dots: false, off: Offsets::default(), pad_pct: [None; 4], margin_pct: [None; 4], row_gap: 0., reverse: false,
@@ -303,7 +309,8 @@ impl Style {
                     self.border_color = 0xff767676;
                     // Botón 1px 6px, campo 1px 2px.
                     self.padding = if btn { [2. * d, 7. * d, 2. * d, 7. * d] } else { [2. * d, 3. * d, 2. * d, 3. * d] };
-                    g.radius = if btn { 3. * d } else { 0. };
+                    g.radius = if btn || t == "select" { 3. * d } else { 0. };
+                    if el.attr("disabled").is_some() { (self.color, self.border_color) = (0x4d10_1010, 0x4d76_7676) }
                     g.border_box = btn || kind == "search";
                     if !btn && t != "select" {
                         let cols = el.attr("size").or_else(|| el.attr("cols")).and_then(|n| n.parse::<u16>().ok()).unwrap_or(20);
@@ -311,7 +318,8 @@ impl Style {
                     }
                 }
             }
-            "svg" | "img" => self.display = Display::InlineBlock,
+            "svg" => { self.display = Display::InlineBlock; g.overflow_hidden = true }
+            "img" => self.display = Display::InlineBlock,
             "table" => self.display = Display::Table,
             "tr" => self.display = Display::Row,
             "th" | "td" => {
@@ -496,6 +504,9 @@ impl Style {
             "float" => self.float = from.float,
             "opacity" => g.opacity = f.opacity,
             "overflow" => (g.overflow_hidden, g.scrolls) = (f.overflow_hidden, f.scrolls),
+            "appearance" | "-webkit-appearance" | "-moz-appearance" => g.bare = f.bare,
+            "clip" => g.clipped[0] = f.clipped[0],
+            "clip-path" => g.clipped[1] = f.clipped[1],
             "pointer-events" => g.untouchable = f.untouchable,
             "cursor" => g.pointer = f.pointer,
             "vertical-align" => g.valign = f.valign,
@@ -971,6 +982,16 @@ impl Style {
                 self.layout.overflow_hidden = matches!(x, "hidden" | "clip" | "auto" | "scroll");
                 if k != "overflow-x" { self.layout.scrolls = matches!(y.trim(), "auto" | "scroll") }
             }
+            "appearance" | "-webkit-appearance" | "-moz-appearance" => self.layout.bare = v == "none",
+            "clip" => self.layout.clipped[0] = v.strip_prefix("rect(").and_then(|v| v.strip_suffix(')')).is_some_and(|v| {
+                let n: Vec<f32> = v.split([' ', ',']).filter(|w| !w.is_empty()).filter_map(|w| w.trim_end_matches("px").parse().ok()).collect();
+                n.len() == 4 && (n[2] <= n[0] || n[1] <= n[3])
+            }),
+            "clip-path" => self.layout.clipped[1] = v.strip_prefix("inset(").and_then(|v| v.strip_suffix(')')).is_some_and(|v| {
+                let n: Vec<f32> = v.split_whitespace().map_while(|w| w.strip_suffix('%')?.parse().ok()).collect();
+                let at = |i: usize| n.get(i).or(n.get(i % 2)).or(n.first()).copied().unwrap_or(0.);
+                at(0) + at(2) >= 100. || at(1) + at(3) >= 100.
+            }),
             "pointer-events" => self.layout.untouchable = v == "none",
             "cursor" => self.layout.pointer = v.contains("pointer"),
             "flex-wrap" => self.layout.wrap = v.starts_with("wrap"),
@@ -1077,6 +1098,12 @@ impl Style {
                 // Fracciones del propio tamaño: left/center/right,
                 // top/center/bottom o porcentajes.
                 let parts: Vec<&str> = words().collect();
+                // En píxeles, o en lo que se pase a píxeles, se suma aparte.
+                let far = |w: Option<&&str>, s: &Self| w.filter(|w| !w.ends_with('%')).and_then(|w| length(w, s.size / d, 16., s.viewport.0, s.viewport)).map(|n| n * d);
+                let px = (far(parts.first(), self), far(parts.get(1), self));
+                self.layout.origin_px = (px.0.unwrap_or(0.), px.1.unwrap_or(0.));
+                if px.0.is_some() { self.layout.origin.0 = 0. }
+                if px.1.is_some() { self.layout.origin.1 = 0. }
                 let frac = |w: &str, axis: usize| -> Option<f32> {
                     match w {
                         "left" | "top" => Some(0.),
