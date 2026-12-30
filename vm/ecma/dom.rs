@@ -30,6 +30,10 @@ pub struct Nodo {
     pub host: Option<N>,
     pub svg: bool,
     pub doc: N,
+    /// Versión en que cambió él o algo de dentro, y lo de dentro sin contar su sombra.
+    touched: u64, lit: u64,
+    /// Su copia para dibujar, y para qué vale.
+    drawn: std::cell::RefCell<Option<((u64, u64, N), std::sync::Arc<Element>)>>,
     /// No se ejecuta: ya se ha hecho, o llegó con `innerHTML`.
     pub spent: bool,
     /// Lo escrito en un campo, aparte de su atributo `value`.
@@ -46,6 +50,8 @@ pub struct Dom {
     /// La versión en que cambió cada documento, y la de lo que afecta a todos.
     pub edited: HashMap<N, u64>,
     pub edited_all: u64,
+    /// Hasta qué versión llega lo último copiado.
+    exported: std::cell::Cell<u64>,
     /// Veces que ha cambiado un lienzo: no mueve nada, pero hay que verlo.
     pub painted: u64,
     names: HashMap<String, Rc<str>>,
@@ -74,9 +80,24 @@ fn svg_name(low: &str) -> &str {
     MIXED.iter().find(|m| m.eq_ignore_ascii_case(low)).copied().unwrap_or(low)
 }
 
+#[cfg(test)]
+impl Nodo { pub fn forget(&self) { self.drawn.borrow_mut().take(); } }
 impl Dom {
     /// Apunta un cambio en el documento de `i`.
-    fn edit(&mut self, i: N) { self.version += 1; let doc = if self.n(i).kind == DOCUMENT { i } else { self.n(i).doc }; self.edited.insert(doc, self.version); }
+    fn edit(&mut self, i: N) { self.version += 1; let doc = if self.n(i).kind == DOCUMENT { i } else { self.n(i).doc }; self.edited.insert(doc, self.version); self.touch(i) }
+    /// Avisa hacia arriba de que hay que volver a copiar esto. Si ya estaba
+    /// avisado desde la última copia, no hace falta seguir.
+    pub fn touch(&mut self, i: N) {
+        let (v, seen) = (self.version, self.exported.get());
+        let (mut at, mut light) = (i, true);
+        loop {
+            let n = &mut self.nodes[at as usize];
+            if n.touched > seen && (!light || n.lit > seen) { return }
+            n.touched = v;
+            if light { n.lit = v }
+            match (n.up, n.host) { (Some(u), _) => (at, light) = (u, true), (_, Some(h)) => (at, light) = (h, false), _ => return }
+        }
+    }
     pub fn used(&self) -> usize { self.nodes.len() - self.free.len() - self.resting.len() }
     /// De qué cuelga cada nodo, contando la sombra o el contenido con su dueño:
     /// o viven todos juntos o ninguno.
@@ -101,7 +122,7 @@ impl Dom {
             if let Some(v) = self.n(i).attrs.iter().find(|a| &*a.0 == "id").map(|a| a.1.clone()) { self.known(i, &v, false) }
             self.edited.remove(&i);
             if let Some(e) = self.drawn.remove(&i) { self.easels.remove(&e); }
-            self.nodes[i as usize] = Nodo { kind: 0, name: name.clone(), attrs: vec![], text: Str::latin(b""), up: None, kids: vec![], wrap: None, inner: None, host: None, svg: false, doc: N::MAX, spent: true, typed: None };
+            self.nodes[i as usize] = Nodo { kind: 0, name: name.clone(), attrs: vec![], text: Str::latin(b""), up: None, kids: vec![], wrap: None, inner: None, host: None, svg: false, doc: N::MAX, spent: true, typed: None, touched: 0, lit: 0, drawn: Default::default() };
         }
         self.resting = gone.clone();
         self.kept = self.used();
@@ -114,7 +135,7 @@ impl Dom {
     pub fn atom(&mut self, s: &str) -> Rc<str> { if let Some(a) = self.names.get(s) { return a.clone() } let a: Rc<str> = Rc::from(s); self.names.insert(s.to_owned(), a.clone()); a }
     pub fn add(&mut self, kind: u8, name: &str, doc: N) -> N {
         let name = self.atom(name);
-        let new = Nodo { kind, name, attrs: vec![], text: Str::latin(b""), up: None, kids: vec![], wrap: None, inner: None, host: None, svg: false, doc, spent: false, typed: None };
+        let new = Nodo { kind, name, attrs: vec![], text: Str::latin(b""), up: None, kids: vec![], wrap: None, inner: None, host: None, svg: false, doc, spent: false, typed: None, touched: 0, lit: 0, drawn: Default::default() };
         if let Some(i) = self.free.pop() { self.nodes[i as usize] = new; return i }
         self.nodes.push(new);
         self.nodes.len() as N - 1
@@ -279,7 +300,7 @@ impl Dom {
     /// lo justo para saber qué reglas le tocan. Y el camino desde arriba.
     pub fn around(&self, i: N) -> Option<(Element, Vec<usize>)> {
         let bare = |i: N| { let n = self.n(i); Element { handle: Some(handle(i)), tag: n.name.to_string(), attrs: n.attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).chain(self.marks(i, self.scope_of(i))).collect(), children: vec![] } };
-        let kids = |i: N| self.n(i).kids.iter().filter_map(|k| match self.n(*k).kind { ELEMENT => Some(Tree::Element(bare(*k))), TEXT => Some(Tree::Text(self.n(*k).text.text())), _ => None }).collect::<Vec<_>>();
+        let kids = |i: N| self.n(i).kids.iter().filter_map(|k| match self.n(*k).kind { ELEMENT => Some(Tree::Element(bare(*k).into())), TEXT => Some(Tree::Text(self.n(*k).text.text())), _ => None }).collect::<Vec<_>>();
         let mut el = bare(i);
         el.children = kids(i);
         let (mut at, mut way) = (i, vec![]);
@@ -289,7 +310,7 @@ impl Dom {
             let mut p = bare(up);
             p.children = kids(from);
             let k = self.n(from).kids.iter().filter(|k| matches!(self.n(**k).kind, ELEMENT | TEXT)).position(|k| *k == at)?;
-            p.children[k] = Tree::Element(el);
+            p.children[k] = Tree::Element(el.into());
             way.push(k);
             (el, at) = (p, up);
         }
@@ -297,7 +318,7 @@ impl Dom {
         Some((el, way))
     }
     /// Copia para dibujar. El nombre interno de cada elemento es su número.
-    pub fn export(&self, i: N) -> Option<Tree> { self.export_in(i, None, None) }
+    pub fn export(&self, i: N) -> Option<Tree> { let t = self.export_in(i, None, None); self.exported.set(self.version); t }
     /// `scope`: la sombra donde está. `light`: lo que su dueño reparte en los
     /// `<slot>`, y de qué ámbito viene.
     fn export_in(&self, i: N, scope: Option<N>, light: Option<(N, Option<N>)>) -> Option<Tree> {
@@ -305,6 +326,8 @@ impl Dom {
         match n.kind {
             TEXT => Some(Tree::Text(n.text.text())),
             ELEMENT | DOCUMENT | FRAGMENT => {
+                let key = (n.touched, light.map_or(0, |(h, _)| self.n(h).lit), scope.unwrap_or(0));
+                if let Some((_, e)) = n.drawn.borrow().as_ref().filter(|d| d.0 == key) { return Some(Tree::Element(e.clone())) }
                 let mut children: Vec<Tree> = if let Some(root) = self.shade(i) { self.n(root).kids.iter().filter_map(|k| self.export_in(*k, Some(root), Some((i, scope)))).collect() } else {
                     // Un `<slot>` enseña lo que le toca de su dueño, o lo suyo si no hay nada.
                     let given = light.filter(|_| &*n.name == "slot").map(|(h, from)| { let want = self.attr(i, "name").unwrap_or(""); self.n(h).kids.iter().filter(|k| if self.n(**k).kind == ELEMENT { self.attr(**k, "slot").unwrap_or("") == want } else { want.is_empty() }).filter_map(|k| self.export_in(*k, from, None)).collect::<Vec<_>>() }).filter(|l| l.iter().any(|t| !matches!(t, Tree::Text(s) if s.trim().is_empty())));
@@ -312,7 +335,9 @@ impl Dom {
                 };
                 if matches!(&*n.name, "iframe" | "canvas") { children.clear() }
                 let drawn = self.drawn.get(&i).and_then(|k| self.easels.get(k)?.show()).map(|(k, ..)| (crate::web::DRAWN.to_owned(), k));
-                Some(Tree::Element(Element { handle: Some(handle(i)), tag: n.name.to_string(), attrs: n.attrs.iter().filter(|(k, _)| n.typed.is_none() || &**k != "value").map(|(k, v)| (k.to_string(), v.to_string())).chain(n.typed.iter().map(|v| ("value".to_owned(), v.to_string()))).chain(self.marks(i, scope)).chain(drawn).collect(), children }))
+                let made = std::sync::Arc::new(Element { handle: Some(handle(i)), tag: n.name.to_string(), attrs: n.attrs.iter().filter(|(k, _)| n.typed.is_none() || &**k != "value").map(|(k, v)| (k.to_string(), v.to_string())).chain(n.typed.iter().map(|v| ("value".to_owned(), v.to_string()))).chain(self.marks(i, scope)).chain(drawn).collect(), children });
+                *n.drawn.borrow_mut() = Some((key, made.clone()));
+                Some(Tree::Element(made))
             }
             _ => None,
         }

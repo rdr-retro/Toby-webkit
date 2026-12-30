@@ -295,7 +295,7 @@ fn host(vm: &mut Vm, h: Id) {
     });
     super::canvas::install(vm, h);
     on!("canvas", 0, |vm, _| { let code = vm.load(include_str!("canvas.js"), "canvas", Mode::Lib)?; vm.run_code(code, None, None) });
-    on!("shadow", 2, |vm, c| { let (e, r) = (need(vm, c, 0)?, need(vm, c, 1)?); let d = dom(vm); d.m(e).inner = Some(r); d.m(r).host = Some(e); d.edit_all(); Ok(Undef) });
+    on!("shadow", 2, |vm, c| { let (e, r) = (need(vm, c, 0)?, need(vm, c, 1)?); let d = dom(vm); d.m(e).inner = Some(r); d.m(r).host = Some(e); d.edit_all(); d.touch(e); Ok(Undef) });
     on!("css", 2, |vm, c| { let e = need(vm, c, 0)?; let s = vm.to_str(&c.a(vm, 1))?; let d = dom(vm); d.clear(e); let doc = d.n(e).doc; let t = d.text_node(s, doc); d.insert(e, t, None); Ok(Undef) });
     on!("write", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; write(vm, &s)?; Ok(Undef) });
     on!("timer", 4, |vm, c| {
@@ -1631,6 +1631,42 @@ mod tests {
         let page = crate::web::render_with_scripts(html, "https://e.org/a", 1., true);
         assert_eq!(page.title, "d3b7,w,clic,true,TypeError", "{:#?}", page.script_log);
     }
+    /// Lo que se aprovecha de un dibujo a otro tiene que dar lo mismo que
+    /// empezar de cero.
+    #[test]
+    fn what_is_kept_draws_the_same_as_starting_over() {
+        let css = "body{color:#111}.a{color:red}.a .b{font-size:20px}.a>.b+.b{color:green}li:nth-child(odd){margin:3px}li:last-child b{color:blue}.c :first-child{padding:2px}#x .b{border:1px solid}b:only-child{width:9px}[k]{height:7px}:host(.a) i{color:lime}.b::before{content:'·'}";
+        let html = format!("<!doctype html><style>{css}</style><body><div class=a id=x><p class=b>1</p><p class=b>2<i>3</i></p></div><ul class=c><li><b>4</b></li><li><b>5</b><label>6<input type=checkbox></label></li></ul><section></section>");
+        let mut vm = Vm::new_bare();
+        vm.data = Box::new(Data { dom: Dom::default(), protos: vec![], bases: vec![], focus: None, paths: HashMap::new(), watching: HashSet::new(), doc_of: |vm| world(vm).doc, more: Box::new(Page::default()) });
+        let d = dom(&mut vm);
+        let doc = d.document(&crate::web::parse_noted(&html));
+        let mut seed = 7u64;
+        let mut roll = |n: usize| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as usize % n };
+        let show = |p: &crate::web::Page| p.visuals.iter().map(|v| format!("{v:?}").split("mark: ").enumerate().map(|(i, t)| if i == 0 { t.to_owned() } else { t.trim_start_matches(|c: char| c.is_ascii_digit()).to_owned() }).collect::<String>()).collect::<Vec<_>>();
+        for step in 0..400 {
+            let all: Vec<N> = { let mut l = vec![]; let mut at = Some(doc); while let Some(i) = at { l.push(i); at = d.after(i, doc) } l };
+            let els: Vec<N> = all.iter().copied().filter(|i| d.n(*i).kind == ELEMENT && !matches!(&*d.n(*i).name, "html" | "head" | "body" | "style")).collect();
+            let Some(&i) = els.get(roll(els.len().max(1))) else { break };
+            match roll(8) {
+                0 => d.set_attr(i, "class", ["a", "b", "c", "a b", ""][roll(5)]),
+                1 => { let up = els[roll(els.len())]; if els.len() < 60 { let n = d.add(ELEMENT, ["b", "li", "p", "input", "i"][roll(5)], doc); let t = d.text_node(Str::new(&step.to_string()), doc); d.insert(n, t, None); d.insert(up, n, None) } }
+                2 => if els.len() > 12 { d.detach(i) },
+                3 => { let to = els[roll(els.len())]; if !d.contains(i, to) { d.insert(to, i, None) } }
+                4 => d.set_attr(i, "k", "1"),
+                5 => d.drop_attr(i, "k"),
+                6 => { let c = d.copy(i, true, doc); let up = d.n(i).up; if let Some(up) = up.filter(|_| els.len() < 60) { d.insert(up, c, Some(i)) } }
+                _ => if d.n(i).inner.is_none() && &*d.n(i).name == "p" { let r = d.add(super::super::dom::FRAGMENT, "#document-fragment", doc); d.m(i).inner = Some(r); d.m(r).host = Some(i); let l = d.fragment("<style>i{color:red}:host{color:teal}</style><i>s</i><slot>nada</slot>", doc, "div", false); for x in l { d.insert(r, x, None) } d.edit_all(); d.touch(i) },
+            }
+            if roll(3) == 0 { continue }
+            let state = d.state(doc);
+            let kept = crate::web::measure("", state, d.export(doc).unwrap(), "https://e.org/", false, (800.0, 600.0), show);
+            // Sin nada guardado: ni copias, ni estilos, ni dibujos.
+            for n in &d.nodes { n.forget() }
+            let fresh = { let t = d.export(doc).unwrap(); std::thread::spawn(move || crate::web::measure("", 1, t, "https://e.org/", false, (800.0, 600.0), show)).join().unwrap() };
+            assert_eq!(kept, fresh, "paso {step}");
+        }
+    }
     #[test]
     fn closed_frames_leave_nothing_behind() {
         let html = "<!doctype html><title>x</title><body><div id=z></div><script>var n=0,viejo;function otro(){var f=document.createElement('iframe');f.srcdoc='<p id=p>'+n+'</p><scr'+'ipt>window.v=new Array(50).fill({})</scr'+'ipt>';f.onload=function(){if(n===3)viejo=f.contentDocument.getElementById('p');n++;f.remove();if(n<150)setTimeout(otro,0);else setTimeout(function(){document.title=[n,viejo.textContent,viejo.ownerDocument.body.children.length>0,window.length].join()},9)};document.body.append(f)}otro()</script>";
@@ -1669,8 +1705,8 @@ mod tests {
         let page = crate::web::render_with_scripts(&html, "https://e.org/a", 1., true);
         assert!(page.text.contains("SecurityError|true|true|true|1|SecurityErrortrue,SecurityErrortrue,SecurityErrortrue,SecurityErrortrue,https://e.org,true,true,7,3,5,true,true,true,null,200|c|null|true|true|42"), "{} {:#?}", page.text, page.script_log);
         // Se dibuja dentro de su caja, con su propio nombre para los sucesos.
-        let at = page.visuals.iter().position(|v| matches!(v, crate::web::Visual::Box { tag, .. } if tag == "iframe")).unwrap();
-        assert!(page.visuals[at..].iter().any(|v| matches!(v, crate::web::Visual::Text(_, t) if t == "marco")));
+        let at = page.visuals.iter().position(|v| matches!(&**v, crate::web::Visual::Box { tag, .. } if tag == "iframe")).unwrap();
+        assert!(page.visuals[at..].iter().any(|v| matches!(&**v, crate::web::Visual::Text(_, t) if t == "marco")));
     }
 
     #[test]

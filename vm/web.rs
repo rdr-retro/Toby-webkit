@@ -36,7 +36,7 @@ pub(crate) fn user_agent(viewport: (f32, f32)) -> &'static str {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Page {
-    pub visuals: Vec<Visual>,
+    pub visuals: Vec<std::sync::Arc<Visual>>,
     pub effects: ScriptEffects,
     pub scripts: (usize, usize),
     pub script_log: Vec<String>,
@@ -75,8 +75,11 @@ struct Element {
 #[derive(Debug, Clone)]
 enum Node {
     Text(String),
-    Element(Element),
+    /// Compartido: lo que no cambia de un dibujo a otro no se copia.
+    Element(std::sync::Arc<Element>),
 }
+
+impl Node { fn el(e: Element) -> Node { Node::Element(std::sync::Arc::new(e)) } }
 
 impl Element {
     fn attr(&self, name: &str) -> Option<&str> {
@@ -272,7 +275,7 @@ fn close_to(stack: &mut Vec<Element>, index: usize) {
             .last_mut()
             .unwrap()
             .children
-            .push(Node::Element(child));
+            .push(Node::el(child));
     }
 }
 
@@ -289,7 +292,7 @@ fn parse_with(src: &str, notes: bool) -> Element {
         children: vec![],
     }];
     while p.peek().is_some() {
-        let mut note = |text: String| if notes { stack.last_mut().unwrap().children.push(Node::Element(Element { handle: None, tag: "!--".into(), attrs: vec![], children: vec![Node::Text(text)] })) };
+        let mut note = |text: String| if notes { stack.last_mut().unwrap().children.push(Node::el(Element { handle: None, tag: "!--".into(), attrs: vec![], children: vec![Node::Text(text)] })) };
         if p.eat_str("<!--") {
             let from = p.pos;
             // `<!-->` y `<!--->` ya están cerrados.
@@ -355,7 +358,7 @@ fn parse_with(src: &str, notes: bool) -> Element {
                 children: vec![],
             };
             if shut {
-                stack.last_mut().unwrap().children.push(Node::Element(el));
+                stack.last_mut().unwrap().children.push(Node::el(el));
                 continue;
             }
             if matches!(el.tag.as_str(), "style" | "script" | "title" | "textarea") {
@@ -369,7 +372,7 @@ fn parse_with(src: &str, notes: bool) -> Element {
                 stack.push(el);
                 continue;
             }
-            stack.last_mut().unwrap().children.push(Node::Element(el));
+            stack.last_mut().unwrap().children.push(Node::el(el));
         } else {
             stack
                 .last_mut()
@@ -788,8 +791,8 @@ fn beside(el: &Element, path: &[&Element], builder: &mut Builder, own: &Style, r
     let Some(text) = content_of(&resolved, el).filter(|_| !style.display_none) else { return };
     let at = path.len() - builder.boxless;
     let made = Element { handle: el.handle.clone(), tag: if side == 1 { "::before" } else { "::after" }.into(), attrs: vec![], children: vec![] };
-    builder.visuals.push(Visual::element(&made, at, &std::sync::Arc::new(style.clone()), base, None, None));
-    if !text.is_empty() { builder.visuals.push(Visual::Text(at + 1, transform_text(&text, style.layout.text_transform))) }
+    builder.visuals.push(Visual::element(&made, at, &std::sync::Arc::new(style.clone()), base, None, None).into());
+    if !text.is_empty() { builder.visuals.push(Visual::Text(at + 1, transform_text(&text, style.layout.text_transform)).into()) }
 }
 
 /// Estilo de un elemento. Dos con el mismo padre, la misma etiqueta y las mismas
@@ -1280,8 +1283,27 @@ impl Visual {
     }
 }
 
+/// Lo que salió al dibujar un elemento con todo lo de dentro, y para qué
+/// vale: el mismo elemento, con el mismo estilo encima y en el mismo sitio.
+pub(crate) struct Piece {
+    /// Mientras se guarde, su dirección no puede ser de otro.
+    #[allow(dead_code)]
+    el: std::sync::Arc<Element>,
+    key: (u64, u64, usize),
+    visuals: Vec<std::sync::Arc<Visual>>,
+    /// Controles y etiquetas: su número depende del resto de la página.
+    controls: Vec<(u32, *const Element)>,
+}
+
 struct Builder {
-    visuals: Vec<Visual>,
+    /// Solo hacen falta las cajas: se aprovecha lo que no ha cambiado.
+    lean: bool,
+    /// Resumen de los antepasados, tal como los ven los selectores.
+    chain: u64,
+    /// Los hermanos y por cuál se va, si a algún selector le importa.
+    order: (u64, u64),
+    controls: Vec<(u32, *const Element)>,
+    visuals: Vec<std::sync::Arc<Visual>>,
     scripting: bool,
     /// Antepasados sin caja propia.
     boxless: usize,
@@ -1303,6 +1325,10 @@ struct Builder {
 impl Builder {
     fn new() -> Self {
         Self {
+            lean: false,
+            chain: 0,
+            order: (0, 0),
+            controls: vec![],
             visuals: vec![],
             scripting: false,
             boxless: 0,
@@ -1459,7 +1485,46 @@ impl Builder {
     }
 }
 
-fn render_node<'a>(
+fn render_node<'a>(node: &'a Node, path: &mut Vec<&'a Element>, builder: &mut Builder, parent: &Style, rules: &css_selectors::Sheet, base: &str, density: f32) {
+    let el = match node { Node::Element(el) if builder.lean && el.tag != "#document" => el, _ => return render_fresh(node, path, builder, parent, rules, base, density) };
+    builder.order.1 += 1;
+    let mut place = Twin::new();
+    place.word(builder.chain);
+    if rules.ordered { place.word(builder.order.0); place.word(builder.order.1) }
+    let here = place.done().0;
+    let name = std::sync::Arc::as_ptr(el);
+    let key = (parent.mark, here, path.len() - builder.boxless);
+    let from = builder.visuals.len();
+    if let Some(p) = rules.pieces.borrow().get(&name).filter(|p| p.key == key) {
+        builder.visuals.extend_from_slice(&p.visuals);
+        for (i, e) in &p.controls {
+            let i = from + *i as usize;
+            let now = builder.owner.get(e).copied();
+            if let Visual::Box { control, .. } = &*builder.visuals[i] { if *control != now { if let Visual::Box { control, .. } = std::sync::Arc::make_mut(&mut builder.visuals[i]) { *control = now } } }
+            builder.controls.push((i as u32, *e));
+        }
+        return;
+    }
+    let old = (builder.chain, builder.order);
+    let mut inside = Twin::new();
+    inside.word(here);
+    inside.text(&el.tag);
+    for (k, v) in &el.attrs { inside.text(k); inside.text(v) }
+    builder.chain = inside.done().0;
+    if rules.ordered {
+        let mut all = Twin::new();
+        for c in &el.children { if let Node::Element(c) = c { all.word(std::sync::Arc::as_ptr(c) as u64) } }
+        builder.order = (all.done().0, 0);
+    }
+    let marks = builder.controls.len();
+    render_fresh(node, path, builder, parent, rules, base, density);
+    (builder.chain, builder.order) = old;
+    if builder.visuals.len() - from < 3 || matches!(el.tag.as_str(), "html" | "body") { return }
+    let piece = Piece { el: el.clone(), key, visuals: builder.visuals[from..].to_vec(), controls: builder.controls[marks..].iter().map(|c| (c.0 - from as u32, c.1)).collect() };
+    rules.pieces.borrow_mut().insert(name, piece);
+}
+
+fn render_fresh<'a>(
     node: &'a Node,
     path: &mut Vec<&'a Element>,
     builder: &mut Builder,
@@ -1471,8 +1536,8 @@ fn render_node<'a>(
     match node {
         Node::Text(text) => {
             let text = transform_text(text, parent.layout.text_transform);
-            builder.visuals.push(Visual::Text(path.len() - builder.boxless, text.clone()));
-            builder.push_text(&text, parent)
+            builder.visuals.push(Visual::Text(path.len() - builder.boxless, text.clone()).into());
+            if !builder.lean { builder.push_text(&text, parent) }
         }
         Node::Element(el) => {
             if el.tag == "#document" {
@@ -1522,14 +1587,15 @@ fn render_node<'a>(
                 path.pop();
                 return;
             }
+            if matches!(el.tag.as_str(), "input" | "textarea" | "select" | "button" | "label") { builder.controls.push((builder.visuals.len() as u32, &**el)) }
             builder.visuals.push(Visual::element(
                 el,
                 path.len() - 1 - builder.boxless,
                 &style,
                 base,
                 builder.current,
-                builder.owner.get(&(el as *const Element)).copied(),
-            ));
+                builder.owner.get(&(&**el as *const Element)).copied(),
+            ).into());
             beside(el, path, builder, &style, rules, base, density, 1);
             builder.center |= el.tag == "center" || el.attr("align") == Some("center");
             match el.tag.as_str() {
@@ -1542,7 +1608,7 @@ fn render_node<'a>(
                         builder.push_text(caption, &style);
                     }
                     for (label, value, selected) in choices {
-                        builder.visuals.push(Visual::Choice(label, value, selected));
+                        builder.visuals.push(Visual::Choice(label, value, selected).into());
                     }
                 }
                 "br" => builder.newline(),
@@ -2217,12 +2283,12 @@ fn parse_fragment(html: &str) -> Vec<Node> {
         }
         el.children.iter().find_map(body_children)
     }
-    let root = Node::Element(parse_noted(html));
+    let root = Node::el(parse_noted(html));
     if let Some(children) = body_children(&root) {
         return children;
     }
     match root {
-        Node::Element(el) => el.children,
+        Node::Element(el) => std::sync::Arc::unwrap_or_clone(el).children,
         _ => vec![],
     }
 }
@@ -2652,7 +2718,7 @@ fn watch_page(
     viewport: (f32, f32),
 ) -> Node {
     fn el(tag: &str, style: &str, children: Vec<Node>) -> Node {
-        Node::Element(Element {
+        Node::el(Element {
             handle: None,
             tag: tag.into(),
             attrs: if style.is_empty() {
@@ -2664,7 +2730,7 @@ fn watch_page(
         })
     }
     fn img(src: &str, style: &str) -> Node {
-        Node::Element(Element {
+        Node::el(Element {
             handle: None,
             tag: "img".into(),
             attrs: vec![
@@ -2675,7 +2741,7 @@ fn watch_page(
         })
     }
     fn link(href: &str, style: &str, children: Vec<Node>) -> Node {
-        Node::Element(Element {
+        Node::el(Element {
             handle: None,
             tag: "a".into(),
             attrs: vec![
@@ -2689,7 +2755,7 @@ fn watch_page(
         Node::Text(s.into())
     }
     fn icon(path: &str, size: u32, fill: &str) -> Node {
-        Node::Element(Element {
+        Node::el(Element {
             handle: None,
             tag: "svg".into(),
             attrs: vec![
@@ -2699,7 +2765,7 @@ fn watch_page(
                     format!("width:{size}px;height:{size}px;display:block"),
                 ),
             ],
-            children: vec![Node::Element(Element {
+            children: vec![Node::el(Element {
                 handle: None,
                 tag: "path".into(),
                 attrs: vec![
@@ -2923,7 +2989,7 @@ fn watch_page(
     // Header: menu, logo, search, actions (desktop) / compact (mobile).
     let logo_svg = {
         let path = |d: &str, fill: &str| {
-            Node::Element(Element {
+            Node::el(Element {
                 handle: None,
                 tag: "path".into(),
                 attrs: vec![("d".into(), d.into()), ("fill".into(), fill.into())],
@@ -2946,7 +3012,7 @@ fn watch_page(
         for d in letters {
             children.push(path(d, "#0f0f0f"));
         }
-        Node::Element(Element {
+        Node::el(Element {
             handle: None,
             tag: "svg".into(),
             attrs: vec![
@@ -3015,7 +3081,7 @@ fn watch_page(
                     "div",
                     "display:flex;align-items:center;gap:12px;flex-grow:1;justify-content:center",
                     vec![
-                        Node::Element(Element {
+                        Node::el(Element {
                             handle: None,
                             tag: "form".into(),
                             attrs: vec![
@@ -3028,7 +3094,7 @@ fn watch_page(
                                 ),
                             ],
                             children: vec![
-                                Node::Element(Element {
+                                Node::el(Element {
                                     handle: None,
                                     tag: "input".into(),
                                     attrs: vec![
@@ -3042,7 +3108,7 @@ fn watch_page(
                                     ],
                                     children: vec![],
                                 }),
-                                Node::Element(Element {
+                                Node::el(Element {
                                     handle: None,
                                     tag: "button".into(),
                                     attrs: vec![
@@ -3169,7 +3235,7 @@ fn watch_page(
     if let Some(secs) = duration_secs {
         video_attrs.push(("data-duration".into(), secs.to_string()));
     }
-    let player_box = Node::Element(Element {
+    let player_box = Node::el(Element {
         handle: None,
         tag: "video".into(),
         attrs: video_attrs,
@@ -3454,6 +3520,8 @@ fn watch_page(
 /// page itself, and a note says playback is not available yet.
 fn inject_metadata_fallback(root: &mut Node, viewport: (f32, f32)) {
     fn visible_text(node: &Node, out: &mut String) {
+        // Con saber que hay algo escrito basta.
+        if out.trim_start().len() > 100 { return }
         match node {
             Node::Text(t) => out.push_str(t),
             Node::Element(el) => {
@@ -3488,12 +3556,14 @@ fn inject_metadata_fallback(root: &mut Node, viewport: (f32, f32)) {
         }
         el.children.iter().find_map(|c| meta(c, wanted))
     }
+    fn has_body(n: &Node) -> bool { matches!(n, Node::Element(e) if e.tag == "body" || e.children.iter().any(has_body)) }
     fn find_body(node: &mut Node) -> Option<&mut Element> {
         let Node::Element(el) = node else { return None };
         if el.tag == "body" {
-            return Some(el);
+            return Some(std::sync::Arc::make_mut(el));
         }
-        el.children.iter_mut().find_map(find_body)
+        if !el.children.iter().any(|c| has_body(c)) { return None }
+        std::sync::Arc::make_mut(el).children.iter_mut().find_map(find_body)
     }
     let mut text = String::new();
     visible_text(root, &mut text);
@@ -3562,6 +3632,7 @@ fn inject_metadata_fallback(root: &mut Node, viewport: (f32, f32)) {
             if let Some(body) = find_body(root) {
                 for child in &mut body.children {
                     if let Node::Element(el) = child {
+                        let el = std::sync::Arc::make_mut(el);
                         let style = el.attr("style").unwrap_or("").to_string();
                         let hidden = format!("{style};display:none");
                         el.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("style"));
@@ -3597,6 +3668,7 @@ fn inject_metadata_fallback(root: &mut Node, viewport: (f32, f32)) {
             if let Some(body) = find_body(root) {
                 for child in &mut body.children {
                     if let Node::Element(el) = child {
+                        let el = std::sync::Arc::make_mut(el);
                         let style = el.attr("style").unwrap_or("").to_string();
                         let hidden = format!("{style};display:none");
                         el.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("style"));
@@ -3609,7 +3681,7 @@ fn inject_metadata_fallback(root: &mut Node, viewport: (f32, f32)) {
         }
     }
     let el = |tag: &str, attrs: Vec<(String, String)>, children: Vec<Node>| {
-        Node::Element(Element {
+        Node::el(Element {
             handle: None,
             tag: tag.into(),
             attrs,
@@ -3687,6 +3759,7 @@ fn inject_metadata_fallback(root: &mut Node, viewport: (f32, f32)) {
         // view replacing a shell that never mounted.
         for child in &mut body.children {
             if let Node::Element(el) = child {
+                let el = std::sync::Arc::make_mut(el);
                 let style = el.attr("style").unwrap_or("").to_string();
                 let hidden = format!("{style};display:none");
                 el.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("style"));
@@ -3755,7 +3828,7 @@ fn render_with(
     viewport: (f32, f32),
     live: Option<live::Live>,
 ) -> Page {
-    let mut root = Node::Element(parse_document(html));
+    let mut root = Node::el(parse_document(html));
     let (density, viewport) = fit(&root, density, viewport);
     let mut title = find_tag_text(&root, "title").unwrap_or_default();
     let mut log = Vec::new();
@@ -3847,11 +3920,11 @@ pub(crate) fn measure<T>(host: &str, state: u64, tree: Node, base: &str, quirks:
 fn put_frames(page: &mut Page, frames: Vec<live::FrameView>, density: f32) {
     if frames.is_empty() { return }
     for f in frames {
-        let Some(at) = page.visuals.iter().position(|v| matches!(v, Visual::Box { tag, handle, style, .. } if tag == "iframe" && *handle == f.handle && !style.layout.hidden && !style.display_none)) else { continue };
+        let Some(at) = page.visuals.iter().position(|v| matches!(&**v, Visual::Box { tag, handle, style, .. } if tag == "iframe" && *handle == f.handle && !style.layout.hidden && !style.display_none)) else { continue };
         let size = (f.size.0 / density, f.size.1 / density);
         let inner = (*drawn(&f.handle, f.state, || f.tree, &f.base, f.quirks, density, size)).clone();
         let (forms, controls) = (page.sending.len(), page.controls.len());
-        let Visual::Box { depth, style, .. } = &mut page.visuals[at] else { continue };
+        let Visual::Box { depth, style, .. } = std::sync::Arc::make_mut(&mut page.visuals[at]) else { continue };
         let deep = *depth + 1;
         let style = std::sync::Arc::make_mut(style);
         let g = &mut style.layout;
@@ -3864,8 +3937,8 @@ fn put_frames(page: &mut Page, frames: Vec<live::FrameView>, density: f32) {
         for f in inner.faces { if !page.faces.contains(&f) { page.faces.push(f) } }
         page.sending.extend(inner.sending);
         page.controls.extend(inner.controls.into_iter().map(|mut c| { c.form = c.form.map(|n| n + forms); c }));
-        let list: Vec<Visual> = inner.visuals.into_iter().map(|mut v| {
-            match &mut v {
+        let list: Vec<std::sync::Arc<Visual>> = inner.visuals.into_iter().map(|mut v| {
+            match std::sync::Arc::make_mut(&mut v) {
                 Visual::Text(d, _) => *d += deep,
                 Visual::Box { depth, tag, style, url, control, .. } => {
                     *depth += deep;
@@ -4082,6 +4155,7 @@ fn draw_tree(root: &mut Node, title: String, scripts: (usize, usize), quirks: bo
     let (key, rules, faces) = sheet_of(root, base, enabled, viewport);
     let mut builder = Builder::new();
     builder.scripting = enabled;
+    builder.lean = STYLE_KEEP.get();
     let found = forms::collect(root, base);
     builder.owner = found.owner;
     render_node(
@@ -4098,6 +4172,7 @@ fn draw_tree(root: &mut Node, title: String, scripts: (usize, usize), quirks: bo
         base,
         density,
     );
+    if rules.pieces.borrow().len() > builder.visuals.len() * 4 + 2000 { rules.pieces.borrow_mut().clear() }
     if STYLE_KEEP.get() { STYLE_SHEET.set(Some((key, rules))) }
     let mut page = builder.finish(title, scripts);
     page.faces = faces;
@@ -4340,7 +4415,7 @@ mod tests {
         let mobile = format!(
             "<body><script>var ytInitialData = '{hex}';</script></body>"
         );
-        let root = Node::Element(parse_document(&mobile));
+        let root = Node::el(parse_document(&mobile));
         let data = embedded_json(&root, "ytInitialData").expect("mweb JSON");
         assert_eq!(
             data.find("channelBarHeaderViewModel")
@@ -4360,7 +4435,7 @@ mod tests {
         let videos: Vec<_> = page
             .visuals
             .iter()
-            .filter_map(|v| match v {
+            .filter_map(|v| match &**v {
                 Visual::Box { tag, url, kind, media, .. } if tag == "video" => {
                     Some((url.as_str(), kind.as_str(), media.as_str()))
                 }
@@ -4387,7 +4462,7 @@ mod tests {
               "reason":"Inicia sesión para confirmar que no eres un bot"}};
             </script></head><body><div id="app"></div></body>"#;
         let page = render_html(html, "https://www.youtube.com/watch?v=x", 1100, 1.);
-        let video = page.visuals.iter().find_map(|v| match v {
+        let video = page.visuals.iter().find_map(|v| match &**v {
             Visual::Box { tag, kind, name, media, .. } if tag == "video" => {
                 Some((kind.clone(), name.clone(), media.clone()))
             }
@@ -4410,7 +4485,7 @@ mod tests {
         let boxes: Vec<_> = page
             .visuals
             .iter()
-            .filter_map(|v| match v {
+            .filter_map(|v| match &**v {
                 Visual::Box {
                     style, tag, label, ..
                 } => Some((style, tag.as_str(), label.as_str())),
@@ -4623,7 +4698,7 @@ mod tests {
         assert_eq!(
             page.visuals
                 .iter()
-                .filter(|v| matches!(v, Visual::Choice(..)))
+                .filter(|v| matches!(&***v, Visual::Choice(..)))
                 .count(),
             2
         );
@@ -4712,7 +4787,7 @@ mod tests {
     #[test]
     fn svg_shapes_keep_their_ink() {
         let page = render_html("<div style='color:#00ff00'><svg viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2><circle cx=12 cy=12 r=4 /><path d='M1 1h4' opacity=.5 /><rect width=5 height=5 fill=#ff0000 fill-opacity=.5 stroke=none /><defs><path fill=red d='M0 0h9v9z'/></defs></svg></div>", "", 800, 1.);
-        let list = page.visuals.iter().find_map(|v| match v { Visual::Box { tag, polygons, .. } if tag == "svg" => Some(polygons.clone()), _ => None }).unwrap();
+        let list = page.visuals.iter().find_map(|v| match &**v { Visual::Box { tag, polygons, .. } if tag == "svg" => Some(polygons.clone()), _ => None }).unwrap();
         assert!(list.iter().filter(|p| p.0 == 0xff00ff00).count() > 40, "el círculo es solo contorno");
         assert_eq!(list.iter().filter(|p| p.0 == 0x8000ff00).count(), 1);
         assert_eq!(list.iter().filter(|p| p.0 & 0xffffff == 0xff0000).map(|p| (p.0 >> 24, p.1[0].len())).collect::<Vec<_>>(), [(0x80, 4)]);
@@ -4730,9 +4805,9 @@ mod tests {
     #[test]
     fn boxes_before_and_after_carry_their_text() {
         let page = render_html(r#"<style>p::before{content:"\201C a" attr(title);color:#ff0000}p:after{content:'';display:block;width:9px}.n::after{content:none!important}.n:after{content:"x"}li>::before{content:"y"}</style><p title=b>c</p><i class=n>d</i>"#, "", 800, 1.);
-        let list: Vec<String> = page.visuals.iter().map(|v| match v { Visual::Box { tag, depth, .. } => format!("{depth}{tag}"), Visual::Text(d, t) => format!("{d}'{t}"), _ => String::new() }).collect();
+        let list: Vec<String> = page.visuals.iter().map(|v| match &**v { Visual::Box { tag, depth, .. } => format!("{depth}{tag}"), Visual::Text(d, t) => format!("{d}'{t}"), _ => String::new() }).collect();
         assert_eq!(list, ["0p", "1::before", "2'“ab", "1'c", "1::after", "0i", "1'd"]);
-        assert!(page.visuals.iter().any(|v| matches!(v, Visual::Box { tag, style, .. } if tag == "::before" && style.color == 0xffff0000)));
+        assert!(page.visuals.iter().any(|v| matches!(&**v, Visual::Box { tag, style, .. } if tag == "::before" && style.color == 0xffff0000)));
     }
 
     #[test]
@@ -4745,7 +4820,7 @@ mod tests {
     #[test]
     fn rows_close_the_previous_one_and_signs_have_names() {
         let page = render_html("<table id=t><tr style='height:1px'/><tr><td>a<table><tr><td>b</table>c<td>d<tr><td>&middot;&eacute;&rarr;&nada;</table><dl><dt>x<dd>y<dt>z</dl>", "", 800, 1.);
-        let list: Vec<String> = page.visuals.iter().filter_map(|v| match v { Visual::Box { tag, depth, .. } => Some(format!("{depth}{tag}")), _ => None }).collect();
+        let list: Vec<String> = page.visuals.iter().filter_map(|v| match &**v { Visual::Box { tag, depth, .. } => Some(format!("{depth}{tag}")), _ => None }).collect();
         assert_eq!(list, ["0table", "1tr", "1tr", "2td", "3table", "4tr", "5td", "2td", "1tr", "2td", "0dl", "1dt", "1dd", "1dt"]);
         assert!(page.text.contains("·é→&nada;"), "{}", page.text);
     }
@@ -4794,7 +4869,7 @@ mod tests {
         let page = render_html(html, "", 0, 1.);
         assert!(page.text.contains("IMÁGENES"), "{}", page.text);
         let svg = page.visuals.iter().any(|v| matches!(
-            v,
+            &**v,
             Visual::Box { tag, polygons, .. } if tag == "svg" && !polygons.is_empty()
         ));
         assert!(svg, "el icono del botón debe llegar al árbol visual");
@@ -4809,7 +4884,7 @@ mod tests {
         let boxes: Vec<_> = page
             .visuals
             .iter()
-            .filter_map(|v| match v {
+            .filter_map(|v| match &**v {
                 Visual::Box { tag, style, .. } => Some((tag.as_str(), style)),
                 _ => None,
             })
@@ -4838,7 +4913,7 @@ mod tests {
             <section>Score</section>";
         let movil = render_with_scripts_viewport(html, "", 2., false, (360., 780.));
         assert!((movil.density - 2. * 360. / 850.).abs() < 0.001, "{}", movil.density);
-        let section = movil.visuals.iter().find_map(|v| match v {
+        let section = movil.visuals.iter().find_map(|v| match &**v {
             Visual::Box { tag, style, .. } if tag == "section" => Some(style),
             _ => None,
         }).unwrap();
@@ -4858,7 +4933,7 @@ mod tests {
         // contenido; el vertical da la altura de la píldora.
         let html = "<style>textarea{border-color:transparent;border-style:solid;            border-width:12px 0;width:100%}</style><textarea placeholder='Preguntarle a Google'></textarea>";
         let page = render_with_scripts_viewport(html, "", 1., false, (360., 780.));
-        let area = page.visuals.iter().find_map(|v| match v {
+        let area = page.visuals.iter().find_map(|v| match &**v {
             Visual::Box { tag, style, .. } if tag == "textarea" => Some(style),
             _ => None,
         }).unwrap();
@@ -4870,7 +4945,7 @@ mod tests {
     fn css_urls_resolve_against_stylesheet() {
         let html = "<style>.gauge{background-image:url(gauge@2x.png);width:738px;height:78px}</style><div class=gauge></div>";
         let page = render_with_scripts_viewport(html, "https://browserbench.org/Speedometer3.0/resources/main.css", 1., false, (1100., 680.));
-        let bg = page.visuals.iter().find_map(|v| match v {
+        let bg = page.visuals.iter().find_map(|v| match &**v {
             Visual::Box { tag, style, .. } if tag == "div" => Some(style.layout.bg_image.clone()),
             _ => None,
         }).unwrap();
@@ -4880,7 +4955,7 @@ mod tests {
     #[test]
     fn noscript_styles_and_boxless_elements() {
         let html = "<!doctype html><style>.c{display:contents}</style><noscript><style>div{display:none}</style></noscript><div><p class=c><b>1</b><i>2</i></p><u>3</u></div>";
-        let depths = |scripts| render_with_scripts(html, "", 1., scripts).visuals.iter().filter_map(|v| match v { Visual::Box { depth, tag, .. } if tag.len() == 1 => Some((tag.clone(), *depth)), _ => None }).collect::<Vec<_>>();
+        let depths = |scripts| render_with_scripts(html, "", 1., scripts).visuals.iter().filter_map(|v| match &**v { Visual::Box { depth, tag, .. } if tag.len() == 1 => Some((tag.clone(), *depth)), _ => None }).collect::<Vec<_>>();
         let seen = depths(true);
         assert_eq!(seen.len(), 3, "{seen:?}");
         assert!(seen.iter().all(|s| s.1 == seen[0].1), "{seen:?}");

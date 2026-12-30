@@ -296,7 +296,7 @@ fn paint(page: web::Page) {
         println!("mse\t{}\t{}", hex(mime), out);
     }
     for item in page.visuals {
-        match item {
+        match std::sync::Arc::unwrap_or_clone(item) {
             web::Visual::Text(depth, text) => println!("text\t{depth}\t{}", hex(&text)),
             web::Visual::Choice(label, value, selected) => println!(
                 "choice\t{}\t{}\t{}",

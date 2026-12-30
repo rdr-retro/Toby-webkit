@@ -112,6 +112,8 @@ enum Bit {
     Never,
 }
 
+impl Code { fn ordered(&self) -> bool { fn bit(b: &Bit) -> bool { match b { Bit::Nth(..) | Bit::Only(_) => true, Bit::Any(l, _) => l.iter().any(Code::ordered), Bit::Host(l) | Bit::Slotted(l) => l.iter().any(bit), _ => false } } self.0.iter().any(|(l, join)| matches!(join, b'+' | b'~') || l.iter().any(bit)) } }
+
 fn attribute(mut input: &str) -> Option<Bit> {
     input = input.trim();
     let name = ident(&mut input)?;
@@ -264,14 +266,14 @@ fn bit(b: &Bit, el: &Element, path: &[&Element], budget: &mut usize) -> bool {
         Bit::Nth(last, kind, a, b) => {
             let Some(parent) = parent() else { return false };
             let like = |n: &Node| matches!(n, Node::Element(e) if !*kind || e.tag == el.tag);
-            let me = |n: &Node| matches!(n, Node::Element(e) if std::ptr::eq(e, el));
+            let me = |n: &Node| matches!(n, Node::Element(e) if std::ptr::eq(&**e, el));
             // Los más corrientes, sin contarlos todos.
             let count = if *last { count_to(parent.children.iter().rev(), like, me, *a, *b) } else { count_to(parent.children.iter(), like, me, *a, *b) };
             let Some(n) = count else { return false };
             let d = n - b;
             d == 0 || (*a != 0 && d % a == 0 && d / a >= 0)
         }
-        Bit::Only(kind) => parent().is_some_and(|p| p.children.iter().all(|n| !matches!(n, Node::Element(e) if !std::ptr::eq(e, el) && (!*kind || e.tag == el.tag)))),
+        Bit::Only(kind) => parent().is_some_and(|p| p.children.iter().all(|n| !matches!(n, Node::Element(e) if !std::ptr::eq(&**e, el) && (!*kind || e.tag == el.tag)))),
         Bit::Never => false,
     }
 }
@@ -295,7 +297,7 @@ fn test(path: &[&Element], parts: &[(Vec<Bit>, u8)], budget: &mut usize) -> bool
             // Los hermanos anteriores, del más cercano al más lejano.
             let [.., parent, el] = path else { return false };
             let mut before: Vec<&Element> = Vec::new();
-            for child in &parent.children { if let Node::Element(e) = child { if std::ptr::eq(e, *el) { break } before.push(e) } }
+            for child in &parent.children { if let Node::Element(e) = child { if std::ptr::eq(&**e, *el) { break } before.push(e) } }
             let mut beside = path.to_vec();
             let last = beside.len() - 1;
             before.into_iter().rev().take(if *join == b'+' { 1 } else { usize::MAX }).any(|e| { beside[last] = e; test(&beside, rest, budget) })
@@ -306,13 +308,15 @@ fn test(path: &[&Element], parts: &[(Vec<Bit>, u8)], budget: &mut usize) -> bool
 
 /// Reglas a mano por lo que exige su última parte: para cada elemento solo se
 /// prueban las que podrían ser suyas.
-pub(super) struct Sheet { rules: Vec<Rule>, by: std::collections::HashMap<(char, String), Vec<u32>>, any: Vec<u32>, /** Lo que se pinta antes y después de cada elemento. */ sides: Vec<Sheet>, /** Estilos ya calculados: por el de su padre y lo que le toca. */ pub(super) memo: std::cell::RefCell<std::collections::HashMap<(u64, u64), std::sync::Arc<super::Style>>> }
+pub(super) struct Sheet { rules: Vec<Rule>, by: std::collections::HashMap<(char, String), Vec<u32>>, any: Vec<u32>, /** Lo que se pinta antes y después de cada elemento. */ sides: Vec<Sheet>, /** Estilos ya calculados: por el de su padre y lo que le toca. */ pub(super) memo: std::cell::RefCell<std::collections::HashMap<(u64, u64), std::sync::Arc<super::Style>>>, /** A algún selector le importa quién va al lado. */ pub(super) ordered: bool, pub(super) pieces: std::cell::RefCell<std::collections::HashMap<*const Element, super::Piece>> }
 
 impl Sheet {
     /// `rules`, ya en orden de prioridad.
     pub(super) fn new(rules: Vec<Rule>) -> Sheet {
+        let ordered = rules.iter().any(|r| r.code.ordered());
         let (own, rest): (Vec<Rule>, Vec<Rule>) = rules.into_iter().partition(|r| r.side == 0);
         let mut sheet = Sheet::indexed(own);
+        sheet.ordered = ordered;
         let (before, after): (Vec<Rule>, Vec<Rule>) = rest.into_iter().partition(|r| r.side == 1);
         sheet.sides = vec![Sheet::indexed(before), Sheet::indexed(after)];
         sheet
@@ -320,7 +324,7 @@ impl Sheet {
     /// 1: `::before`, 2: `::after`.
     pub(super) fn beside(&self, path: &[&Element], side: usize) -> Vec<&Rule> { self.sides.get(side - 1).map(|s| s.matching(path)).unwrap_or_default() }
     fn indexed(rules: Vec<Rule>) -> Sheet {
-        let mut sheet = Sheet { rules: Vec::new(), by: Default::default(), any: Vec::new(), sides: Vec::new(), memo: Default::default() };
+        let mut sheet = Sheet { rules: Vec::new(), by: Default::default(), any: Vec::new(), sides: Vec::new(), memo: Default::default(), ordered: false, pieces: Default::default() };
         for (i, rule) in rules.iter().enumerate() {
             match rule.selector.last().and_then(|part| key(part)) {
                 Some(k) => sheet.by.entry(k).or_default().push(i as u32),
@@ -655,12 +659,12 @@ mod tests {
     fn siblings_and_index() {
         let mut parent = node("div", &[]);
         parent.children = vec![
-            Node::Element(node("h2", &[])),
+            Node::el(node("h2", &[])),
             Node::Text(" ".into()),
-            Node::Element(node("p", &[("class", "uno")])),
-            Node::Element(node("p", &[("class", "dos md:x")])),
+            Node::el(node("p", &[("class", "uno")])),
+            Node::el(node("p", &[("class", "dos md:x")])),
         ];
-        let at = |i: usize| match &parent.children[i] { Node::Element(e) => e, _ => unreachable!() };
+        let at = |i: usize| match &parent.children[i] { Node::Element(e) => &**e, _ => unreachable!() };
         let hit = |i: usize, s: &str| matches(&[&parent, at(i)], &tokens(s).unwrap());
         assert!(hit(2, "h2 + p") && !hit(3, "h2 + p") && hit(3, "h2 ~ p") && hit(3, "div > .uno + .dos") && !hit(0, "p ~ h2"));
         let sheet = Sheet::new(stylesheet("p{a:1} .dos{b:2} .uno.dos{c:3} .md\\:x{d:4} *{e:5} h2~p:not(.uno){f:6}", (100., 100.)));
@@ -673,9 +677,9 @@ mod tests {
     fn positional_pseudos_use_element_indices() {
         let mut parent = node("div", &[]);
         parent.children = vec![
-            Node::Element(node("i", &[])),
+            Node::el(node("i", &[])),
             Node::Text(" ".into()),
-            Node::Element(node("b", &[])),
+            Node::el(node("b", &[])),
         ];
         let Node::Element(b) = &parent.children[2] else {
             unreachable!()

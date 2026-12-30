@@ -991,7 +991,7 @@ fn run_headless_screenshot(
         // Como a mano: se escribe en el primer campo que se ve y se pulsa Intro.
         filled.autofocus();
         if filled.focus.is_none() {
-            let first = page.visuals.iter().find_map(|v| match v {
+            let first = page.visuals.iter().find_map(|v| match &**v {
                 web::Visual::Box { control: Some(i), .. } if page.controls[*i].writable() && page.controls[*i].focusable() => Some(*i),
                 _ => None,
             });
@@ -1659,7 +1659,7 @@ mod tests {
         assert_eq!(final_url, chrome::HOME_URL);
         assert_eq!(page.title, "Toby nav");
         let has_wiki = page.visuals.iter().any(
-            |v| matches!(v, web::Visual::Box { url, .. } if url.starts_with("https://es.wikipedia.org")),
+            |v| matches!(&**v, web::Visual::Box { url, .. } if url.starts_with("https://es.wikipedia.org")),
         );
         assert!(has_wiki, "inicio.html Wikipedia link missing in visuals");
 

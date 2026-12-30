@@ -2,10 +2,10 @@
 //! probando y volviendo atrás.
 use super::value::Str;
 
-pub struct Regex { pub source: Str, pub flags: Str, ins: Vec<Ins>, sets: Vec<Set>, pub caps: usize, regs: usize, pub names: Vec<(String, usize)>, icase: bool, multi: bool, dot: bool, unicode: bool, pub global: bool, pub sticky: bool, pub indices: bool, first: Option<u32> }
+pub struct Regex { pub source: Str, pub flags: Str, ins: Vec<Ins>, sets: Vec<Set>, pub caps: usize, regs: usize, pub names: Vec<(String, usize)>, icase: bool, multi: bool, dot: bool, unicode: bool, pub global: bool, pub sticky: bool, pub indices: bool, first: Option<u32>, starts: Option<Box<([bool; 256], bool, bool)>> }
 
 #[derive(Default, Clone)]
-struct Set { ranges: Vec<(u32, u32)>, not: bool }
+struct Set { ranges: Vec<(u32, u32)>, not: bool, /** Las 256 primeras letras, ya miradas: un bit cada una. */ low: [u64; 4] }
 
 enum Ins {
     Char(u32), Any, Set(usize),
@@ -247,7 +247,7 @@ impl Reader<'_> {
         let Some(&u) = self.s.get(self.at) else { return Err("\\ at end of pattern".into()) };
         self.at += 1;
         let Some(c) = char::from_u32(u) else { return Ok(Node::Char(u)) };
-        if let Some(r) = self.shorthand(c)? { return Ok(Node::Set(Set { ranges: r, not: false })) }
+        if let Some(r) = self.shorthand(c)? { return Ok(Node::Set(Set { ranges: r, not: false, low: [0; 4] })) }
         Ok(match c {
             'b' => Node::Word(true), 'B' => Node::Word(false),
             '1'..='9' => {
@@ -308,7 +308,7 @@ impl Reader<'_> {
         out.sort();
         let mut merged: Vec<(u32, u32)> = vec![];
         for (a, b) in out { match merged.last_mut() { Some(l) if a <= l.1.saturating_add(1) => l.1 = l.1.max(b), _ => merged.push((a, b)) } }
-        Ok(Set { ranges: merged, not })
+        Ok(Set { ranges: merged, not, low: [0; 4] })
     }
     /// Pieza de una clase: un conjunto o una letra.
     fn one(&mut self) -> Res<Result<Vec<(u32, u32)>, u32>> {
@@ -446,7 +446,30 @@ impl Regex {
         m.ins.push(Ins::Done);
         // Si siempre empieza por la misma letra, se salta hasta ella.
         let first = match m.ins.first() { Some(Ins::Char(c)) if !has('i') && *c < 0x10000 => Some(*c), Some(Ins::Save(_)) => match m.ins.get(1) { Some(Ins::Char(c)) if !has('i') && *c < 0x10000 => Some(*c), _ => None }, _ => None };
-        Ok(Regex { source: source.clone(), flags: flags.clone(), ins: m.ins, sets: m.sets, caps: caps + 1, regs: m.regs, names, icase: has('i'), multi: has('m'), dot: has('s'), unicode, global: has('g'), sticky: has('y'), indices: has('d'), first })
+        let mut out = Regex { starts: None, source: source.clone(), flags: flags.clone(), ins: m.ins, sets: m.sets, caps: caps + 1, regs: m.regs, names, icase: has('i'), multi: has('m'), dot: has('s'), unicode, global: has('g'), sticky: has('y'), indices: has('d'), first };
+        out.sets.iter_mut().for_each(|x| { let has = |c: u32| x.ranges.iter().any(|r| (r.0..=r.1).contains(&c)); for c in 0..256u32 { if (has(c) || out.icase && has(fold(c))) != x.not { x.low[c as usize / 64] |= 1 << (c % 64) } } });
+        out.starts = out.openings();
+        Ok(out)
+    }
+    /// Por qué letras de las 256 primeras puede empezar, si las más altas
+    /// también valen, y si además lo hace al principio del texto. Nada si puede
+    /// no gastar ninguna.
+    fn openings(&self) -> Option<Box<([bool; 256], bool, bool)>> {
+        let mut out = Box::new(([false; 256], false, false));
+        let (mut seen, mut work) = (vec![false; self.ins.len()], vec![0]);
+        while let Some(pc) = work.pop() {
+            if std::mem::replace(&mut seen[pc], true) { continue }
+            match &self.ins[pc] {
+                Ins::Char(c) => { for b in 0..256u32 { if b == *c || self.icase && fold(b) == *c { out.0[b as usize] = true } } out.1 |= *c > 255 || self.icase }
+                Ins::Set(i) => { for b in 0..256usize { if self.sets[*i].low[b / 64] >> (b % 64) & 1 == 1 { out.0[b] = true } } out.1 = true }
+                Ins::Split(a, b) => work.extend([*a, *b]),
+                Ins::Jmp(a) | Ins::Look(_, _, a) => work.push(*a),
+                Ins::Save(_) | Ins::Clear(..) | Ins::Word(_) | Ins::Zero(_) | Ins::Mark(_) => work.push(pc + 1),
+                Ins::Start if !self.multi => out.2 = true,
+                _ => return None,
+            }
+        }
+        Some(out)
     }
     /// Busca desde `from`. Devuelve principio y final de cada grupo, -1 si no está.
     pub fn exec(&self, s: &Str, from: usize, sticky: bool) -> Result<Option<Vec<i32>>, &'static str> {
@@ -457,6 +480,9 @@ impl Regex {
         let mut at = from;
         while at <= s.len() {
             if let (Some(c), false) = (self.first, sticky) { match s[at..].iter().position(|x| x.u() == c) { Some(n) => at += n, None => return Ok(None) } }
+            if let (Some(o), false) = (&self.starts, sticky) {
+                if !(o.2 && at == 0) { match s[at..].iter().position(|x| { let c = x.u(); if c < 256 { o.0[c as usize] } else { o.1 } }) { Some(n) => at += n, None => return Ok(None) } }
+            }
             r.caps.fill(-1);
             r.undo.clear();
             if let Some(end) = r.run(0, at, false)? { r.caps[0] = at as i32; r.caps[1] = end as i32; return Ok(Some(r.caps)) }
@@ -483,6 +509,7 @@ impl<T: Unit> Run<'_, T> {
     }
     fn in_set(&self, i: usize, c: u32) -> bool {
         let s = &self.re.sets[i];
+        if c < 256 { return s.low[c as usize / 64] >> (c % 64) & 1 == 1 }
         let has = |c: u32| { let n = s.ranges.partition_point(|r| r.1 < c); s.ranges.get(n).is_some_and(|r| r.0 <= c) };
         (has(c) || self.re.icase && has(fold(c))) != s.not
     }

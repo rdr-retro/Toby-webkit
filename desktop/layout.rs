@@ -106,7 +106,7 @@ fn is_button(e: &ElementData) -> bool {
 }
 
 impl Tree {
-    pub fn from_visuals(visuals: &[Visual], base_url: &str) -> Self {
+    pub fn from_visuals(visuals: &[std::sync::Arc<Visual>], base_url: &str) -> Self {
         let mut root_style = Style {
             display: Display::Block,
             size: 16.0,
@@ -139,7 +139,7 @@ impl Tree {
         }];
         let mut stack: Vec<usize> = vec![0];
         for v in visuals {
-            match v {
+            match &**v {
                 Visual::Choice(label, value, selected) => {
                     let parent = *stack.last().unwrap_or(&0);
                     elems[parent]

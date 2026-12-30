@@ -392,7 +392,7 @@ fn changed(vm: &mut Vm, id: &Val) {
     let d = dom(vm);
     let Num(n) = id else { return };
     let Some(e) = d.easels.get(&(*n as u32)) else { return };
-    if !e.dirty.replace(true) && d.drawn.values().any(|v| *v == *n as u32) { d.version += 1; d.painted += 1 }
+    if !e.dirty.replace(true) { if let Some(i) = d.drawn.iter().find(|v| *v.1 == *n as u32).map(|v| *v.0) { d.version += 1; d.painted += 1; d.touch(i) } }
 }
 
 pub fn install(vm: &mut Vm, h: Id) {
@@ -409,7 +409,7 @@ pub fn install(vm: &mut Vm, h: Id) {
         let e = Easel::new(w as u32, hh as u32);
         let id = e.id;
         d.easels.insert(id, e);
-        if let Some(n) = n { d.drawn.insert(n, id); d.version += 1; d.painted += 1 }
+        if let Some(n) = n { d.drawn.insert(n, id); d.version += 1; d.painted += 1; d.touch(n) }
         Ok(Num(id as f64))
     });
     on!("size", 3, |vm, c| { let id = c.a(vm, 0); let Some([w, h]) = nums::<2>(vm, c, 1)? else { return Ok(Undef) }; if let Some(e) = easel(vm, &id) { e.reset(w as u32, h as u32); e.touch() } changed(vm, &id); Ok(Undef) });

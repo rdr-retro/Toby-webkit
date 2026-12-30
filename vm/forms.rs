@@ -150,7 +150,7 @@ fn walk(node: &Node, form: Option<usize>, off: bool, form_ids: &HashMap<String, 
             _ => el.attr("value").unwrap_or("").into(),
         };
         let index = out.controls.len();
-        out.owner.insert(el, index);
+        out.owner.insert(&**el, index);
         if let Some(id) = el.attr("id") { ids.entry(id.to_owned()).or_insert(index); }
         out.controls.push(Control {
             form: match el.attr("form") { Some(id) => form_ids.get(id).copied(), None => form },
@@ -183,7 +183,7 @@ fn labels(node: &Node, ids: &HashMap<String, usize>, owner: &mut HashMap<*const 
     let Node::Element(el) = node else { return };
     if el.tag == "label" {
         let target = match el.attr("for") { Some(id) => ids.get(id).copied(), None => first(el, owner) };
-        if let Some(t) = target { owner.insert(el, t); }
+        if let Some(t) = target { owner.insert(&**el, t); }
     }
     for child in &el.children { labels(child, ids, owner) }
 }
@@ -268,7 +268,7 @@ mod tests {
     #[test]
     fn labels_lead_to_their_control() {
         let p = page("<label for=k>Uno</label><label>Dos <input type=checkbox></label><input id=k>");
-        let to = p.visuals.iter().filter_map(|v| match v { crate::web::Visual::Box { tag, control, .. } if tag == "label" => Some(*control), _ => None }).collect::<Vec<_>>();
+        let to = p.visuals.iter().filter_map(|v| match &**v { crate::web::Visual::Box { tag, control, .. } if tag == "label" => Some(*control), _ => None }).collect::<Vec<_>>();
         assert_eq!(to, [Some(1), Some(0)]);
     }
 }
