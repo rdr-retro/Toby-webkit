@@ -612,8 +612,11 @@ impl Vars {
 struct Rule {
     /// 0: el elemento; 1 y 2: lo que se pinta antes y después.
     side: u8,
-    /// Sombra donde vale; sin ella, en la página.
-    scope: Option<std::sync::Arc<str>>,
+    /// Para quién es: un elemento de su sitio, quien tiene la sombra (`:host`) o
+    /// lo que se reparte en ella (`::slotted`).
+    aim: u8,
+    /// Número único.
+    id: u64,
     selector: Vec<String>,
     code: css_selectors::Code,
     declarations: std::sync::Arc<Vec<(String, String, bool)>>,
@@ -805,7 +808,7 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &css_selectors::Sheet
     key.word(parent.mark);
     key.word(density.to_bits() as u64);
     key.text(&el.tag);
-    for r in &matching { key.word(*r as *const Rule as u64) }
+    for r in &matching { key.word(r.id) }
     key.word(1);
     let own = |key: &mut Twin, e: &Element| for (k, v) in &e.attrs { if !matches!(k.as_str(), "class" | "id" | "href" | "src" | "alt" | "title" | "name" | "value" | "for" | "role" | "tabindex" | "placeholder" | "d" | "transform") && !k.starts_with("data-") && !k.starts_with("aria-") && !k.starts_with('\0') { key.text(k); key.text(v) } };
     own(&mut key, el);
@@ -1491,6 +1494,7 @@ fn render_node<'a>(node: &'a Node, path: &mut Vec<&'a Element>, builder: &mut Bu
     let mut place = Twin::new();
     place.word(builder.chain);
     if rules.ordered { place.word(builder.order.0); place.word(builder.order.1) }
+    place.word(rules.stamp(el));
     let here = place.done().0;
     let name = std::sync::Arc::as_ptr(el);
     let key = (parent.mark, here, path.len() - builder.boxless);
@@ -1830,7 +1834,8 @@ fn collect_css(
                     if let Some(href) = el.attr("href") {
                         let url = resolve_url(base, href);
                         let from = out.len();
-                        fetch_css(&url, out, seen, depth);
+                        // Cada sombra trae las suyas, aunque la página ya las tenga.
+                        if el.attr(SCOPE).is_some() { fetch_css(&url, out, &mut Vec::new(), depth) } else { fetch_css(&url, out, seen, depth) }
                         if let Some(s) = el.attr(SCOPE) { for c in &mut out[from..] { c.scope = s.to_owned() } }
                     }
                 }
@@ -3998,6 +4003,23 @@ fn font_faces(css: &str, base: &str) -> Vec<FontFace> {
     out
 }
 
+thread_local! { static PARTS: std::cell::RefCell<HashMap<u64, std::sync::Arc<css_selectors::Part>>> = Default::default(); }
+/// Las reglas de unas hojas. Con el mismo texto, las mismas que antes.
+fn part_of(list: &[&CssSource], viewport: (f32, f32)) -> std::sync::Arc<css_selectors::Part> {
+    use std::hash::{Hash, Hasher};
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    (viewport.0.to_bits(), viewport.1.to_bits()).hash(&mut key);
+    for source in list { (&source.text, &source.base).hash(&mut key) }
+    let key = key.finish();
+    if let Some(p) = PARTS.with_borrow(|p| p.get(&key).cloned()) { return p }
+    let mut rules = Vec::new();
+    for source in list { rules.extend(css_selectors::stylesheet(&rewrite_css_urls(&strip_css_imports(&source.text), &source.base), viewport)) }
+    // A igual prioridad manda la última escrita.
+    rules.sort_by_key(|r| r.specificity);
+    let part = std::sync::Arc::new(css_selectors::Part::new(rules));
+    PARTS.with_borrow_mut(|p| { if p.len() > 60 { p.retain(|_, x| std::sync::Arc::strong_count(x) > 1) } p.insert(key, part.clone()); });
+    part
+}
 /// Hojas de estilo de un documento, listas para usar. Si son las mismas de la
 /// última vez, no se vuelven a leer.
 fn sheet_of(root: &Node, base: &str, enabled: bool, viewport: (f32, f32)) -> (u64, css_selectors::Sheet, Vec<FontFace>) {
@@ -4020,17 +4042,19 @@ fn sheet_of(root: &Node, base: &str, enabled: bool, viewport: (f32, f32)) -> (u6
         }
         f.iter().find(|x| x.0 == key).map(|x| x.1.clone()).unwrap_or_default()
     });
-    let ready = STYLE_SHEET.with_borrow_mut(|s| s.take()).filter(|s| s.0 == key).map(|s| s.1);
-    let rules = ready.unwrap_or_else(|| {
-        let mut rules = Vec::new();
-        for source in &sources {
-            let scope: Option<std::sync::Arc<str>> = (!source.scope.is_empty()).then(|| source.scope.as_str().into());
-            rules.extend(css_selectors::stylesheet(&rewrite_css_urls(&strip_css_imports(&source.text), &source.base), viewport).into_iter().map(|mut r| { r.scope = scope.clone(); r }));
+    let old = STYLE_SHEET.with_borrow_mut(|s| s.take());
+    let rules = match old {
+        Some((k, s)) if k == key => s,
+        old => {
+            let mut groups: Vec<(&str, Vec<&CssSource>)> = vec![("", vec![])];
+            let mut at: HashMap<&str, usize> = HashMap::from([("", 0)]);
+            for source in &sources { let i = *at.entry(&source.scope).or_insert_with(|| { groups.push((&source.scope, vec![])); groups.len() - 1 }); groups[i].1.push(source) }
+            let mut parts = groups.into_iter().map(|(name, list)| (name, part_of(&list, viewport)));
+            let page = parts.next().expect("la página").1;
+            let scopes = parts.map(|(n, p)| (n.to_owned(), p)).collect();
+            css_selectors::Sheet::new(page, scopes, old.map(|o| o.1))
         }
-        // A igual prioridad manda la última escrita.
-        rules.sort_by_key(|r| r.specificity);
-        css_selectors::Sheet::new(rules)
-    });
+    };
     (key, rules, faces)
 }
 

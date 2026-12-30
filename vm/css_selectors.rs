@@ -306,75 +306,105 @@ fn test(path: &[&Element], parts: &[(Vec<Bit>, u8)], budget: &mut usize) -> bool
     }
 }
 
-/// Reglas a mano por lo que exige su última parte: para cada elemento solo se
-/// prueban las que podrían ser suyas.
-pub(super) struct Sheet { rules: Vec<Rule>, by: std::collections::HashMap<(char, String), Vec<u32>>, any: Vec<u32>, /** Lo que se pinta antes y después de cada elemento. */ sides: Vec<Sheet>, /** Estilos ya calculados: por el de su padre y lo que le toca. */ pub(super) memo: std::cell::RefCell<std::collections::HashMap<(u64, u64), std::sync::Arc<super::Style>>>, /** A algún selector le importa quién va al lado. */ pub(super) ordered: bool, pub(super) pieces: std::cell::RefCell<std::collections::HashMap<*const Element, super::Piece>> }
-
-impl Sheet {
+/// Reglas de un sitio (la página o una sombra), a mano por lo que exige su
+/// última parte: para cada elemento solo se prueban las que podrían ser suyas.
+/// Dos sombras con el mismo texto comparten las mismas.
+pub(super) struct Part {
+    rules: Vec<Rule>,
+    by: std::collections::HashMap<(char, String), Vec<u32>>,
+    any: Vec<u32>,
+    /// Lo que se pinta antes y después de cada elemento.
+    sides: Vec<Part>,
+    /// A algún selector le importa quién va al lado.
+    ordered: bool,
+    /// Número único: la dirección de una hoja que se va la puede tener otra.
+    id: u64,
+}
+fn number() -> u64 { static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1); NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+impl Part {
     /// `rules`, ya en orden de prioridad.
-    pub(super) fn new(rules: Vec<Rule>) -> Sheet {
+    pub(super) fn new(rules: Vec<Rule>) -> Part {
         let ordered = rules.iter().any(|r| r.code.ordered());
         let (own, rest): (Vec<Rule>, Vec<Rule>) = rules.into_iter().partition(|r| r.side == 0);
-        let mut sheet = Sheet::indexed(own);
-        sheet.ordered = ordered;
         let (before, after): (Vec<Rule>, Vec<Rule>) = rest.into_iter().partition(|r| r.side == 1);
-        sheet.sides = vec![Sheet::indexed(before), Sheet::indexed(after)];
-        sheet
+        Part { sides: vec![Part::indexed(before), Part::indexed(after)], ordered, ..Part::indexed(own) }
     }
-    /// 1: `::before`, 2: `::after`.
-    pub(super) fn beside(&self, path: &[&Element], side: usize) -> Vec<&Rule> { self.sides.get(side - 1).map(|s| s.matching(path)).unwrap_or_default() }
-    fn indexed(rules: Vec<Rule>) -> Sheet {
-        let mut sheet = Sheet { rules: Vec::new(), by: Default::default(), any: Vec::new(), sides: Vec::new(), memo: Default::default(), ordered: false, pieces: Default::default() };
+    fn indexed(mut rules: Vec<Rule>) -> Part {
+        for r in &mut rules { r.id = number() }
+        let mut part = Part { rules: Vec::new(), by: Default::default(), any: Vec::new(), sides: Vec::new(), ordered: false, id: number() };
         for (i, rule) in rules.iter().enumerate() {
             match rule.selector.last().and_then(|part| key(part)) {
-                Some(k) => sheet.by.entry(k).or_default().push(i as u32),
-                None => sheet.any.push(i as u32),
+                Some(k) => part.by.entry(k).or_default().push(i as u32),
+                None => part.any.push(i as u32),
             }
         }
-        sheet.rules = rules;
-        sheet
+        part.rules = rules;
+        part
     }
-
-    pub(super) fn matching(&self, path: &[&Element]) -> Vec<&Rule> {
-        let Some(el) = path.last() else { return Vec::new() };
-        let mut found = self.any.clone();
-        let mut add = |kind: char, name: &str| if let Some(list) = self.by.get(&(kind, name.to_owned())) { found.extend(list) };
-        add('t', &el.tag);
-        if let Some(id) = el.attr("id") { add('#', id) }
-        for class in el.attr("class").unwrap_or("").split_whitespace() { add('.', class) }
+    /// Las que valen. `aim`: 0, para un elemento suyo; 1, para quien tiene la
+    /// sombra; 2, para lo que se reparte en ella.
+    fn find<'a>(&'a self, side: usize, path: &[&Element], aim: u8, out: &mut Vec<&'a Rule>) {
+        let part = if side == 0 { self } else { &self.sides[side - 1] };
+        if part.rules.is_empty() { return }
+        let Some(el) = path.last() else { return };
+        let mut found = part.any.clone();
+        let mut add = |kind: char, name: &str| if let Some(list) = part.by.get(&(kind, name.to_owned())) { found.extend(list) };
+        if aim == 0 {
+            add('t', &el.tag);
+            if let Some(id) = el.attr("id") { add('#', id) }
+            for class in el.attr("class").unwrap_or("").split_whitespace() { add('.', class) }
+        }
         found.sort_unstable();
         found.dedup();
-        let rules = found.into_iter().map(|i| &self.rules[i as usize]);
-        // Lo interno va siempre al final de los atributos.
-        if !path.iter().any(|e| e.attrs.last().is_some_and(|a| a.0.starts_with('\0')) && e.attr(super::SCOPE_HOST).is_some()) { return rules.filter(|r| r.scope.is_none() && test(path, &r.code.0, &mut 2048)).collect(); }
-        // El camino de cada ámbito: solo lo suyo y, en una sombra, su dueño.
-        let mut ways: Vec<(Option<&str>, Vec<&Element>)> = Vec::new();
-        let mut rules: Vec<&Rule> = rules.filter(|r| {
-            let scope = r.scope.as_deref();
-            let k = ways.iter().position(|w| w.0 == scope).unwrap_or_else(|| {
-                let last = path.len() - 1;
-                ways.push((scope, path.iter().enumerate().filter(|(i, e)| *i == last || e.attr(super::SCOPE) == scope || scope.is_some() && e.attr(super::SCOPE_HOST) == scope).map(|(_, e)| *e).collect()));
-                ways.len() - 1
-            });
-            in_scope(path, r) && test(&ways[k].1, &r.code.0, &mut 2048)
-        }).collect();
-        // Lo que dice quien usa el elemento manda sobre lo que dice su sombra.
-        let own = el.attr(super::SCOPE);
-        rules.sort_by_key(|r| r.scope.as_deref() == own);
-        rules
+        out.extend(found.into_iter().map(|i| &part.rules[i as usize]).filter(|r| r.aim == aim && test(path, &r.code.0, &mut 2048)));
     }
 }
 
-/// Las reglas de una sombra son para lo de dentro y, con `:host`, para quien la
-/// tiene; las de la página no entran en ninguna.
-fn in_scope(path: &[&Element], r: &Rule) -> bool {
-    let Some(el) = path.last() else { return false };
-    let own = el.attr(super::SCOPE);
-    let Some(s) = r.scope.as_deref() else { return own.is_none() };
-    let last = r.selector.last().map_or("", String::as_str);
-    if last.starts_with(":host") { el.attr(super::SCOPE_HOST) == Some(s) }
-    else if last.starts_with(":slotted") { path.iter().rev().nth(1).is_some_and(|p| p.tag == "slot" && p.attr(super::SCOPE) == Some(s)) }
-    else { own == Some(s) }
+/// Las hojas de un documento, y lo ya calculado con ellas.
+pub(super) struct Sheet {
+    page: std::sync::Arc<Part>,
+    scopes: std::collections::HashMap<String, std::sync::Arc<Part>>,
+    /// Estilos ya calculados: por el de su padre y lo que le toca.
+    pub(super) memo: std::cell::RefCell<std::collections::HashMap<(u64, u64), std::sync::Arc<super::Style>>>,
+    pub(super) ordered: bool,
+    pub(super) pieces: std::cell::RefCell<std::collections::HashMap<*const Element, super::Piece>>,
+}
+impl Sheet {
+    /// `old`: la de antes. Si la página no ha cambiado de reglas, lo que sabía
+    /// sigue valiendo; lo de cada sombra depende de las suyas (ver `stamp`).
+    pub(super) fn new(page: std::sync::Arc<Part>, scopes: std::collections::HashMap<String, std::sync::Arc<Part>>, old: Option<Sheet>) -> Sheet {
+        let ordered = page.ordered || scopes.values().any(|p| p.ordered);
+        match old.filter(|o| std::sync::Arc::ptr_eq(&o.page, &page) && o.ordered == ordered) {
+            Some(o) => Sheet { page, scopes, ordered, ..o },
+            None => Sheet { page, scopes, ordered, memo: Default::default(), pieces: Default::default() },
+        }
+    }
+    /// Las reglas de las sombras que tocan a un elemento, como un número.
+    pub(super) fn stamp(&self, el: &Element) -> u64 {
+        if self.scopes.is_empty() { return 0 }
+        let of = |k: &str| el.attr(k).and_then(|s| self.scopes.get(s)).map_or(0, |p| p.id);
+        of(super::SCOPE).wrapping_mul(31).wrapping_add(of(super::SCOPE_HOST))
+    }
+    pub(super) fn matching(&self, path: &[&Element]) -> Vec<&Rule> { self.all(path, 0) }
+    /// 1: `::before`, 2: `::after`.
+    pub(super) fn beside(&self, path: &[&Element], side: usize) -> Vec<&Rule> { self.all(path, side) }
+    fn all(&self, path: &[&Element], side: usize) -> Vec<&Rule> {
+        let mut out = Vec::new();
+        let Some(el) = path.last() else { return out };
+        // Lo interno va siempre al final de los atributos.
+        if !path.iter().any(|e| e.attrs.last().is_some_and(|a| a.0.starts_with('\0')) && e.attr(super::SCOPE_HOST).is_some()) { self.page.find(side, path, 0, &mut out); return out }
+        // El camino de cada ámbito: solo lo suyo y, en una sombra, su dueño.
+        let last = path.len() - 1;
+        let way = |scope: Option<&str>| -> Vec<&Element> { path.iter().enumerate().filter(|(i, e)| *i == last || e.attr(super::SCOPE) == scope || scope.is_some() && e.attr(super::SCOPE_HOST) == scope).map(|(_, e)| *e).collect() };
+        // Lo que dice quien usa el elemento manda sobre lo que dice su sombra.
+        if let Some((s, p)) = el.attr(super::SCOPE_HOST).and_then(|s| self.scopes.get_key_value(s)) { p.find(side, &way(Some(s)), 1, &mut out) }
+        if let Some((s, p)) = path[..last].last().filter(|p| p.tag == "slot").and_then(|p| p.attr(super::SCOPE)).and_then(|s| self.scopes.get_key_value(s)) { p.find(side, &way(Some(s)), 2, &mut out) }
+        match el.attr(super::SCOPE) {
+            None => self.page.find(side, &way(None), 0, &mut out),
+            Some(s) => if let Some(p) = self.scopes.get(s) { p.find(side, &way(Some(s)), 0, &mut out) },
+        }
+        out
+    }
 }
 
 fn key(part: &str) -> Option<(char, String)> {
@@ -579,10 +609,11 @@ fn rules(mut rest: &str, vp: Viewport, depth: u8, out: &mut Vec<Rule>, budget: &
             }
             *budget -= cost;
             out.push(Rule {
+                aim: { let l = selector.last().map_or("", String::as_str); if l.starts_with(":host") { 1 } else if l.starts_with(":slotted") { 2 } else { 0 } },
+                id: 0,
                 selector,
                 code,
                 side,
-                scope: None,
                 declarations: declarations.clone(),
                 specificity,
             });
@@ -667,7 +698,7 @@ mod tests {
         let at = |i: usize| match &parent.children[i] { Node::Element(e) => &**e, _ => unreachable!() };
         let hit = |i: usize, s: &str| matches(&[&parent, at(i)], &tokens(s).unwrap());
         assert!(hit(2, "h2 + p") && !hit(3, "h2 + p") && hit(3, "h2 ~ p") && hit(3, "div > .uno + .dos") && !hit(0, "p ~ h2"));
-        let sheet = Sheet::new(stylesheet("p{a:1} .dos{b:2} .uno.dos{c:3} .md\\:x{d:4} *{e:5} h2~p:not(.uno){f:6}", (100., 100.)));
+        let sheet = Sheet::new(Part::new(stylesheet("p{a:1} .dos{b:2} .uno.dos{c:3} .md\\:x{d:4} *{e:5} h2~p:not(.uno){f:6}", (100., 100.))).into(), Default::default(), None);
         let mut got: Vec<String> = sheet.matching(&[&parent, at(3)]).iter().map(|r| r.declarations[0].0.clone()).collect();
         got.sort();
         assert_eq!(got, ["a", "b", "d", "e", "f"]);
