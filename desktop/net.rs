@@ -291,6 +291,12 @@ pub struct NetReply {
     pub body: Vec<u8>,
 }
 
+/// Con qué nombre se presenta el navegador. Lo que dicen las peticiones y lo que
+/// leen los scripts tiene que ser lo mismo.
+static NARROW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn agent(_: (f32, f32)) -> &'static str { agent_now() }
+fn agent_now() -> &'static str { web::user_agent((if NARROW.load(std::sync::atomic::Ordering::Relaxed) { 400.0 } else { 1000.0 }, 0.0)) }
+
 /// Fichero de cookies de esta sesión. Se cambia de uno en uno.
 static JAR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
@@ -330,7 +336,7 @@ pub fn exchange(ask: &NetAsk) -> Result<NetReply, String> {
     let (heads, sent, mine) = (own("cabeceras"), own("cuerpo"), own("cookies"));
     let before = jar.as_ref().map(|p| fs::read_to_string(p).unwrap_or_default());
     let mut cmd = Command::new("curl");
-    cmd.args(["-q", "-gsS", "-L", "--max-redirs", "8", "--proto", "=https,http", "--proto-redir", if ask.url.starts_with("https:") { "=https" } else { "=https,http" }, "--max-time", "25", "--max-filesize", "8000000", "-A", web::UA_DESKTOP, "-H", "Accept-Language: es-ES,es;q=0.9", "-H", "@-", "-D"]).arg(&heads);
+    cmd.args(["-q", "-gsS", "-L", "--max-redirs", "8", "--proto", "=https,http", "--proto-redir", if ask.url.starts_with("https:") { "=https" } else { "=https,http" }, "--max-time", "25", "--max-filesize", "8000000", "-A", agent_now(), "-H", "Accept-Language: es-ES,es;q=0.9", "-H", "@-", "-D"]).arg(&heads);
     if let Some(text) = &before {
         fs::write(&mine, text).map_err(|e| e.to_string())?;
         cmd.arg("-b").arg(&mine).arg("-c").arg(&mine);
@@ -427,7 +433,7 @@ pub fn http_request(
         "--max-filesize",
         "8000000",
         "-A",
-        web::UA_DESKTOP,
+        agent_now(),
         "-H",
         "Accept-Language: es-ES,es;q=0.9",
         "-w",
@@ -526,6 +532,7 @@ pub fn load_with(
     mut early_stage: impl FnMut(&web::Page, &str),
 ) -> Result<Loaded, String> {
     use_jar(jar);
+    NARROW.store(viewport.0 <= 600.0, std::sync::atomic::Ordering::Relaxed);
     let render = |html: &str, url: &str| match live {
         true => web::open_live(html.to_owned(), url.to_owned(), viewport).ok_or("la página no se ha podido abrir".to_owned()),
         false => Ok((web::render_viewport(html, url, 1.0, true, viewport), None)),
@@ -623,7 +630,7 @@ pub fn transfer(
         "--max-filesize",
         if image { "2000000" } else { "8000000" },
         "-A",
-        web::UA_DESKTOP,
+        agent_now(),
         "-H",
         "Accept-Language: es-ES,es;q=0.9",
     ]);

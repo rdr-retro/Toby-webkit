@@ -2627,6 +2627,20 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_field_filled_by_a_frame_is_sent() {
+        let inner = "<button id=ok onclick='parent.postMessage(`vale-123`,`*`)'>ok</button>";
+        let (mut b, rx) = alive(&format!("<!doctype html><body><form action='/ver?k=1' method=POST><input name=n value=Jane><div style='width:300px;height:80px'><div><iframe width=300 height=70 srcdoc=\"{inner}\"></iframe></div><textarea id=resp name=respuesta style='display:none'></textarea></div><input type=submit id=va value=Enviar></form><p id=o>-</p><script>onmessage=function(e){{document.getElementById('resp').value=e.data;document.getElementById('o').textContent='listo'}}</script>"));
+        until(&mut b, "marco", |b| b.view.as_ref().unwrap().tree.elems.iter().any(|e| e.id == "ok"));
+        press(&mut b, "ok");
+        until(&mut b, "respuesta puesta", |b| says(b, "listo"));
+        press(&mut b, "va");
+        let start = Instant::now();
+        let (_, ask, _) = loop { b.handle_open(None); if let Ok(r) = rx.try_recv() { break r } assert!(start.elapsed() < Duration::from_secs(5), "no se envía"); std::thread::sleep(Duration::from_millis(5)); };
+        assert_eq!(ask.url, "https://e.org/ver?k=1");
+        assert_eq!(String::from_utf8(ask.body.unwrap().1).unwrap(), "n=Jane&respuesta=vale-123");
+    }
+
+    #[test]
     fn the_mouse_is_told_as_it_happens_also_inside_frames() {
         let inner = "<body style=margin:0><div id=d style=height:80px;width:200px>dentro</div><p id=n>-</p><script>var l=[],t=0,d=document.getElementById(`d`);[`mouseover`,`mousemove`,`mousedown`,`mouseup`,`click`,`mouseout`].forEach(function(k){d.addEventListener(k,function(e){l.push(k.slice(5)||k,e.clientX,e.screenX-e.clientX,e.movementX,e.buttons,e.isTrusted);if(k==`mousedown`)t=e.timeStamp;if(k==`mouseup`)l.push(e.timeStamp-t>90);document.getElementById(`n`).textContent=l.join(` `)})})</script>";
         let (mut b, _rx) = alive(&format!("<!doctype html><body style='margin:0'><p id=f>fuera</p><iframe id=m style='margin-left:300px' width=400 height=300 srcdoc=\"{inner}\"></iframe><p id=o>-</p><script>document.getElementById('m').onmouseover=function(){{document.getElementById('o').textContent='sobre el marco'}}</script>"));

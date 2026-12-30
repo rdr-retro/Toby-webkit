@@ -202,6 +202,25 @@ impl Dom {
         let _ = around;
         list.iter().map(|t| self.load(t, doc, svg, true)).collect()
     }
+    /// Un elemento con sus antepasados, cada uno con sus hijos sin nada dentro:
+    /// lo justo para saber qué reglas le tocan. Y el camino desde arriba.
+    pub fn around(&self, i: N) -> Option<(Element, Vec<usize>)> {
+        let bare = |i: N| { let n = self.n(i); Element { handle: Some(handle(i)), tag: n.name.to_string(), attrs: n.attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), children: vec![] } };
+        let kids = |i: N| self.n(i).kids.iter().filter_map(|k| match self.n(*k).kind { ELEMENT => Some(Tree::Element(bare(*k))), TEXT => Some(Tree::Text(self.n(*k).text.text())), _ => None }).collect::<Vec<_>>();
+        let mut el = bare(i);
+        el.children = kids(i);
+        let (mut at, mut way) = (i, vec![]);
+        while let Some(up) = self.n(at).up.filter(|u| self.n(*u).kind == ELEMENT) {
+            let mut p = bare(up);
+            p.children = kids(up);
+            let k = self.n(up).kids.iter().filter(|k| matches!(self.n(**k).kind, ELEMENT | TEXT)).position(|k| *k == at)?;
+            p.children[k] = Tree::Element(el);
+            way.push(k);
+            (el, at) = (p, up);
+        }
+        way.reverse();
+        Some((el, way))
+    }
     /// Copia para dibujar. El nombre interno de cada elemento es su número.
     pub fn export(&self, i: N) -> Option<Tree> {
         let n = self.n(i);

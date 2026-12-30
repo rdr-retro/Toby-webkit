@@ -135,6 +135,8 @@ pub struct Page {
     /// Documento donde está el ratón.
     under: u16,
     pub modules: HashMap<u16, loader::Known>,
+    /// Estilos ya calculados, mientras la página no cambie.
+    looks: (u64, HashMap<(N, usize), Option<Rc<crate::web::Look>>>),
     /// Scripts con `async = false`: se ejecutan en el orden en que se ponen,
     /// lleguen cuando lleguen. Con su texto, cuando ya está.
     ordered: HashSet<N>,
@@ -187,7 +189,7 @@ fn host(vm: &mut Vm, h: Id) {
     on!("quirks", 0, |vm, _| Ok(Bool(world(vm).quirks)));
     on!("referrer", 0, |_, _| Ok(js("")));
     on!("current", 0, |vm, _| { let n = world(vm).current; Ok(n.map_or(Null, |n| wrap(vm, n))) });
-    on!("agent", 0, |vm, _| { let v = page(vm).view; Ok(js(crate::web::user_agent(v))) });
+    on!("agent", 0, |vm, _| { let v = page(vm).view; Ok(js(crate::android::agent(v))) });
     on!("cores", 0, |_, _| Ok(Num(std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) as f64)));
     on!("view", 0, |vm, _| { let v = room(vm); Ok(vm.array(vec![Num(v.0 as f64), Num(v.1 as f64)])) });
     on!("screen", 0, |vm, _| { let v = page(vm).view; Ok(vm.array(vec![Num(v.0 as f64), Num(v.1 as f64)])) });
@@ -255,7 +257,27 @@ fn host(vm: &mut Vm, h: Id) {
     on!("unlaid", 0, |vm, _| { let p = page(vm); Ok(Bool(p.live && p.rects.is_empty())) });
     on!("rect", 1, |vm, c| { let n = need(vm, c, 0)?; let r = page(vm).rects.get(&n).copied().unwrap_or([0.0; 4]); let (x, y) = corner(vm); Ok(vm.array(vec![Num(r[0] as f64 - x), Num(r[1] as f64 - y), Num(r[2] as f64), Num(r[3] as f64)])) });
     on!("fromPoint", 2, |vm, c| { let (ox, oy) = corner(vm); let (x, y) = ((vm.to_num(&c.a(vm, 0))? + ox) as f32, (vm.to_num(&c.a(vm, 1))? + oy) as f32); let me = world(vm).doc; let hit: Vec<N> = page(vm).rects.iter().filter(|(_, r)| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]).map(|(n, _)| *n).collect(); let d = dom(vm); let top = hit.into_iter().filter(|n| d.connected(*n) && d.n(*n).doc == me).max_by_key(|n| { let mut k = 0; let mut a = Some(*n); while let Some(x) = a { k += 1; a = d.n(x).up } k }); Ok(top.map_or(Null, |n| wrap(vm, n))) });
-    on!("computed", 2, |_, _| Ok(Null));
+    on!("computed", 3, |vm, c| {
+        let n = need(vm, c, 0)?;
+        let (k, side) = (vm.text(&c.a(vm, 1))?, vm.to_num(&c.a(vm, 2))? as usize);
+        let ver = dom(vm).version;
+        let p = page(vm);
+        if p.looks.0 != ver { p.looks = (ver, HashMap::new()) }
+        if !p.looks.1.contains_key(&(n, side)) {
+            let doc = dom(vm).n(n).doc;
+            let look = if dom(vm).connected(n) {
+                let r = doc_realm(vm, doc);
+                let size = with(vm, r, room);
+                let w = &page(vm).worlds[r as usize];
+                let (host, base, quirks) = (w.host.map(dom::handle), w.url.clone(), w.quirks);
+                let around = dom(vm).around(n);
+                around.and_then(|(top, way)| crate::web::look(&crate::web::Ask { host: host.as_deref(), base: &base, viewport: size, quirks }, &top, &way, side, || dom(vm).export(doc)))
+            } else { None };
+            page(vm).looks.1.insert((n, side), look.map(Rc::new));
+        }
+        let look = page(vm).looks.1.get(&(n, side)).cloned().flatten();
+        Ok(look.and_then(|l| l.value(&k)).map_or(Null, |v| js(&v)))
+    });
     on!("shadow", 2, |vm, c| { let (e, r) = (need(vm, c, 0)?, need(vm, c, 1)?); let d = dom(vm); d.m(e).inner = Some(r); d.version += 1; Ok(Undef) });
     on!("css", 2, |vm, c| { let e = need(vm, c, 0)?; let s = vm.to_str(&c.a(vm, 1))?; let d = dom(vm); d.clear(e); let doc = d.n(e).doc; let t = d.text_node(s, doc); d.insert(e, t, None); Ok(Undef) });
     on!("write", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; write(vm, &s)?; Ok(Undef) });
@@ -1394,6 +1416,12 @@ mod tests {
         let page = crate::web::render_with_scripts(&format!("<!doctype html><title>x</title><body><div id=zona></div><script>{code}\ndocument.title=total+'/'+malas</script>"), "https://e.org/dir/p?q=1#h", 1., true);
         let bad: Vec<&String> = page.script_log.iter().filter(|l| !l.ends_with("completed") && !l.contains("todo bien")).collect();
         assert!(bad.is_empty() && page.title.ends_with("/0") && page.script_log.iter().any(|l| l.contains("todo bien")), "{} {bad:#?}", page.title);
+    }
+    #[test]
+    fn styles_are_the_ones_the_sheets_say() {
+        let html = "<!doctype html><title>x</title><style>:root{--m:7px}.a{color:#ff0000;margin:1px 2px;padding:var(--m);--n:5;transition-duration:.3s;font-size:20px}.a>b+b{display:flex;position:fixed;z-index:3;opacity:.5}@media(max-width:10px){.a{color:blue}}.a::before{content:'hola';color:#00ff00}.oculto{display:none}</style><body><div class=a id=d><b>1</b><b id=e>2</b></div><script>var d=document.getElementById('d'),s=getComputedStyle(d),e=getComputedStyle(document.getElementById('e')),r=[s.color,s.marginLeft,s.margin,s.paddingTop,s.getPropertyValue('--n'),s.transitionDuration,s.display,e.display,e.position,e.zIndex,e.opacity,e.fontSize,e.color,getComputedStyle(d,'::before').content,getComputedStyle(d,':before').color,getComputedStyle(document.head).display];d.className='oculto';r.push(s.display,s.color);document.title=r.join('|')</script>";
+        let page = crate::web::render_with_scripts(html, "https://e.org/a", 1., true);
+        assert_eq!(page.title, "rgb(255, 0, 0)|2px|1px 2px|7px|5|.3s|block|flex|fixed|3|0.5|20px|rgb(255, 0, 0)|'hola'|rgb(0, 255, 0)|none|none|rgb(0, 0, 0)", "{:#?}", page.script_log);
     }
     #[test]
     fn the_language_does_what_the_standard_says() { check(include_str!("pruebas/lenguaje.js")) }

@@ -3828,11 +3828,10 @@ fn font_faces(css: &str, base: &str) -> Vec<FontFace> {
     out
 }
 
-/// De los elementos, con sus estilos, a lo que hay que dibujar.
-#[allow(clippy::too_many_arguments)]
-fn draw_tree(root: &mut Node, title: String, scripts: (usize, usize), quirks: bool, enabled: bool, base: &str, density: f32, viewport: (f32, f32)) -> Page {
+/// Hojas de estilo de un documento, listas para usar. Si son las mismas de la
+/// última vez, no se vuelven a leer.
+fn sheet_of(root: &Node, base: &str, enabled: bool, viewport: (f32, f32)) -> (u64, css_selectors::Sheet, Vec<FontFace>) {
     use std::hash::{Hash, Hasher};
-    inject_metadata_fallback(root, viewport);
     let mut sources = Vec::new();
     let mut seen = Vec::new();
     STYLE_VIEW.set(viewport);
@@ -3861,6 +3860,127 @@ fn draw_tree(root: &mut Node, title: String, scripts: (usize, usize), quirks: bo
         rules.sort_by_key(|r| r.specificity);
         css_selectors::Sheet::new(rules)
     });
+    (key, rules, faces)
+}
+
+/// Un documento para `getComputedStyle`: cuál es, su dirección y su medida.
+pub(crate) struct Ask<'a> { pub host: Option<&'a str>, pub base: &'a str, pub viewport: (f32, f32), pub quirks: bool }
+
+/// Presta la hoja del documento. La que dejó el último dibujo vale; si aún no
+/// hay ninguna, se lee ahora.
+fn lend_sheet<T>(ask: &Ask, whole: impl FnOnce() -> Option<Node>, f: impl FnOnce(&css_selectors::Sheet) -> T) -> Option<T> {
+    let kept = match ask.host { None => STYLE_SHEET.with_borrow_mut(|s| s.take()), Some(h) => FRAME_SHEETS.with_borrow_mut(|s| s.remove(h)) };
+    let (key, sheet) = match kept { Some(k) => k, None => {
+        let main = STYLE_SHEET.take();
+        STYLE_KEEP.set(true);
+        let (key, sheet, _) = sheet_of(&whole()?, ask.base, true, ask.viewport);
+        STYLE_SHEET.set(main);
+        (key, sheet)
+    } };
+    let out = f(&sheet);
+    match ask.host { None => STYLE_SHEET.set(Some((key, sheet))), Some(h) => { FRAME_SHEETS.with_borrow_mut(|s| s.insert(h.to_owned(), (key, sheet))); } }
+    Some(out)
+}
+
+/// Estilo de un elemento y lo que dicen sus reglas de las propiedades que aquí
+/// no se usan. `top` lleva a sus antepasados con sus hermanos; `way`, el camino.
+pub(crate) struct Look { style: Style, said: HashMap<String, String> }
+pub(crate) fn look(ask: &Ask, top: &Element, way: &[usize], side: usize, whole: impl FnOnce() -> Option<Node>) -> Option<Look> {
+    let mut path = vec![top];
+    for i in way { let Node::Element(e) = path.last()?.children.get(*i)? else { return None }; path.push(e) }
+    lend_sheet(ask, whole, |rules| {
+        let mut style = Style { viewport: ask.viewport, quirks: ask.quirks, ..Style::default() };
+        for n in 1..=path.len() { style = compute_style(&path[..n], &style, rules, 1.) }
+        let el = path[path.len() - 1];
+        let (found, inline) = if side == 0 { (rules.matching(&path), parse_decls(el.attr("style").unwrap_or(""))) } else { (rules.beside(&path, side), vec![]) };
+        if side != 0 {
+            let own = style;
+            style = inherit(&own);
+            take_vars(&mut style, found.iter().flat_map(|r| r.declarations.iter()));
+            for first in [false, true] { for r in &found { apply_decls(&mut style, &r.declarations, 1., &own, first) } }
+        }
+        let mut said = HashMap::new();
+        for first in [false, true] {
+            for (k, v, i) in found.iter().flat_map(|r| r.declarations.iter()).chain(&inline) {
+                if *i == first && !k.starts_with("--") { let v = if v.contains("var(") { resolve_with(v, &|n| style.vars.get(n).map(String::as_str)) } else { v.clone() }; if !v.trim().is_empty() { said.insert(k.clone(), v.trim().to_owned()); } }
+            }
+        }
+        if side == 0 && el.attr("hidden").is_some() && !said.contains_key("display") { style.display_none = true }
+        Look { style, said }
+    })
+}
+
+impl Look {
+    /// Valor de una propiedad como lo da un navegador; nada si no se sabe.
+    pub fn value(&self, k: &str) -> Option<String> {
+        let (s, g) = (&self.style, &self.style.layout);
+        if let Some(n) = k.strip_prefix("--") { return s.vars.get(n).map(|v| v.trim().to_owned()) }
+        let num = |v: f32| { let v = (v * 1000.).round() / 1000.; format!("{v}") };
+        let px = |v: f32| format!("{}px", num(v));
+        let tone = |c: u32| { let (a, r, g, b) = (c >> 24, c >> 16 & 255, c >> 8 & 255, c & 255); if a == 255 { format!("rgb({r}, {g}, {b})") } else { format!("rgba({r}, {g}, {b}, {})", num(a as f32 / 255.)) } };
+        let side = |n: &str| ["top", "right", "bottom", "left"].iter().position(|x| *x == n);
+        let four = |v: [String; 4]| if v[1] == v[3] { if v[0] == v[2] { if v[0] == v[1] { v[0].clone() } else { format!("{} {}", v[0], v[1]) } } else { format!("{} {} {}", v[0], v[1], v[2]) } } else { v.join(" ") };
+        let edge = |i: usize| if s.border_style { s.border_widths[i].max(0.) } else { 0. };
+        let hold = |v: Option<f32>, p: Option<f32>, none: &str| v.map(px).or(p.map(|p| format!("{}%", num(p)))).unwrap_or(none.to_owned());
+        let margin = |i: usize| g.margin_pct[i].map_or(px(s.margin[i]), |p| format!("{}%", num(p)));
+        let pad = |i: usize| g.pad_pct[i].map_or(px(s.padding[i]), |p| format!("{}%", num(p)));
+        if let Some(i) = k.strip_prefix("margin-").and_then(side) { return Some(margin(i)) }
+        if let Some(i) = k.strip_prefix("padding-").and_then(side) { return Some(pad(i)) }
+        if let Some((n, what)) = k.strip_prefix("border-").and_then(|b| b.split_once('-')) { if let Some(i) = side(n) { match what { "width" => return Some(px(edge(i))), "color" => return Some(tone(s.border_color)), "style" => return Some(if edge(i) > 0. { "solid" } else { "none" }.into()), _ => {} } } }
+        if let Some(i) = side(k) { return Some(hold(g.inset[i], g.inset_pct[i], "auto")) }
+        Some(match k {
+            "display" => if s.display_none { "none" } else if g.contents { "contents" } else if g.list_item && s.display == Display::Block { "list-item" } else { match s.display { Display::Block => "block", Display::Inline if s.float != Float::None || matches!(g.position, 2 | 3) => "block", Display::Inline => "inline", Display::InlineBlock => "inline-block", Display::Flex => "flex", Display::InlineFlex => "inline-flex", Display::Grid => "grid", Display::Table => "table", Display::Row => "table-row", Display::Cell => "table-cell", Display::None => "none" } }.into(),
+            "position" => ["static", "relative", "absolute", "fixed", "sticky"].get(g.position as usize).copied().unwrap_or("static").into(),
+            "visibility" => if g.hidden { "hidden" } else { "visible" }.into(),
+            "opacity" => num(g.opacity),
+            "color" | "-webkit-text-fill-color" | "caret-color" => tone(s.color),
+            "background-color" => tone(s.background.unwrap_or(0)),
+            "background-image" => if g.bg_image.is_empty() { return self.said.get(k).cloned().or(Some("none".into())) } else { format!("url(\"{}\")", g.bg_image) },
+            "font-size" => px(s.size),
+            "font-weight" => self.said.get(k).filter(|v| v.parse::<u16>().is_ok()).cloned().unwrap_or(if s.bold { "700" } else { "400" }.into()),
+            "font-style" => if g.italic { "italic" } else { "normal" }.into(),
+            "font-family" => { let f = css_box::families(g.family); if f.is_empty() { if g.mono { "monospace".into() } else { "Roboto, sans-serif".into() } } else { self.said.get(k).cloned().unwrap_or_else(|| f.iter().map(|n| if n.contains(' ') { format!("\"{n}\"") } else { n.clone() }).collect::<Vec<_>>().join(", ")) } }
+            "line-height" => g.line.filter(|l| *l > 0.).map_or("normal".into(), px),
+            "text-align" => match s.align { Align::Left => "start", Align::Center => "center", Align::Right => "right", Align::Justify => "justify" }.into(),
+            "text-transform" => ["none", "uppercase", "lowercase", "capitalize"].get(g.text_transform as usize).copied().unwrap_or("none").into(),
+            "text-decoration-line" => match (s.underline, s.strike) { (false, false) => "none", (true, false) => "underline", (false, true) => "line-through", _ => "underline line-through" }.into(),
+            "white-space" => self.said.get(k).cloned().unwrap_or(if g.pre { "pre-wrap" } else if g.nowrap { "nowrap" } else { "normal" }.into()),
+            "z-index" => if g.z_set { g.z_index.to_string() } else { "auto".into() },
+            "float" => match s.float { Float::None => "none", Float::Left => "left", Float::Right => "right" }.into(),
+            "clear" => ["none", "left", "right", "both"].get(g.clear as usize).copied().unwrap_or("none").into(),
+            "box-sizing" => if g.border_box { "border-box" } else { "content-box" }.into(),
+            "pointer-events" => if g.untouchable { "none" } else { "auto" }.into(),
+            "cursor" => self.said.get(k).cloned().unwrap_or(if g.pointer { "pointer" } else { "auto" }.into()),
+            "flex-direction" => match (g.column, g.reverse) { (false, false) => "row", (true, false) => "column", (false, true) => "row-reverse", _ => "column-reverse" }.into(),
+            "flex-wrap" => if g.wrap { "wrap" } else { "nowrap" }.into(),
+            "flex-grow" => num(g.flex_grow),
+            "flex-shrink" => num(g.flex_shrink),
+            "order" => g.order.to_string(),
+            "margin" => four([0, 1, 2, 3].map(margin)),
+            "padding" => four([0, 1, 2, 3].map(pad)),
+            "border-width" => four([0, 1, 2, 3].map(|i| px(edge(i)))),
+            "border-color" => tone(s.border_color),
+            "border-radius" | "border-top-left-radius" | "border-top-right-radius" | "border-bottom-left-radius" | "border-bottom-right-radius" => self.said.get("border-radius").filter(|v| v.ends_with('%')).cloned().unwrap_or(px(g.radius)),
+            "min-width" => hold(g.min_set.then_some(g.min_width), g.min_pct, "0px"),
+            "min-height" => px(g.min_height),
+            "max-width" => hold(g.max_width, g.max_pct, "none"),
+            "max-height" => hold(g.max_height, None, "none"),
+            "column-gap" => px(g.gap),
+            "row-gap" => px(g.row_gap),
+            "transform" => if g.translate == (0., 0.) && g.translate_pct == (0., 0.) && g.rotate == 0. { return self.said.get(k).filter(|v| *v == "none" || v.starts_with("matrix")).cloned().or(Some("none".into())) } else { let (c, n) = (g.rotate.to_radians().cos(), g.rotate.to_radians().sin()); format!("matrix({}, {}, {}, {}, {}, {})", num(c), num(n), num(-n), num(c), num(g.translate.0), num(g.translate.1)) },
+            "overflow" | "overflow-x" | "overflow-y" => self.said.get(k).or(self.said.get("overflow")).cloned().unwrap_or("visible".into()),
+            // La medida la sabe quien coloca la página.
+            "width" | "height" => return None,
+            _ => return self.said.get(k).cloned(),
+        })
+    }
+}
+
+/// De los elementos, con sus estilos, a lo que hay que dibujar.
+#[allow(clippy::too_many_arguments)]
+fn draw_tree(root: &mut Node, title: String, scripts: (usize, usize), quirks: bool, enabled: bool, base: &str, density: f32, viewport: (f32, f32)) -> Page {
+    inject_metadata_fallback(root, viewport);
+    let (key, rules, faces) = sheet_of(root, base, enabled, viewport);
     let mut builder = Builder::new();
     builder.scripting = enabled;
     let found = forms::collect(root, base);

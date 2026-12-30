@@ -181,9 +181,11 @@ PROPS.forEach(function(p){
 tag(CSSStyleDeclaration);
 function styleOf(e){ return kept(e, 'style', function(){ var s = Object.create(CSSStyleDeclaration.prototype); hide(s, E_, e); return s; }); }
 var INLINE = /^(a|abbr|b|bdi|bdo|br|cite|code|data|dfn|em|font|i|img|input|kbd|label|mark|q|s|samp|select|small|span|strong|sub|sup|svg|textarea|time|u|var|button|canvas|iframe|video|audio|object|picture|output|slot)$/;
-function computed(e, k){
-  var v = H.computed(e, k);
-  if (v !== null) return v;
+// `side`: 1 para ::before y 2 para ::after.
+function computed(e, k, side){
+  var top = /^(head|script|style|title|meta|link|template|noscript|base)$/.test(e.localName);
+  if (!e.isConnected && !side) return '';
+  if (!(top && k === 'display')) { var v = H.computed(e, k, side || 0); if (v !== null) return v; }
   if (k === 'display') { for (var p = e; p; p = p.parentElement) if (p.hidden || H.style(p, 'display') === 'none') { if (p === e) return 'none'; break; } }
   v = H.style(e, k); if (v) return v;
   switch (k) {
@@ -195,7 +197,7 @@ function computed(e, k){
   }
   return /^(margin|padding|border-.*width|min-|outline-width|gap|row-gap|column-gap|scroll-)/.test(k) ? '0px' : '';
 }
-function getComputedStyle(e){ if (!H.isNode(e) || e.nodeType !== 1) throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'."); var s = Object.create(CSSStyleDeclaration.prototype); hide(s, E_, e); hide(s, COMP, function(k){ return computed(e, k); }); return s; }
+function getComputedStyle(e, p){ var side = p ? /^::?before$/.test(p) ? 1 : /^::?after$/.test(p) ? 2 : 0 : 0; if (!H.isNode(e) || e.nodeType !== 1) throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'."); var s = Object.create(CSSStyleDeclaration.prototype); hide(s, E_, e); hide(s, COMP, function(k){ return computed(e, k, side); }); return s; }
 
 // --- Nodos ---
 class Node extends EventTarget {
