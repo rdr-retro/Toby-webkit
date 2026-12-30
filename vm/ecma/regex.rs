@@ -57,6 +57,32 @@ fn class(name: &str) -> Option<Vec<(u32, u32)>> {
     }
     Some(out)
 }
+/// Propiedades de emojis y otras sueltas: de dónde a dónde, en hexadecimal.
+/// Salen de los datos públicos de Unicode.
+const SETS: &[(&str, &str, &str)] = &[
+    ("Emoji", "Emoji", "23 2a 30-39 a9 ae 203c 2049 2122 2139 2194-2199 21a9-21aa 231a-231b 2328 23cf 23e9-23f3 23f8-23fa 24c2 25aa-25ab 25b6 25c0 25fb-25fe 2600-2604 260e 2611 2614-2615 2618 261d 2620 2622-2623 2626 262a 262e-262f 2638-263a 2640 2642 2648-2653 265f-2660 2663 2665-2666 2668 267b 267e-267f 2692-2697 2699 269b-269c 26a0-26a1 26a7 26aa-26ab 26b0-26b1 26bd-26be 26c4-26c5 26c8 26ce-26cf 26d1 26d3-26d4 26e9-26ea 26f0-26f5 26f7-26fa 26fd 2702 2705 2708-270d 270f 2712 2714 2716 271d 2721 2728 2733-2734 2744 2747 274c 274e 2753-2755 2757 2763-2764 2795-2797 27a1 27b0 27bf 2934-2935 2b05-2b07 2b1b-2b1c 2b50 2b55 3030 303d 3297 3299 1f004 1f0cf 1f170-1f171 1f17e-1f17f 1f18e 1f191-1f19a 1f1e6-1f1ff 1f201-1f202 1f21a 1f22f 1f232-1f23a 1f250-1f251 1f300-1f321 1f324-1f393 1f396-1f397 1f399-1f39b 1f39e-1f3f0 1f3f3-1f3f5 1f3f7-1f4fd 1f4ff-1f53d 1f549-1f54e 1f550-1f567 1f56f-1f570 1f573-1f57a 1f587 1f58a-1f58d 1f590 1f595-1f596 1f5a4-1f5a5 1f5a8 1f5b1-1f5b2 1f5bc 1f5c2-1f5c4 1f5d1-1f5d3 1f5dc-1f5de 1f5e1 1f5e3 1f5e8 1f5ef 1f5f3 1f5fa-1f64f 1f680-1f6c5 1f6cb-1f6d2 1f6d5-1f6d7 1f6dc-1f6e5 1f6e9 1f6eb-1f6ec 1f6f0 1f6f3-1f6fc 1f7e0-1f7eb 1f7f0 1f90c-1f93a 1f93c-1f945 1f947-1f9ff 1fa70-1fa7c 1fa80-1fa88 1fa90-1fabd 1fabf-1fac5 1face-1fadb 1fae0-1fae8 1faf0-1faf8"),
+    ("Emoji_Presentation", "EPres", "231a-231b 23e9-23ec 23f0 23f3 25fd-25fe 2614-2615 2648-2653 267f 2693 26a1 26aa-26ab 26bd-26be 26c4-26c5 26ce 26d4 26ea 26f2-26f3 26f5 26fa 26fd 2705 270a-270b 2728 274c 274e 2753-2755 2757 2795-2797 27b0 27bf 2b1b-2b1c 2b50 2b55 1f004 1f0cf 1f18e 1f191-1f19a 1f1e6-1f1ff 1f201 1f21a 1f22f 1f232-1f236 1f238-1f23a 1f250-1f251 1f300-1f320 1f32d-1f335 1f337-1f37c 1f37e-1f393 1f3a0-1f3ca 1f3cf-1f3d3 1f3e0-1f3f0 1f3f4 1f3f8-1f43e 1f440 1f442-1f4fc 1f4ff-1f53d 1f54b-1f54e 1f550-1f567 1f57a 1f595-1f596 1f5a4 1f5fb-1f64f 1f680-1f6c5 1f6cc 1f6d0-1f6d2 1f6d5-1f6d7 1f6dc-1f6df 1f6eb-1f6ec 1f6f4-1f6fc 1f7e0-1f7eb 1f7f0 1f90c-1f93a 1f93c-1f945 1f947-1f9ff 1fa70-1fa7c 1fa80-1fa88 1fa90-1fabd 1fabf-1fac5 1face-1fadb 1fae0-1fae8 1faf0-1faf8"),
+    ("Extended_Pictographic", "ExtPict", "a9 ae 203c 2049 2122 2139 2194-2199 21a9-21aa 231a-231b 2328 2388 23cf 23e9-23f3 23f8-23fa 24c2 25aa-25ab 25b6 25c0 25fb-25fe 2600-2605 2607-2612 2614-2685 2690-2705 2708-2712 2714 2716 271d 2721 2728 2733-2734 2744 2747 274c 274e 2753-2755 2757 2763-2767 2795-2797 27a1 27b0 27bf 2934-2935 2b05-2b07 2b1b-2b1c 2b50 2b55 3030 303d 3297 3299 1f000-1f0ff 1f10d-1f10f 1f12f 1f16c-1f171 1f17e-1f17f 1f18e 1f191-1f19a 1f1ad-1f1e5 1f201-1f20f 1f21a 1f22f 1f232-1f23a 1f23c-1f23f 1f249-1f3fa 1f400-1f53d 1f546-1f64f 1f680-1f6ff 1f774-1f77f 1f7d5-1f7ff 1f80c-1f80f 1f848-1f84f 1f85a-1f85f 1f888-1f88f 1f8ae-1f8ff 1f90c-1f93a 1f93c-1f945 1f947-1faff 1fc00-1fffd"),
+    ("Emoji_Modifier_Base", "EBase", "261d 26f9 270a-270d 1f385 1f3c2-1f3c4 1f3c7 1f3ca-1f3cc 1f442-1f443 1f446-1f450 1f466-1f478 1f47c 1f481-1f483 1f485-1f487 1f48f 1f491 1f4aa 1f574-1f575 1f57a 1f590 1f595-1f596 1f645-1f647 1f64b-1f64f 1f6a3 1f6b4-1f6b6 1f6c0 1f6cc 1f90c 1f90f 1f918-1f91f 1f926 1f930-1f939 1f93c-1f93e 1f977 1f9b5-1f9b6 1f9b8-1f9b9 1f9bb 1f9cd-1f9cf 1f9d1-1f9dd 1fac3-1fac5 1faf0-1faf8"),
+    ("Emoji_Component", "EComp", "23 2a 30-39 200d 20e3 fe0f 1f1e6-1f1ff 1f3fb-1f3ff 1f9b0-1f9b3 e0020-e007f"),
+    ("Emoji_Modifier", "EMod", "1f3fb-1f3ff"),
+    ("Regional_Indicator", "RI", "1f1e6-1f1ff"),
+    ("Variation_Selector", "VS", "180b-180d 180f fe00-fe0f e0100-e01ef"),
+    ("Join_Control", "Join_C", "200c-200d"),
+    ("Dash", "Dash", "2d 58a 5be 1400 1806 2010-2015 2053 207b 208b 2212 2e17 2e1a 2e3a-2e3b 2e40 2e5d 301c 3030 30a0 fe31-fe32 fe58 fe63 ff0d 10ead"),
+    ("Hex_Digit", "Hex", "30-39 41-46 61-66 ff10-ff19 ff21-ff26 ff41-ff46"),
+    ("ASCII_Hex_Digit", "AHex", "30-39 41-46 61-66"),
+    ("Default_Ignorable_Code_Point", "DI", "ad 34f 61c 115f-1160 17b4-17b5 180b-180f 200b-200f 202a-202e 2060-206f 3164 fe00-fe0f feff ffa0 fff0-fff8 1bca0-1bca3 1d173-1d17a e0000-e0fff"),
+    ("Quotation_Mark", "QMark", "22 27 ab bb 2018-201f 2039-203a 2e42 300c-300f 301d-301f fe41-fe44 ff02 ff07 ff62-ff63"),
+    ("Pattern_White_Space", "Pat_WS", "9-d 20 85 200e-200f 2028-2029"),
+];
+fn listed(name: &str) -> Option<Vec<(u32, u32)>> {
+    // `RGI_Emoji` es de secuencias enteras: aquí, el dibujo con que empiezan.
+    let name = if name == "RGI_Emoji" { "Emoji_Presentation" } else { name };
+    let list = SETS.iter().find(|s| s.0 == name || s.1 == name)?.2;
+    let hex = |s: &str| u32::from_str_radix(s, 16).unwrap_or(0);
+    Some(list.split(' ').map(|r| r.split_once('-').map_or((hex(r), hex(r)), |(a, b)| (hex(a), hex(b)))).collect())
+}
 fn property(name: &str) -> Option<fn(char) -> bool> {
     let n = name.rsplit('=').next().unwrap_or(name);
     Some(match n {
@@ -68,10 +94,6 @@ fn property(name: &str) -> Option<fn(char) -> bool> {
         "Z" | "Separator" | "Zs" | "White_Space" | "space" => |c| c.is_whitespace(),
         "M" | "Mark" | "Mn" | "Mc" | "Diacritic" => |c| matches!(c as u32, 0x300..=0x36f | 0x483..=0x489 | 0x591..=0x5bd | 0x610..=0x61a | 0x64b..=0x65f | 0x900..=0x903 | 0x93a..=0x94f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f),
         "C" | "Other" | "Cc" | "Control" => |c| c.is_control(),
-        "Emoji" | "Emoji_Presentation" | "Extended_Pictographic" | "RGI_Emoji" => |c| matches!(c as u32, 0x203c | 0x2049 | 0x2122 | 0x2139 | 0x2194..=0x21aa | 0x231a..=0x23ff | 0x25aa..=0x27bf | 0x2934..=0x2b55 | 0x3030 | 0x303d | 0x3297 | 0x3299 | 0x1f000..=0x1faff),
-        "Emoji_Modifier" | "EMod" => |c| matches!(c as u32, 0x1f3fb..=0x1f3ff),
-        "Emoji_Component" | "EComp" => |c| matches!(c as u32, 0x23 | 0x2a | 0x30..=0x39 | 0x200d | 0x20e3 | 0xfe0f | 0x1f1e6..=0x1f1ff | 0x1f3fb..=0x1f3ff | 0x1f9b0..=0x1f9b3 | 0xe0020..=0xe007f),
-        "Emoji_Modifier_Base" | "EBase" => |c| matches!(c as u32, 0x261d | 0x26f9 | 0x270a..=0x270d | 0x1f385 | 0x1f3c2..=0x1f3c4 | 0x1f3c7 | 0x1f3ca..=0x1f3cc | 0x1f442..=0x1f443 | 0x1f446..=0x1f450 | 0x1f466..=0x1f478 | 0x1f47c | 0x1f481..=0x1f483 | 0x1f485..=0x1f487 | 0x1f4aa | 0x1f574..=0x1f575 | 0x1f590 | 0x1f595..=0x1f596 | 0x1f645..=0x1f647 | 0x1f64b..=0x1f64f | 0x1f6a3 | 0x1f6b4..=0x1f6b6 | 0x1f6c0 | 0x1f6cc | 0x1f90c | 0x1f90f | 0x1f918..=0x1f91f | 0x1f926 | 0x1f930..=0x1f939 | 0x1f93c..=0x1f93e | 0x1f977 | 0x1f9b5..=0x1f9b9 | 0x1f9bb | 0x1f9cd..=0x1f9dd | 0x1fac3..=0x1fac5 | 0x1faf0..=0x1faf8),
         "Any" | "Assigned" => |_| true,
         "ASCII" => |c| c.is_ascii(),
         "ID_Start" | "IDS" | "XID_Start" => |c| c.is_alphabetic(),
@@ -227,7 +249,7 @@ impl Reader<'_> {
                 if !self.eat('{') { return Err("Invalid property name".into()) }
                 let mut n = String::new();
                 while let Some(x) = self.peek() { self.at += 1; if x == '}' { break } n.push(x) }
-                let r = match class(&n) { Some(r) => r, None => ranges_of(property(&n).ok_or("Invalid property name")?) };
+                let r = match listed(&n).or_else(|| class(&n)) { Some(r) => r, None => ranges_of(property(&n).ok_or("Invalid property name")?) };
                 if c == 'P' { flip(r) } else { r }
             }
             _ => return Ok(None),
