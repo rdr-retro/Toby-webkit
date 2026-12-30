@@ -783,7 +783,8 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
             let Some((id, ask, creds, blind)) = page(vm).asks.pop_front() else { break };
             page(vm).flying += 1;
             let post = live.post.clone();
-            std::thread::spawn(move || { let _ = post.send(Msg::Net(id, net::guarded(ask, creds, blind))); });
+            let what = trace.then(|| format!("{} {}", ask.method, ask.url.chars().take(200).collect::<String>()));
+            std::thread::spawn(move || { let r = net::guarded(ask, creds, blind); if let Some(w) = what { eprintln!("  [red] {w}: {}", match &r { Ok(r) => format!("{} ({} bytes)", r.status, r.body.len()), Err(e) => e.clone() }) } let _ = post.send(Msg::Net(id, r)); });
         }
         let now = clock(vm);
         let mut wait = page(vm).timers.iter().map(|t| (t.at - now).max(0.0)).fold(3_600_000.0f64, f64::min).ceil() as u64;
@@ -793,10 +794,12 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
         budget(vm);
         match msg {
             Some(Msg::Act(n, a)) => {
+                if trace && !matches!(a, Act::Layout(_)) { eprintln!("  [suceso] {}", format!("{a:?}").chars().take(200).collect::<String>()) }
                 let quiet = matches!(a, Act::Layout(_) | Act::Images(_) | Act::Scroll(_) | Act::Hover { .. } | Act::Message { .. } | Act::Port { .. });
                 if let Act::Resize(s) = &a { size = Some(*s); shown = None }
                 let r = act(vm, a);
                 let ok = *r.as_ref().unwrap_or(&true);
+                if trace && !quiet { eprintln!("  [suceso] {}", if ok { "permitido" } else { "retenido por la página" }) }
                 finish(vm, r.map(|_| ()));
                 if !quiet { seq = n; allowed = Some(ok) }
             }
