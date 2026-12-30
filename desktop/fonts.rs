@@ -91,6 +91,8 @@ pub struct FontBook {
     web: HashMap<String, Vec<WebFace>>,
     /// Familias ya buscadas: qué nombres suyos hay.
     named: RefCell<HashMap<u16, Rc<[String]>>>,
+    /// Qué listas de fuentes piden remates.
+    serifs: RefCell<HashMap<u16, bool>>,
     /// Em-to-pixel scale factor per font at a given CSS px size depends only
     /// on units_per_em; we compute `PxScale` on the fly (cheap arithmetic).
     shapes: RefCell<HashMap<FontKey, HashMap<Box<str>, Shape>>>,
@@ -120,7 +122,7 @@ impl FontBook {
         Self {
             fonts,
             web: HashMap::new(),
-            named: RefCell::new(HashMap::new()),
+            named: RefCell::new(HashMap::new()),            serifs: Default::default(),
             shapes: RefCell::new(HashMap::new()),
             stamps: RefCell::new(HashMap::new()),
             outlines: RefCell::new(HashMap::new()),
@@ -158,6 +160,16 @@ impl FontBook {
         self.stamps.borrow_mut().clear();
         self.outlines.borrow_mut().clear();
     }
+    /// La página pide letra con remates: manda la primera de la lista que se conozca.
+    /// En negrita no hay, así que se queda la otra.
+    fn with_serif(&self, key: FontKey) -> bool {
+        if key.bold || key.family == 0 { return false }
+        *self.serifs.borrow_mut().entry(key.family).or_insert_with(|| crate::web::css_box::families(key.family).iter().find_map(|n| match n.as_str() {
+            "serif" | "georgia" | "times" | "times new roman" | "cambria" | "garamond" | "palatino" | "palatino linotype" | "book antiqua" | "baskerville" | "ui-serif" | "noto serif" => Some(true),
+            "sans-serif" | "arial" | "helvetica" | "helvetica neue" | "roboto" | "system-ui" | "-apple-system" | "segoe ui" | "verdana" | "tahoma" | "ui-sans-serif" | "monospace" => Some(false),
+            _ => None,
+        }).unwrap_or(false))
+    }
     fn names(&self, family: u16) -> Rc<[String]> {
         self.named.borrow_mut().entry(family).or_insert_with(|| crate::web::css_box::families(family).iter().filter(|n| self.web.contains_key(*n)).cloned().collect::<Vec<_>>().into()).clone()
     }
@@ -194,6 +206,8 @@ impl FontBook {
         if let Some(f) = self.web_face(key, Some('x')).or_else(|| self.web_face(key, None)) { return f.font }
         if key.mono {
             F_MONO
+        } else if self.with_serif(key) {
+            if key.italic { F_SERIF_ITALIC } else { F_SERIF }
         } else if key.bold {
             F_BOLD
         } else {
@@ -209,6 +223,8 @@ impl FontBook {
             } else {
                 &[F_MONO, F_REGULAR, F_DROID, F_SYMBOLS, F_SERIF]
             }
+        } else if self.with_serif(key) {
+            if key.italic { &[F_SERIF_ITALIC, F_SERIF, F_REGULAR, F_DROID, F_SYMBOLS] } else { &[F_SERIF, F_REGULAR, F_DROID, F_SYMBOLS] }
         } else if key.bold {
             if key.italic {
                 &[F_BOLD, F_DROID_BOLD, F_SYMBOLS, F_SERIF_ITALIC]

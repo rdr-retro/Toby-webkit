@@ -1204,7 +1204,7 @@ pub fn decode_image(bytes: &[u8]) -> Option<RgbaImage> {
     r2.decode().ok().map(|d| d.to_rgba8())
 }
 
-fn decode_inline_image(raw_src: &str) -> Option<RgbaImage> {
+pub fn decode_inline_image(raw_src: &str) -> Option<RgbaImage> {
     if let Some((_, text)) = raw_src.strip_prefix("data:image/svg+xml").and_then(|r| r.split_once(',')).filter(|r| !r.0.contains("base64")) { return draw_picture(&String::from_utf8_lossy(&percent_decode(text))) }
     let (head, payload) = raw_src.split_once(";base64,")?;
     if !head.to_ascii_lowercase().starts_with("data:image/") {

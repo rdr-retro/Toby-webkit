@@ -146,6 +146,9 @@ pub struct Page {
     shared: HashMap<String, Val>,
     /// Documento donde está el ratón.
     under: u16,
+    /// Lo que tiene el ratón encima y lo que se está apretando.
+    over: Option<N>,
+    press: Option<N>,
     pub modules: HashMap<u16, loader::Known>,
     /// Estilos ya calculados, mientras la página no cambie.
     looks: (u64, HashMap<(N, usize), Option<Rc<crate::web::Look>>>),
@@ -1165,6 +1168,7 @@ fn act(vm: &mut Vm, mut a: Act) -> Res<bool> {
     if r != 0 { if let Act::Click { at, .. } | Act::Down { at, .. } | Act::Up { at, .. } | Act::Hover { at, .. } = &mut a { let y = with(vm, 0, scroll_y); let (l, t) = corner(vm, r); *at = (at.0 - l as f32, at.1 + (y - t) as f32) } }
     page(vm).gesture = matches!(a, Act::Click { .. } | Act::Down { .. } | Act::Enter { .. } | Act::Type { .. } | Act::Choose { .. } | Act::Key { .. });
     if matches!(a, Act::Click { .. } | Act::Down { .. } | Act::Hover { .. }) { cross(vm, r) }
+    match &a { Act::Hover { .. } => page(vm).over = on, Act::Down { .. } => (page(vm).over, page(vm).press) = (on, on), Act::Up { .. } | Act::Click { .. } => page(vm).press = None, _ => {} }
     let out = with(vm, r, |vm| act_in(vm, r, a));
     page(vm).gesture = false;
     out
@@ -1315,6 +1319,7 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
         }
         jobs_all(vm);
         tasks_all(vm);
+        { let (o, p, f) = (page(vm).over, page(vm).press, data(vm).focus); dom(vm).moods(o, p, f) }
         // Un respiro tras un clic: muchas páginas terminan en un temporizador de cero.
         let turn = Instant::now();
         let limit = clock(vm) + if allowed.is_some() { 20.0 } else { 0.0 };

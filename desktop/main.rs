@@ -57,6 +57,7 @@ mod flow;
 mod layout;
 mod paint;
 mod pick;
+mod shade;
 mod view;
 mod window;
 mod woff;
@@ -2113,6 +2114,77 @@ mod tests {
         assert_eq!(kept.unwrap(), "Una frase muy larga que ocupa dos\no tres renglones\n\nUn enlace\n\nuno\tdos");
         b.v.unpick();
         assert!(!b.v.field_key(Key::Char('c'), true, false, false, &mut |_| panic!("nada que copiar")));
+    }
+
+    #[test]
+    fn backgrounds_corners_and_borders_are_painted_as_written() {
+        let icon = "url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><rect width='10' height='20'/></svg>\")";
+        let at_x = |n: usize, css: &str| format!("<div style='position:absolute;left:{}px;top:0;width:60px;height:60px;box-sizing:border-box;{css}'></div>", n * 100);
+        let html = format!("<!doctype html><body style='margin:0'>{}<script>1</script>", [
+            at_x(0, "background:linear-gradient(to right,#f00,#00f)"),
+            at_x(1, "background:linear-gradient(#0f0,#0f0) no-repeat 50% 50%/20px 20px,#ff0"),
+            at_x(2, "background:radial-gradient(circle at center,#f00 0 10px,#00f 10px)"),
+            at_x(3, "background:conic-gradient(#f00 25%,#0f0 0 50%,#00f 0)"),
+            at_x(4, "background:#f00;border-radius:0 30px 0 0"),
+            at_x(5, "border-top:10px solid #f00;border-bottom:10px solid #00f;border-left:none"),
+            at_x(6, "border:6px dashed #f00"),
+            at_x(7, "background:repeating-linear-gradient(90deg,#f00 0 5px,#0f0 5px 10px)"),
+            at_x(8, "background:#f00;width:20px;height:20px;mask:ICONO").replace('\'', "\"").replace("ICONO", &icon.replace('"', "&quot;")),
+            at_x(9, "box-shadow:0 5px #f00"),
+        ].concat());
+        let (mut b, _rx) = alive(&html);
+        for (k, i) in b.view.as_ref().unwrap().tree.image_candidates().into_iter().filter_map(|k| { let i = android::decode_inline_image(&k)?; Some((k, i)) }).collect::<Vec<_>>() { b.v.images.insert(k, i); }
+        b.paint_dirty = true;
+        let c = b.render_frame().to_framebuffer();
+        let at = |n: usize, x: usize, y: usize| c[(y + chrome::TOP_PAD as usize) * b.win_size.0 as usize + n * 100 + x] & 0xff_ffff;
+        let near = |c: u32, want: u32| [0, 8, 16].iter().all(|s| ((c >> s & 255) as i32 - (want >> s & 255) as i32).abs() < 12);
+        assert!(near(at(0, 0, 30), 0xff0000) && near(at(0, 30, 30), 0x7f0080) && near(at(0, 59, 30), 0x0000ff), "degradado");
+        assert_eq!((at(1, 30, 30), at(1, 15, 30), at(1, 30, 45)), (0x00ff00, 0xffff00, 0xffff00), "capas con sitio y medida");
+        assert_eq!((at(2, 30, 35), at(2, 30, 45)), (0xff0000, 0x0000ff), "redondo");
+        assert_eq!((at(3, 45, 15), at(3, 45, 45), at(3, 15, 30)), (0xff0000, 0x00ff00, 0x0000ff), "en abanico");
+        assert_eq!((at(4, 1, 6), at(4, 58, 6), at(4, 58, 58)), (0xff0000, 0xffffff, 0xff0000), "cada esquina la suya");
+        assert_eq!((at(5, 30, 5), at(5, 30, 55), at(5, 2, 30), at(5, 1, 9)), (0xff0000, 0x0000ff, 0xffffff, 0xff0000), "cada lado el suyo");
+        let dashes = (0..60).map(|x| at(6, x, 57) == 0xff0000).collect::<Vec<_>>();
+        assert!((2..=6).contains(&dashes.windows(2).filter(|w| w[0] && !w[1]).count()) && at(6, 30, 30) == 0xffffff, "a rayas");
+        assert_eq!((at(7, 2, 9), at(7, 7, 9), at(7, 12, 9), at(7, 57, 9)), (0xff0000, 0x00ff00, 0xff0000, 0x00ff00), "se repite");
+        assert_eq!((at(8, 5, 10), at(8, 15, 10)), (0xff0000, 0xffffff), "la máscara recorta");
+        assert_eq!((at(9, 0, 30), at(9, 30, 6), at(9, 30, 62), at(9, 30, 30)), (0xffffff, 0xffffff, 0xff0000, 0xffffff), "la sombra solo asoma por debajo");
+    }
+
+    #[test]
+    fn lines_break_before_what_cannot_be_split_and_notes_go_up() {
+        let (mut b, _rx) = alive("<!doctype html><body style='margin:0;font-size:16px;line-height:20px'><p style='margin:0;width:150px'>algo de texto <span style='white-space:nowrap'>3 506 730 habitantes</span><sup style='line-height:1'><a href=x><span>9</span></a></sup> fin</p><script>1</script>");
+        b.render_frame();
+        let find = |t: &str| b.spots.iter().find(|s| b.frags[s.frag].text.as_deref().is_some_and(|x| x.contains(t))).map(|s| s.area).unwrap();
+        assert!(find("3 506").0 < 1.0 && find("3 506").1 > find("algo").1 + 10.0, "baja entera");
+        let (note, word) = (find("9"), find("habitantes"));
+        assert!((note.1 + note.3) / 2.0 < (word.1 + word.3) / 2.0 - 2.5, "{note:?} {word:?}");
+    }
+
+    #[test]
+    fn the_page_changes_under_the_mouse_and_animations_end() {
+        let html = "<!doctype html><style>li ul{display:none}li:hover ul{display:block}a:active{color:#0f0}#c:focus-within{letter-spacing:4px}@keyframes sale{from{opacity:0}to{opacity:1;letter-spacing:7px}}#n{opacity:0;animation:.3s ease sale forwards}</style>\
+            <body style='margin:0'><ul style='margin:0'><li><a id=m>menu</a><ul><li id=dentro>dentro</li></ul></li></ul><p id=n>nota</p><div id=c><input id=i></div><script>1</script>";
+        let (mut b, _rx) = alive(html);
+        b.render_frame();
+        let spot = |b: &Browser, id: &str| { let n = b.view.as_ref().unwrap().tree.elems.iter().position(|e| e.id == id)?; b.hits.iter().find(|h| h.1 == n).map(|h| ((h.0.0 + h.0.2) / 2.0, (h.0.1 + h.0.3) / 2.0)) };
+        let style = |b: &Browser, id: &str| b.view.as_ref().unwrap().tree.elems.iter().find(|e| e.id == id).map(|e| e.style.clone()).unwrap();
+        assert_eq!((style(&b, "n").layout.opacity, style(&b, "n").layout.letter), (1.0, 7.0), "se queda como acaba");
+        assert!(spot(&b, "dentro").is_none());
+        let m = spot(&b, "m").unwrap();
+        b.handle_mouse_move(m.0, m.1);
+        until(&mut b, "se abre el menú", |b| spot(b, "dentro").is_some());
+        b.handle_mouse_down(m.0, m.1);
+        until(&mut b, "apretado", |b| style(b, "m").color == 0xff00ff00);
+        b.handle_mouse_up(m.0, m.1, None);
+        until(&mut b, "suelto", |b| style(b, "m").color != 0xff00ff00);
+        let i = spot(&b, "i").unwrap();
+        b.handle_mouse_move(i.0, i.1);
+        until(&mut b, "se cierra", |b| spot(b, "dentro").is_none());
+        let i = spot(&b, "i").unwrap();
+        b.handle_mouse_down(i.0, i.1);
+        b.handle_mouse_up(i.0, i.1, None);
+        until(&mut b, "con el teclado dentro", |b| style(b, "c").layout.letter == 4.0);
     }
 
     #[test]

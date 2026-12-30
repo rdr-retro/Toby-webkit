@@ -47,6 +47,8 @@ pub struct Dom {
     pub nodes: Vec<Nodo>,
     /// Sube con cada cambio.
     pub version: u64,
+    /// Sobre qué está el ratón y dónde está el teclado, para las reglas que lo miran.
+    states: HashMap<N, u8>,
     /// La versión en que cambió cada documento, y la de lo que afecta a todos.
     pub edited: HashMap<N, u64>,
     pub edited_all: u64,
@@ -87,6 +89,26 @@ impl Dom {
     fn edit(&mut self, i: N) { self.version += 1; let doc = if self.n(i).kind == DOCUMENT { i } else { self.n(i).doc }; self.edited.insert(doc, self.version); self.touch(i) }
     /// Avisa hacia arriba de que hay que volver a copiar esto. Si ya estaba
     /// avisado desde la última copia, no hace falta seguir.
+    /// Apunta qué tiene el ratón encima, qué se aprieta y qué tiene el teclado.
+    pub fn moods(&mut self, over: Option<N>, press: Option<N>, focus: Option<N>) {
+        let used = crate::web::states_used();
+        let mut now: HashMap<N, u8> = HashMap::new();
+        for (from, bit) in [(over, 1), (press, 4), (focus, 8)] {
+            if used & bit == 0 { continue }
+            let mut at = from.filter(|n| (*n as usize) < self.nodes.len());
+            while let Some(i) = at {
+                let n = self.n(i);
+                // La página entera casi siempre tiene el ratón encima: no se cuenta.
+                if n.kind == ELEMENT && !matches!(&*n.name, "html" | "body") { *now.entry(i).or_default() |= bit }
+                at = n.up.or(n.host);
+            }
+        }
+        if let Some(f) = focus.filter(|f| used & 2 != 0 && (*f as usize) < self.nodes.len()) { *now.entry(f).or_default() |= 2 }
+        if now == self.states { return }
+        let old = std::mem::replace(&mut self.states, now);
+        let changed: Vec<N> = old.keys().chain(self.states.keys()).copied().filter(|i| old.get(i) != self.states.get(i) && (*i as usize) < self.nodes.len()).collect();
+        for i in changed { self.edit(i) }
+    }
     pub fn touch(&mut self, i: N) {
         let (v, seen) = (self.version, self.exported.get());
         let (mut at, mut light) = (i, true);
@@ -299,7 +321,7 @@ impl Dom {
     }
     /// A qué ámbito pertenece un elemento y cuál abre, para sus reglas.
     fn marks(&self, i: N, scope: Option<N>) -> impl Iterator<Item = (String, String)> {
-        scope.map(|s| (crate::web::SCOPE.to_owned(), s.to_string())).into_iter().chain(self.shade(i).map(|s| (crate::web::SCOPE_HOST.to_owned(), s.to_string())))
+        self.states.get(&i).map(|s| (crate::web::STATE.to_owned(), s.to_string())).into_iter().chain(scope.map(|s| (crate::web::SCOPE.to_owned(), s.to_string()))).chain(self.shade(i).map(|s| (crate::web::SCOPE_HOST.to_owned(), s.to_string())))
     }
     fn scope_of(&self, i: N) -> Option<N> { let r = self.root(i); self.n(r).host.map(|_| r) }
     /// Un elemento con sus antepasados, cada uno con sus hijos sin nada dentro:

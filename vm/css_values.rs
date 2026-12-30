@@ -443,6 +443,13 @@ impl Math<'_> {
         let scale = match unit {
             "" | "px" => 1.,
             "em" => self.em,
+            // Sin medir la letra: el cero ocupa medio cuerpo y un poco.
+            "ch" => self.em * 0.55,
+            "ex" => self.em * 0.52,
+            "lh" => self.em * 1.2,
+            "rlh" => self.rem * 1.2,
+            "dvw" | "svw" | "lvw" | "cqw" | "cqi" | "vi" => self.w / 100.,
+            "dvh" | "svh" | "lvh" | "cqh" | "cqb" | "vb" => self.h / 100.,
             "rem" => self.rem,
             "%" => self.relative / 100.,
             "vw" => self.w / 100.,

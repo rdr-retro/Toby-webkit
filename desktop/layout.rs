@@ -8,7 +8,7 @@ use crate::edit::EditBox;
 use crate::fields::{FieldRect, Fields};
 use crate::flow::Flow;
 use crate::fonts::{FontBook, FontKey};
-use crate::paint::{Clips, alpha_of, Canvas};
+use crate::paint::{Clips, alpha_of, Canvas, Round};
 use crate::web::{self, Display, Style, Visual};
 use image::RgbaImage;
 use std::collections::{HashMap, HashSet};
@@ -33,7 +33,6 @@ pub struct ElementData {
     pub value: String,
     pub view: [f32; 4],
     pub polygons: std::sync::Arc<Vec<(u32, Vec<Vec<(f32, f32)>>)>>,
-    pub bg_image: String,
     pub choices: Vec<(String, String, bool)>,
     pub children: Vec<Child>,
     /// Destino del enlace que la contiene, si hay alguno.
@@ -79,11 +78,7 @@ impl ElementData {
     }
 
     pub fn bws(&self) -> [f32; 4] {
-        if self.style.border_style {
-            self.style.border_widths.map(|v| v.max(0.0).min(100.0))
-        } else {
-            [0.0; 4]
-        }
+        [0, 1, 2, 3].map(|i| self.style.border_room(i).min(100.0))
     }
 
     pub fn font_key(&self) -> FontKey {
@@ -129,7 +124,6 @@ impl Tree {
             value: String::new(),
             view: [0.0; 4],
             polygons: Default::default(),
-            bg_image: String::new(),
             choices: Vec::new(),
             children: Vec::new(),
             link: String::new(),
@@ -183,13 +177,12 @@ impl Tree {
                         stack.push(0);
                     }
                     let parent = *stack.last().unwrap_or(&0);
-                    let bg_image = if style.layout.bg_image.is_empty()
-                        || style.layout.bg_image.starts_with("data:")
-                    {
-                        style.layout.bg_image.clone()
-                    } else {
-                        web::resolve_url(base_url, &style.layout.bg_image)
-                    };
+                    let mut style = style.clone();
+                    if style.layout.bg.loose() || style.layout.mask.loose() {
+                        let g = &mut std::sync::Arc::make_mut(&mut style).layout;
+                        g.bg.resolve(|u| web::resolve_url(base_url, u));
+                        g.mask.resolve(|u| web::resolve_url(base_url, u));
+                    }
                     let idx = elems.len();
                     let link = if tag == "a" && !url.is_empty() { url.clone() } else { elems[parent].link.clone() };
                     let ordinal = 1 + if style.layout.list_item { elems[parent].children.iter().filter(|c| matches!(c, Child::Elem(c) if elems[*c].style.layout.list_item)).count() } else { 0 };
@@ -214,7 +207,6 @@ impl Tree {
                         value: value.clone(),
                         view: *view,
                         polygons: polygons.clone(),
-                        bg_image,
                         choices: Vec::new(),
                         children: Vec::new(),
                     });
@@ -252,9 +244,7 @@ impl Tree {
             if matches!(e.tag.as_str(), "img" | "video") && !e.url.is_empty() && seen.insert(e.url.clone()) {
                 out.push(e.url.clone());
             }
-            if !e.bg_image.is_empty() && seen.insert(e.bg_image.clone()) {
-                out.push(e.bg_image.clone());
-            }
+            for u in e.style.layout.bg.urls().chain(e.style.layout.mask.urls()) { if seen.insert(u.to_owned()) { out.push(u.to_owned()) } }
         }
         out
     }
@@ -485,15 +475,17 @@ fn stack(&mut self, from: usize) {
         let (inside, bottom) = (l.clips.inside() || g.position == 3, self.bottom);
         self.around = l.around;
         let old = self.canvas.use_clips(l.clips);
-        if turned(g) && self.veils > 0 {
-            // Se pinta derecho en un lienzo aparte y se pone ya girado.
+        let (turns, masked) = (turned(g), !g.mask.is_empty());
+        if (turns || masked || g.opacity < 1.0) && self.veils > 0 {
+            // Se pinta derecho en un lienzo aparte; luego se recorta, se gira y
+            // se pone encima. Solo el trozo donde cae, para que quepan muchas.
             let b = &self.frags[l.idx];
             let d = drift(&self.elems[b.node], b, l.around);
-            let (x, y) = (l.x + b.x + d.0 + b.m[3], l.y + b.y + d.1 + b.m[0]);
-            let (x, y) = (x + (b.w - b.m[1] - b.m[3]) * g.origin.0 + g.origin_px.0, y + (b.h - b.m[0] - b.m[2]) * g.origin.1 + g.origin_px.1);
-            // Solo el trozo donde cae: así caben muchas en una página.
+            let (x0, y0) = (l.x + b.x + d.0 + b.m[3], l.y + b.y + d.1 + b.m[0]);
+            let (w0, h0) = (b.w - b.m[1] - b.m[3], b.h - b.m[0] - b.m[2]);
+            let (x, y) = (x0 + w0 * g.origin.0 + g.origin_px.0, y0 + h0 * g.origin.1 + g.origin_px.1);
             let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-            reach(self.frags, l.idx, l.x + d.0, l.y + d.1, &mut r, 0);
+            if masked { r = [x0, y0, x0 + w0, y0 + h0] } else { reach(self.frags, l.idx, l.x + d.0, l.y + d.1, &mut r, 0) }
             let (sin, cos) = g.rotate.to_radians().sin_cos();
             let mut to = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
             for (px, py) in [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])] {
@@ -502,23 +494,26 @@ fn stack(&mut self, from: usize) {
                 to = [to[0].min(px), to[1].min(py), to[2].max(px), to[3].max(py)];
             }
             // Con sitio para las sombras.
-            let to = (to[0] - 48.0, to[1] - 48.0, to[2] - to[0] + 96.0, to[3] - to[1] + 96.0);
-            if !self.canvas.intersects(to.0, to.1, to.2, to.3) { self.canvas.use_clips(old); if !inside { self.bottom = bottom.max(r[3] + self.scroll_y) } continue }
-            if to.2 * to.3 > 40_000.0 { self.veils -= 1 }
+            let more = if masked { 1.0 } else { 48.0 };
+            let to = (to[0] - more, to[1] - more, to[2] - to[0] + 2.0 * more, to[3] - to[1] + 2.0 * more);
+            // Lo que solo es transparente se pinta siempre: puede llevar cosas lejos.
+            if (turns || masked) && !self.canvas.intersects(to.0, to.1, to.2, to.3) { self.canvas.use_clips(old); if !inside { self.bottom = bottom.max(r[3] + self.scroll_y) } continue }
+            if !(turns || masked) || to.2 * to.3 > 40_000.0 { self.veils -= 1 }
             let mut top = self.canvas.clear_twin();
-            let whole = top.clips().outer();
-            top.use_clips(whole);
-            let under = std::mem::replace(&mut self.canvas, top);
+            if turns { let whole = top.clips().outer(); top.use_clips(whole); }
+            let mut under = std::mem::replace(&mut self.canvas, top);
             self.paint(l.idx, l.x, l.y, l.shift, 0);
-            let top = std::mem::replace(&mut self.canvas, under);
-            self.canvas.turn(&top, g.opacity, g.rotate, g.scale, (x, y), to);
-        } else if g.opacity < 1.0 && self.veils > 0 {
-            self.veils -= 1;
-            let top = self.canvas.clear_twin();
-            let under = std::mem::replace(&mut self.canvas, top);
-            self.paint(l.idx, l.x, l.y, l.shift, 0);
-            let top = std::mem::replace(&mut self.canvas, under);
-            self.canvas.fade(&top, g.opacity);
+            if masked {
+                let mut sheet = self.canvas.clear_twin();
+                let whole = sheet.clips().outer();
+                sheet.use_clips(whole);
+                crate::shade::paint_backdrop(&g.mask, (x0, y0, w0, h0), Round::default(), self.images, self.cache, &mut sheet);
+                self.canvas.keep(&sheet, (x0, y0, w0, h0));
+            }
+            std::mem::swap(&mut self.canvas, &mut under);
+            if turns { self.canvas.turn(&under, g.opacity, g.rotate, g.scale, (x, y), to) }
+            else if masked { self.canvas.fade_part(&under, g.opacity, (x0, y0, w0, h0)) }
+            else { self.canvas.fade(&under, g.opacity) }
         } else { self.paint(l.idx, l.x, l.y, l.shift, 0) }
         self.canvas.use_clips(old);
         if inside { self.bottom = bottom }
@@ -573,13 +568,13 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
     }
 
     if !b.anon && !b.holder && (g.clipped[0] && matches!(g.position, 2 | 3) || g.clipped[1]) { return }
-    if !b.anon && !b.holder && depth > 0 && (g.position != 0 && g.z_index >= 0 || g.position == 3 || g.opacity < 1.0 || turned(g)) {
+    if !b.anon && !b.holder && depth > 0 && (g.position != 0 && g.z_index >= 0 || g.position == 3 || g.opacity < 1.0 || turned(g) || !g.mask.is_empty()) {
         let (y, shift, clips) = if g.position == 3 { (base_y + shift, 0.0, self.canvas.clips().outer()) } else { (base_y, shift, self.canvas.clips()) };
         self.layers.push(Layer { idx, x: base_x, y, shift, z: if g.position == 0 { 0 } else { g.z_index }, turn: b.node, clips, around });
         return;
     }
     // Con número propio, fija o transparente, reparte sus capas ella misma.
-    let own = !b.anon && !b.holder && depth == 0 && (g.position != 0 && g.z_set || matches!(g.position, 3 | 4) || g.opacity < 1.0 || turned(g));
+    let own = !b.anon && !b.holder && depth == 0 && (g.position != 0 && g.z_set || matches!(g.position, 3 | 4) || g.opacity < 1.0 || turned(g) || !g.mask.is_empty());
     let first = self.layers.len();
     let mut bx = base_x + b.x;
     let mut by = base_y + b.y;
@@ -603,17 +598,17 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
     self.bottom = self.bottom.max(top + scroll_y + h);
 
     if w > 0.0 && h > 0.0 { self.note(b.node, (left, top, left + w, top + h)) }
-    // Sin saber dibujar la máscara, mejor nada que un cuadro de color.
-    let bg = if g.masked { 0 } else { s.background.unwrap_or(0) };
+    let bg = if g.bg.text { 0 } else { s.background.unwrap_or(0) };
     let bws = e.bws();
-    let radius = g.radius.max(0.0);
+    let round = Round::of(&g.corners, w, h);
+    let radius = round.most();
 
     // La primera escrita queda encima.
     for sh in g.shadows.iter().rev() { self.canvas.draw_shadow(left, top, w, h, radius, *sh) }
 
     let control = is_control(e);
     let mark = matches!(e.kind.as_str(), "checkbox" | "radio" | "range") && e.tag == "input";
-    if !mark { self.canvas.draw_box_frame(left, top, w, h, radius, bg, bws, s.border_color, false); }
+    if !mark { self.canvas.draw_frame(left, top, w, h, round, bg, bws, [0, 1, 2, 3].map(|i| s.border_tone(i)), s.border_styles); }
     if let Some(i) = e.control.filter(|_| w > 0.0 && h > 0.0) {
         // Solo cuenta lo que se ve dentro de los recortes de sus padres.
         let (l, t, r, d) = self.canvas.clip_bounds();
@@ -626,9 +621,9 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
         }
     }
 
-    if !e.bg_image.is_empty() && w > 0.0 && h > 0.0 {
+    if !g.bg.is_empty() && !g.bg.text && w > 0.0 && h > 0.0 {
         let area = (left + bws[3], top + bws[0], w - bws[1] - bws[3], h - bws[0] - bws[2]);
-        paint_background(e, area, radius, images, self.cache, &mut self.canvas);
+        crate::shade::paint_backdrop(&g.bg, area, round.less(bws), images, self.cache, &mut self.canvas);
     }
 
     let key = e.font_key();
@@ -661,12 +656,12 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
             let (iw, ih) = images.get(&e.url).map_or((0.0, 0.0), |i| (i.width() as f32, i.height() as f32));
             let k = if iw < 1.0 || ih < 1.0 { 0.0 } else { let (a, b) = (b.cw / iw, b.ch / ih); match g.object_fit { 1 => a.min(b), 2 => a.max(b), 3 => 1.0, 4 => a.min(b).min(1.0), _ => 0.0 } };
             let drew = if k > 0.0 {
-                self.canvas.push_clip(cx, cy, b.cw, b.ch, radius);
+                self.canvas.push_clip(cx, cy, b.cw, b.ch, round.less([top - cy, 0.0, 0.0, left - cx].map(|v| -v)));
                 let (w, h) = (iw * k, ih * k);
                 let drew = self.canvas.draw_image(self.cache, images, &e.url, cx + (b.cw - w) / 2.0, cy + (b.ch - h) / 2.0, w, h, 0.0);
                 self.canvas.pop_clip();
                 drew
-            } else { self.canvas.draw_image(self.cache, images, &e.url, cx, cy, b.cw, b.ch, radius) };
+            } else { self.canvas.draw_image(self.cache, images, &e.url, cx, cy, b.cw, b.ch, round.less([cy - top, 0.0, 0.0, cx - left])) };
             if !drew && !e.label.is_empty() {
                 let tw = fonts.measure(key, &e.label);
                 let lh = fonts.linespace(key);
@@ -723,39 +718,6 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
 }
 
 /// Imagen de fondo con su medida, su sitio y su repetición, recortada a la caja.
-fn paint_background(e: &ElementData, (x, y, w, h): (f32, f32, f32, f32), radius: f32, images: &HashMap<String, RgbaImage>, cache: &mut HashMap<String, Pixmap>, canvas: &mut Canvas) {
-    let Some(img) = images.get(&e.bg_image) else { return };
-    let (iw, ih) = (img.width() as f32, img.height() as f32);
-    if iw < 1.0 || ih < 1.0 || w <= 0.0 || h <= 0.0 || !canvas.intersects(x, y, w, h) { return; }
-    let g = &e.style.layout;
-    let fixed = |px: Option<f32>, pct: Option<f32>, side: f32| px.or(pct.map(|p| side * p / 100.0));
-    let (tw, th) = match g.bg_fit {
-        1 => { let k = (w / iw).max(h / ih); (iw * k, ih * k) }
-        2 => { let k = (w / iw).min(h / ih); (iw * k, ih * k) }
-        3 => match (fixed(g.bg_size.0, g.bg_size_pct.0, w), fixed(g.bg_size.1, g.bg_size_pct.1, h)) {
-            (Some(a), Some(b)) => (a, b),
-            (Some(a), None) => (a, a * ih / iw),
-            (None, Some(b)) => (b * iw / ih, b),
-            _ => (iw, ih),
-        },
-        _ => (iw, ih),
-    };
-    if tw < 0.5 || th < 0.5 { return; }
-    let at = |px: f32, pct: Option<f32>, side: f32, size: f32| pct.map_or(px, |p| (side - size) * p / 100.0);
-    let (ox, oy) = (at(g.bg_at.0, g.bg_at_pct.0, w, tw), at(g.bg_at.1, g.bg_at_pct.1, h, th));
-    // Primera copia a la izquierda del borde y cuántas hacen falta.
-    let span = |o: f32, size: f32, side: f32, again: bool| if again { let first = o - (o / size).ceil() * size; (first, (((side - first) / size).ceil() as i32).clamp(1, 400)) } else { (o, 1) };
-    let ((x0, nx), (y0, ny)) = (span(ox, tw, w, g.bg_repeat.0), span(oy, th, h, g.bg_repeat.1));
-    canvas.push_clip(x, y, w, h, radius);
-    for j in 0..ny {
-        for i in 0..nx {
-            let (px, py) = (x + x0 + i as f32 * tw, y + y0 + j as f32 * th);
-            if canvas.intersects(px, py, tw, th) { canvas.draw_image(cache, images, &e.bg_image, px, py, tw, th, 0.0); }
-        }
-    }
-    canvas.pop_clip();
-}
-
 /// Punto o número de un elemento de lista, a la izquierda de su contenido.
 fn paint_marker(e: &ElementData, key: FontKey, fonts: &FontBook, canvas: &mut Canvas, x: f32, y: f32) {
     let s = &e.style;

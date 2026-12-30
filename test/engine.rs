@@ -337,9 +337,9 @@ fn paint(page: web::Page) {
                     g.min_width,
                     g.max_width.unwrap_or(-1.),
                     g.max_pct.unwrap_or(-1.),
-                    g.radius,
+                    g.corners[0].0.0,
                     g.line.unwrap_or(-1.),
-                    if s.border_style { s.border_width } else { 0. },
+                    [0, 1, 2, 3].map(|i| s.border_room(i)).into_iter().fold(0., f32::max),
                     g.gap,
                     g.min_height,
                 ]);
@@ -393,16 +393,16 @@ fn paint(page: web::Page) {
                     g.translate.0, g.translate.1, g.translate_pct.0, g.translate_pct.1,
                     g.wrap as u8 as f32, opt(g.min_pct),
                     // Borde por lado [top, right, bottom, left].
-                    if s.border_style { s.border_widths[0] } else { 0. },
-                    if s.border_style { s.border_widths[1] } else { 0. },
-                    if s.border_style { s.border_widths[2] } else { 0. },
-                    if s.border_style { s.border_widths[3] } else { 0. },
+                    s.border_room(0),
+                    s.border_room(1),
+                    s.border_room(2),
+                    s.border_room(3),
                 ]);
                 let shadow_color = g.shadow.map_or(0, |sh| sh.3);
-                let bg_image = hex(&g.bg_image);
+                let bg_image = hex(g.bg.urls().next().unwrap_or(""));
                 println!("box\t{depth}\t{}\t{:?}\t{:?}\t{:?}\t{}\t{flags}\t{:08x}\t{:08x}\t{:08x}\t{:08x}\t{}\t{}\t{dims}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{paths}\t{extra}\t{shadow_color:08x}\t{bg_image}\t{}",
                     hex(&tag),s.display,s.float,s.align,s.size,s.color,s.background.unwrap_or(0),
-                    s.border_color,g.fill.unwrap_or(s.color),list(&s.margin),list(&s.padding),
+                    s.border_tone(0),g.fill.unwrap_or(s.color),list(&s.margin),list(&s.padding),
                     g.justify,g.items,g.valign,hex(&url),hex(&label),hex(&kind),
                     form.map_or(-1,|i|i as i64),hex(&name),hex(&value),list(&view),hex(&media));
             }
@@ -444,7 +444,7 @@ fn paint(page: web::Page) {
         let hex_bg = st
             .background
             .map_or("ffffff".to_string(), |c| format!("{:06x}", c & 0xffffff));
-        let hex_border = format!("{:06x}", st.border_color & 0xffffff);
+        let hex_border = format!("{:06x}", st.border_tone(0) & 0xffffff);
         let align = match st.align {
             web::Align::Center => "center",
             web::Align::Right => "right",
@@ -456,7 +456,7 @@ fn paint(page: web::Page) {
             s, e, hex_bg, align,
             st.margin[0], st.margin[1], st.margin[2], st.margin[3],
             st.padding[0], st.padding[1], st.padding[2], st.padding[3],
-            st.border_width, hex_border, st.border_style as u8,
+            [0, 1, 2, 3].map(|i| st.border_room(i)).into_iter().fold(0., f32::max), hex_border, (0..4).any(|i| st.border_styles[i] != 0) as u8,
             st.width.map_or(-1.0, |w| w),
             st.height.map_or(-1.0, |h| h),
             st.display,

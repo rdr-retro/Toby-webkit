@@ -1,6 +1,7 @@
 //! Portable WebView DOM, computed styles, visual tree and accessible text.
 #[path = "css_box.rs"]
 pub(crate) mod css_box;
+pub(crate) mod css_paint;
 pub(crate) mod css_grid;
 #[path = "css_selectors.rs"]
 mod css_selectors;
@@ -557,12 +558,13 @@ pub(crate) struct Style {
     pub(crate) background: Option<u32>,
     pub(crate) margin: [f32; 4],
     pub(crate) padding: [f32; 4],
-    pub(crate) border_width: f32,
+    /// Forma de cada borde: 0 ninguna, 1 seguido, 2 rayas, 3 puntos, 4 doble.
+    pub(crate) border_styles: [u8; 4],
     /// Ancho de borde por lado [top, right, bottom, left]:
     /// border-width:12px 0 no debe estrechar el contenido.
     pub(crate) border_widths: [f32; 4],
-    pub(crate) border_color: u32,
-    pub(crate) border_style: bool,
+    /// Sin color propio, el de la letra.
+    pub(crate) border_colors: [Option<u32>; 4],
     pub(crate) width: Option<f32>,
     pub(crate) height: Option<f32>,
 }
@@ -588,10 +590,9 @@ impl Default for Style {
             background: None,
             margin: [0.; 4],
             padding: [0.; 4],
-            border_width: 0.,
-            border_widths: [0.; 4],
-            border_color: 0xff000000,
-            border_style: false,
+            border_styles: [0; 4],
+            border_widths: [3.; 4],
+            border_colors: [None; 4],
             width: None,
             height: None,
         }
@@ -624,6 +625,7 @@ struct Rule {
     code: css_selectors::Code,
     declarations: std::sync::Arc<Vec<(String, String, bool)>>,
     specificity: (u32, u32, u32),
+    layer: std::sync::Arc<str>,
 }
 
 fn parse_decls(input: &str) -> Vec<(String, String, bool)> {
@@ -730,6 +732,7 @@ fn inherit(parent: &Style) -> Style {
     Style {
         layout: css_box::Geometry {
             line: parent.layout.line,
+            line_part: parent.layout.line_part,
             italic: parent.layout.italic,
             fill: parent.layout.fill,
             pre: parent.layout.pre,
@@ -769,7 +772,7 @@ fn inherit(parent: &Style) -> Style {
 fn content_of(v: &str, el: &Element) -> Option<String> {
     if matches!(v.trim(), "" | "none" | "normal" | "inherit" | "initial") { return None }
     let mut out = String::new();
-    for w in css_values::split(v.split(" / ").next().unwrap_or(v), ' ') {
+    for w in css_values::split(css_values::split(v, '/').first().unwrap_or(&v), ' ') {
         let w = w.trim();
         if let Some(q) = w.chars().next().filter(|c| matches!(c, '"' | '\'')) {
             let mut it = w[1..].strip_suffix(q).unwrap_or(&w[1..]).chars().peekable();
@@ -830,7 +833,7 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &css_selectors::Sheet
     if matches!(el.tag.as_str(), "td" | "th") { if let Some(t) = path.iter().rev().find(|e| e.tag == "table") { key.word(2); own(&mut key, t) } }
     let key = key.done();
     if let Some(s) = rules.memo.borrow().get(&key) { return s.clone() }
-    let mut style = fresh_style(path, parent, &matching, density);
+    let mut style = fresh_style(path, parent, &matching, rules, density);
     style.mark = MARK.get();
     MARK.set(style.mark + 1);
     let style = std::sync::Arc::new(style);
@@ -850,7 +853,7 @@ impl Twin {
     fn text(&mut self, s: &str) { for c in s.as_bytes().chunks(8) { let mut b = [0; 8]; b[..c.len()].copy_from_slice(c); self.word(u64::from_le_bytes(b)) } self.word(s.len() as u64 | 1 << 63) }
     fn done(self) -> (u64, u64) { (self.0, self.1) }
 }
-fn fresh_style(path: &[&Element], parent: &Style, matching: &[&Rule], density: f32) -> Style {
+fn fresh_style(path: &[&Element], parent: &Style, matching: &[&Rule], rules: &css_selectors::Sheet, density: f32) -> Style {
     let el = path.last().unwrap();
     let tag = el.tag.as_str();
     // Inherited properties only: color, font-size, font-weight, text-align,
@@ -889,7 +892,7 @@ fn fresh_style(path: &[&Element], parent: &Style, matching: &[&Rule], density: f
             style.padding = [n.max(0.) * density; 4];
         }
         if table.and_then(|t| t.attr("border")).is_some_and(|b| b != "0") {
-            (style.border_style, style.border_width, style.border_widths, style.border_color) = (true, density, [density; 4], 0xff808080);
+            (style.border_styles, style.border_widths, style.border_colors) = ([1; 4], [density; 4], [Some(0xff808080); 4]);
         }
     }
     let inline = parse_decls(el.attr("style").unwrap_or(""));
@@ -921,6 +924,13 @@ fn fresh_style(path: &[&Element], parent: &Style, matching: &[&Rule], density: f
         }
         apply_decls(&mut style, &inline, density, parent, priority);
     }
+    // Una animación que se queda como acaba, ya acabada.
+    if let (Some(name), true) = (&style.layout.motion.0, style.layout.motion.1) {
+        if let Some(end) = rules.end_of(name) { let end = end.to_vec(); for first in [false, true] { apply_decls(&mut style, &end, density, parent, first) } }
+    }
+    if let Some(k) = style.layout.line_part { style.layout.line = Some(k * style.size) }
+    // Letra pintada con el fondo: el color medio del degradado.
+    if style.layout.bg.text { if let Some(css_paint::Picture::Shade(s)) = style.layout.bg.images.first() { style.color = s.middle() } }
     if tag == "html" {
         style.root = style.size / density.max(0.01);
     }
@@ -1928,6 +1938,9 @@ fn render_fresh<'a>(
 /// Atributos internos: la sombra donde está un elemento y la que tiene.
 pub(crate) const SCOPE: &str = "\0ambito";
 pub(crate) const SCOPE_HOST: &str = "\0dueno";
+/// Ratón y teclado, como número: ver `css_selectors::STATES`.
+pub(crate) const STATE: &str = "\0estado";
+pub(crate) fn states_used() -> u8 { css_selectors::STATES.load(std::sync::atomic::Ordering::Relaxed) }
 
 /// En un `<canvas>`, el nombre de lo que tiene dibujado.
 pub(crate) const DRAWN: &str = "\0lienzo";
@@ -1961,6 +1974,17 @@ thread_local! {
 
 /// Pide a la vez todas las hojas enlazadas: una detrás de otra, treinta hojas
 /// son treinta esperas.
+/// Desde dónde cuentan las direcciones: `<base href>` manda sobre la página.
+fn base_of(root: &Node, page: &str) -> String {
+    fn find(n: &Node, depth: usize) -> Option<&str> {
+        let Node::Element(el) = n else { return None };
+        if el.tag == "base" { return el.attr("href") }
+        if depth > 6 || el.tag == "body" { return None }
+        el.children.iter().find_map(|c| find(c, depth + 1))
+    }
+    find(root, 0).map(|h| resolve_url(page, h.trim())).filter(|u| u.starts_with("http")).unwrap_or_else(|| page.to_owned())
+}
+
 fn prefetch_css(root: &Node, base: &str) {
     fn links(node: &Node, base: &str, out: &mut Vec<String>) {
         let Node::Element(el) = node else { return };
@@ -2149,7 +2173,7 @@ fn strip_css_imports(css: &str) -> String {
 fn root_variables(sources: &[CssSource], viewport: (f32, f32)) -> Vec<(String, String)> {
     let mut vars = Vec::new();
     for source in sources {
-        for rule in css_selectors::stylesheet(&strip_css_imports(&source.text), viewport) {
+        for rule in css_selectors::stylesheet(&strip_css_imports(&source.text), viewport, &mut Default::default()) {
             let root = rule
                 .selector
                 .iter()
@@ -4153,8 +4177,7 @@ fn put_frames(page: &mut Page, frames: Vec<live::FrameView>, density: f32) {
                     // A dónde lleva un enlace lo decide el marco.
                     if tag == "a" && !std::mem::take(url).is_empty() { std::sync::Arc::make_mut(style).layout.pointer = true }
                     if style.layout.position == 3 { std::sync::Arc::make_mut(style).layout.position = 2 }
-                    let bg = &style.layout.bg_image;
-                    if !bg.is_empty() && !bg.starts_with("data:") { let full = resolve_url(&f.base, bg); std::sync::Arc::make_mut(style).layout.bg_image = full }
+                    if style.layout.bg.loose() || style.layout.mask.loose() { let g = &mut std::sync::Arc::make_mut(style).layout; g.bg.resolve(|u| resolve_url(&f.base, u)); g.mask.resolve(|u| resolve_url(&f.base, u)) }
                 }
                 Visual::Choice(..) => {}
             }
@@ -4213,9 +4236,10 @@ fn part_of(list: &[&CssSource], viewport: (f32, f32)) -> std::sync::Arc<css_sele
     let key = key.finish();
     if let Some(p) = PARTS.with_borrow(|p| p.get(&key).cloned()) { return p }
     let mut rules = Vec::new();
-    for source in list { rules.extend(css_selectors::stylesheet(&rewrite_css_urls(&strip_css_imports(&source.text), &source.base), viewport)) }
+    let mut layers = css_selectors::Layers::default();
+    for source in list { rules.extend(css_selectors::stylesheet(&rewrite_css_urls(&strip_css_imports(&source.text), &source.base), viewport, &mut layers)) }
     // A igual prioridad manda la última escrita.
-    rules.sort_by_key(|r| r.specificity);
+    layers.sort(&mut rules);
     let part = std::sync::Arc::new(css_selectors::Part::new(rules));
     PARTS.with_borrow_mut(|p| { if p.len() > 60 { p.retain(|_, x| std::sync::Arc::strong_count(x) > 1) } p.insert(key, part.clone()); });
     part
@@ -4268,7 +4292,8 @@ fn lend_sheet<T>(ask: &Ask, whole: impl FnOnce() -> Option<Node>, f: impl FnOnce
     let (key, sheet) = match kept { Some(k) => k, None => {
         let main = STYLE_SHEET.take();
         STYLE_KEEP.set(true);
-        let (key, sheet, _) = sheet_of(&whole()?, ask.base, true, ask.viewport);
+        let root = whole()?;
+        let (key, sheet, _) = sheet_of(&root, &base_of(&root, ask.base), true, ask.viewport);
         STYLE_SHEET.set(main);
         (key, sheet)
     } };
@@ -4316,13 +4341,14 @@ impl Look {
         let tone = |c: u32| { let (a, r, g, b) = (c >> 24, c >> 16 & 255, c >> 8 & 255, c & 255); if a == 255 { format!("rgb({r}, {g}, {b})") } else { format!("rgba({r}, {g}, {b}, {})", num(a as f32 / 255.)) } };
         let side = |n: &str| ["top", "right", "bottom", "left"].iter().position(|x| *x == n);
         let four = |v: [String; 4]| if v[1] == v[3] { if v[0] == v[2] { if v[0] == v[1] { v[0].clone() } else { format!("{} {}", v[0], v[1]) } } else { format!("{} {} {}", v[0], v[1], v[2]) } } else { v.join(" ") };
-        let edge = |i: usize| if s.border_style { s.border_widths[i].max(0.) } else { 0. };
+        let edge = |i: usize| s.border_room(i);
+        let line = |i: usize| ["none", "solid", "dashed", "dotted", "double"][s.border_styles[i] as usize % 5].to_owned();
         let hold = |v: Option<f32>, p: Option<f32>, none: &str| v.map(px).or(p.map(|p| format!("{}%", num(p)))).unwrap_or(none.to_owned());
         let margin = |i: usize| g.margin_pct[i].map_or(px(s.margin[i]), |p| format!("{}%", num(p)));
         let pad = |i: usize| g.pad_pct[i].map_or(px(s.padding[i]), |p| format!("{}%", num(p)));
         if let Some(i) = k.strip_prefix("margin-").and_then(side) { return Some(margin(i)) }
         if let Some(i) = k.strip_prefix("padding-").and_then(side) { return Some(pad(i)) }
-        if let Some((n, what)) = k.strip_prefix("border-").and_then(|b| b.split_once('-')) { if let Some(i) = side(n) { match what { "width" => return Some(px(edge(i))), "color" => return Some(tone(s.border_color)), "style" => return Some(if edge(i) > 0. { "solid" } else { "none" }.into()), _ => {} } } }
+        if let Some((n, what)) = k.strip_prefix("border-").and_then(|b| b.split_once('-')) { if let Some(i) = side(n) { match what { "width" => return Some(px(edge(i))), "color" => return Some(tone(s.border_tone(i))), "style" => return Some(line(i)), _ => {} } } }
         if let Some(i) = side(k) { return Some(hold(g.inset[i], g.inset_pct[i], "auto")) }
         Some(match k {
             "display" => if s.display_none { "none" } else if g.contents { "contents" } else if g.list_item && s.display == Display::Block { "list-item" } else { match s.display { Display::Block => "block", Display::Inline if s.float != Float::None || matches!(g.position, 2 | 3) => "block", Display::Inline => "inline", Display::InlineBlock => "inline-block", Display::Flex => "flex", Display::InlineFlex => "inline-flex", Display::Grid => "grid", Display::Table => "table", Display::Row => "table-row", Display::Cell => "table-cell", Display::None => "none" } }.into(),
@@ -4331,7 +4357,7 @@ impl Look {
             "opacity" => num(g.opacity),
             "color" | "-webkit-text-fill-color" | "caret-color" => tone(s.color),
             "background-color" => tone(s.background.unwrap_or(0)),
-            "background-image" => if g.bg_image.is_empty() { return self.said.get(k).cloned().or(Some("none".into())) } else { format!("url(\"{}\")", g.bg_image) },
+            "background-image" => if g.bg.is_empty() { "none".into() } else if g.bg.images.iter().all(|i| matches!(i, css_paint::Picture::Url(_))) { g.bg.urls().map(|u| format!("url(\"{u}\")")).collect::<Vec<_>>().join(", ") } else { return self.said.get(k).or(self.said.get("background")).cloned() },
             "font-size" => px(s.size),
             "letter-spacing" => if g.letter == 0. { "normal".into() } else { px(g.letter) },
             "font-weight" => self.said.get(k).filter(|v| v.parse::<u16>().is_ok()).cloned().unwrap_or(if s.bold { "700" } else { "400" }.into()),
@@ -4356,8 +4382,10 @@ impl Look {
             "margin" => four([0, 1, 2, 3].map(margin)),
             "padding" => four([0, 1, 2, 3].map(pad)),
             "border-width" => four([0, 1, 2, 3].map(|i| px(edge(i)))),
-            "border-color" => tone(s.border_color),
-            "border-radius" | "border-top-left-radius" | "border-top-right-radius" | "border-bottom-left-radius" | "border-bottom-right-radius" => self.said.get("border-radius").filter(|v| v.ends_with('%')).cloned().unwrap_or(px(g.radius)),
+            "border-color" => four([0, 1, 2, 3].map(|i| tone(s.border_tone(i)))),
+            "border-style" => four([0, 1, 2, 3].map(line)),
+            "border-radius" => four([0, 1, 2, 3].map(|i| { let c = g.corners[i].0; if c.1 != 0. { format!("{}%", num(c.1)) } else { px(c.0) } })),
+            "border-top-left-radius" | "border-top-right-radius" | "border-bottom-left-radius" | "border-bottom-right-radius" => { let c = g.corners[match k { "border-top-left-radius" => 0, "border-top-right-radius" => 1, "border-bottom-right-radius" => 2, _ => 3 }].0; if c.1 != 0. { format!("{}%", num(c.1)) } else { px(c.0) } }
             "min-width" => hold(g.min_set.then_some(g.min_width), g.min_pct, "0px"),
             "min-height" => px(g.min_height),
             "max-width" => hold(g.max_width, g.max_pct, "none"),
@@ -4376,6 +4404,7 @@ impl Look {
 /// De los elementos, con sus estilos, a lo que hay que dibujar.
 #[allow(clippy::too_many_arguments)]
 fn draw_tree(root: &mut Node, title: String, scripts: (usize, usize), quirks: bool, enabled: bool, base: &str, density: f32, viewport: (f32, f32)) -> Page {
+    let base = &*base_of(root, base);
     inject_metadata_fallback(root, viewport);
     let (key, rules, faces) = sheet_of(root, base, enabled, viewport);
     let mut builder = Builder::new();
@@ -5126,13 +5155,13 @@ mod tests {
             .collect();
         let signin = boxes.iter().find(|(t, _)| *t == "a").unwrap().1;
         assert_eq!(signin.layout.min_height, 80.);
-        assert_eq!(signin.layout.radius, 200.);
+        assert_eq!(signin.layout.corners, [((200., 0.), (200., 0.)); 4]);
         let inputs: Vec<_> = boxes.iter().filter(|(t, _)| *t == "input").collect();
         assert_eq!(inputs[0].1.width, Some(992.));
         assert_eq!(inputs[0].1.height, Some(50.));
         assert_eq!(inputs[0].1.size, 36.);
         assert_eq!(inputs[1].1.height, Some(60.));
-        assert!(!inputs[1].1.border_style);
+        assert_eq!([0, 1, 2, 3].map(|i| inputs[1].1.border_room(i)), [0.; 4]);
         let foot = boxes.iter().filter(|(t, _)| *t == "a").last().unwrap().1;
         assert!(foot.layout.nowrap);
         assert_eq!(foot.margin[1], 24.);
@@ -5173,7 +5202,7 @@ mod tests {
             _ => None,
         }).unwrap();
         assert_eq!(area.border_widths, [12., 0., 12., 0.]);
-        assert_eq!(area.border_color >> 24, 0);
+        assert_eq!(area.border_tone(0) >> 24, 0);
     }
 
     #[test]
@@ -5181,7 +5210,7 @@ mod tests {
         let page = render_with_scripts("<!doctype html><style>p{fill:currentColor;color:#123456;padding:2em;font-size:10px;box-shadow:0 1px 2px 3px rgba(1, 2, 3, .5),inset 0 0 1px red,0 0 9px;background:url(a.png) 50%/contain no-repeat;transform:rotate(45deg) scale(2)}</style><p>x", "https://e.org/", 1., false);
         let s = page.visuals.iter().find_map(|v| match &**v { Visual::Box { tag, style, .. } if tag == "p" => Some(style.clone()), _ => None }).unwrap();
         let g = &s.layout;
-        assert_eq!((g.fill, s.padding[0], g.bg_fit, g.bg_repeat, g.rotate, g.scale), (Some(0xff123456), 20., 2, (false, false), 45., (2., 2.)));
+        assert_eq!((g.fill, s.padding[0], g.bg.fit(0), g.bg.repeat(0), g.bg.spot(0), g.rotate, g.scale), (Some(0xff123456), 20., css_paint::Fit::Contain, (false, false), ((0., 50.), (0., 50.)), 45., (2., 2.)));
         assert_eq!(g.shadows, [(0., 1., 2., 3., 0x80010203), (0., 0., 9., 0., 0xff123456)]);
     }
     #[test]
@@ -5190,8 +5219,8 @@ mod tests {
         let page = render_with_scripts(&format!("<!doctype html><style>{css}</style><p>x<b>y"), "https://e.org/", 1., false);
         let of = |t: &str| page.visuals.iter().find_map(|v| match &**v { Visual::Box { tag, style, .. } if tag == t => Some(style.clone()), _ => None }).unwrap();
         let (p, b) = (of("p"), of("b"));
-        assert_eq!(p.layout.bg_image, "data:image/svg+xml,<svg a='b)'></svg>");
-        assert_eq!((p.layout.bg_at_pct, p.layout.letter, p.layout.weight, b.layout.weight, b.bold, b.layout.letter), ((Some(0.), Some(50.)), 0.2, 500, 0, true, 0.2));
+        assert_eq!(p.layout.bg.urls().collect::<Vec<_>>(), ["data:image/svg+xml,<svg a='b)'></svg>"]);
+        assert_eq!((p.layout.bg.spot(0), p.layout.letter, p.layout.weight, b.layout.weight, b.bold, b.layout.letter), (((0., 0.), (0., 50.)), 0.2, 500, 0, true, 0.2));
     }
     #[test]
     fn style_sheets_paint_the_inside_of_a_drawing() {
@@ -5212,7 +5241,7 @@ mod tests {
         let html = "<style>.gauge{background-image:url(gauge@2x.png);width:738px;height:78px}</style><div class=gauge></div>";
         let page = render_with_scripts_viewport(html, "https://browserbench.org/Speedometer3.0/resources/main.css", 1., false, (1100., 680.));
         let bg = page.visuals.iter().find_map(|v| match &**v {
-            Visual::Box { tag, style, .. } if tag == "div" => Some(style.layout.bg_image.clone()),
+            Visual::Box { tag, style, .. } if tag == "div" => style.layout.bg.urls().next().map(str::to_owned),
             _ => None,
         }).unwrap();
         assert_eq!(bg, "https://browserbench.org/Speedometer3.0/resources/gauge@2x.png");

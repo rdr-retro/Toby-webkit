@@ -54,8 +54,13 @@ pub(crate) struct Geometry {
     pub nowrap: bool,
     pub max_width: Option<f32>,
     pub max_pct: Option<f32>,
-    pub radius: f32,
+    /// Esquinas desde arriba a la izquierda: ancho y alto de cada curva.
+    pub corners: [(super::css_paint::Mix, super::css_paint::Mix); 4],
+    pub bg: super::css_paint::Backdrop,
+    pub mask: super::css_paint::Backdrop,
     pub line: Option<f32>,
+    /// `line-height` sin unidad: se hereda la proporción, no los puntos.
+    pub line_part: Option<f32>,
     pub border_box: bool,
     pub auto_margin: [bool; 4],
     pub column: bool,
@@ -108,13 +113,14 @@ pub(crate) struct Geometry {
     pub origin_px: (f32, f32),
     /// `appearance: none`: sin los adornos de un control.
     pub bare: bool,
+    /// Nombre de su animación y si deja puesto el final.
+    pub motion: (Option<String>, bool),
     /// `user-select: none`: su texto no se elige con el ratón.
     pub no_pick: bool,
     /// Recortada del todo (`clip: rect(0 0 0 0)`): está, pero no se ve.
     pub clipped: [bool; 2],
     pub wrap: bool,
     pub min_pct: Option<f32>,
-    pub bg_image: String,
     /// text-transform heredado: 0 none, 1 uppercase, 2 lowercase, 3 capitalize.
     pub text_transform: u8,
     /// Letra de ancho fijo; se hereda.
@@ -156,16 +162,6 @@ pub(crate) struct Geometry {
     pub spacing: Option<f32>,
     pub collapse: bool,
     pub ratio: Option<f32>,
-    /// background-size: 0 el suyo, 1 cover, 2 contain, 3 medidas.
-    pub bg_fit: u8,
-    pub bg_size: (Option<f32>, Option<f32>),
-    pub bg_size_pct: (Option<f32>, Option<f32>),
-    pub bg_at: (f32, f32),
-    pub bg_at_pct: (Option<f32>, Option<f32>),
-    /// Se repite a lo ancho y a lo alto.
-    pub bg_repeat: (bool, bool),
-    /// Lleva `mask-image`: su fondo es la tinta de un dibujo, no un cuadro.
-    pub masked: bool,
     /// object-fit: 0 estirar, 1 contain, 2 cover, 3 none, 4 scale-down.
     pub object_fit: u8,
 }
@@ -173,15 +169,15 @@ impl Default for Geometry {
     fn default() -> Self {
         Self {
             width_pct: None, height_pct: None, min_width: 0., min_set: false, min_height: 0.,
-            nowrap: false, max_width: None, max_pct: None, radius: 0.,
-            line: None, border_box: false, auto_margin: [false; 4],
+            nowrap: false, max_width: None, max_pct: None, corners: [((0., 0.), (0., 0.)); 4], bg: Default::default(), mask: Default::default(),
+            line: None, line_part: None, border_box: false, auto_margin: [false; 4],
             column: false, gap: 0., justify: 0, items: 0, valign: 0,
             fill: None, italic: false, pre: false, position: 0,
             inset: [None; 4], inset_pct: [None; 4], opacity: 1.,
             hidden: false, overflow_hidden: false, scrolls: false, untouchable: false, pointer: false, max_height: None,
             flex_grow: 0., flex_shrink: 1., align_self: 0, order: 0,
             z_index: 0, z_set: false, shadow: None, translate: (0., 0.),
-            translate_pct: (0., 0.), weight: 0, letter: 0., rotate: 0., scale: (1., 1.), shadows: Vec::new(), origin: (0.5, 0.5), origin_px: (0., 0.), bare: false, no_pick: false, clipped: [false; 2], wrap: false, min_pct: None, bg_image: String::new(),
+            translate_pct: (0., 0.), weight: 0, letter: 0., rotate: 0., scale: (1., 1.), shadows: Vec::new(), origin: (0.5, 0.5), origin_px: (0., 0.), bare: false, motion: (None, false), no_pick: false, clipped: [false; 2], wrap: false, min_pct: None, 
             text_transform: 0,
             family: 0, mono: false, list_style: 1, list_item: false, contents: false, moves: false,
             pre_kind: 0, dots: false, off: Offsets::default(), pad_pct: [None; 4], margin_pct: [None; 4], row_gap: 0., reverse: false,
@@ -189,8 +185,8 @@ impl Default for Geometry {
             clear: 0, break_word: false, columns: Tracks::default(), rows: Tracks::default(),
             auto_columns: Tracks::default(), auto_rows: Tracks::default(), flow_column: false,
             areas: Vec::new(), cell: Default::default(), span: (1, 1), spacing: None, collapse: false,
-            ratio: None, bg_fit: 0, bg_size: (None, None), bg_size_pct: (None, None),
-            bg_at: (0., 0.), bg_at_pct: (None, None), bg_repeat: (true, true), object_fit: 0, masked: false,
+            ratio: None,
+            object_fit: 0,
         }
     }
 }
@@ -268,10 +264,7 @@ impl Style {
             "figure" => self.margin = [self.size, 40. * d, self.size, 40. * d],
             "fieldset" => {
                 self.padding = [6. * d, 12. * d, 10. * d, 12. * d];
-                self.border_style = true;
-                self.border_width = 2. * d;
-                self.border_widths = [2. * d; 4];
-                self.border_color = 0xffc0c0c0;
+                (self.border_styles, self.border_widths, self.border_colors) = ([1; 4], [2. * d; 4], [Some(0xffc0c0c0); 4]);
             }
             "li" => g.list_item = true,
             "i" | "em" | "cite" | "var" | "dfn" | "address" => g.italic = true,
@@ -295,6 +288,7 @@ impl Style {
                 let kind = el.attr("type").unwrap_or("").to_ascii_lowercase();
                 let btn = t == "button" || matches!(kind.as_str(), "submit" | "button" | "reset");
                 self.display = Display::InlineBlock;
+                g.line_part = None;
                 g.no_pick = true;
                 // La letra de los controles no es la de la página.
                 (self.size, self.bold, self.color) = (40. / 3. * d, false, 0xff000000);
@@ -306,14 +300,11 @@ impl Style {
                     self.margin = [2. * d; 4];
                 } else {
                     self.background = Some(if btn { 0xffefefef } else { 0xffffffff });
-                    self.border_style = true;
-                    self.border_width = d;
-                    self.border_widths = [d; 4];
-                    self.border_color = 0xff767676;
+                    (self.border_styles, self.border_widths, self.border_colors) = ([1; 4], [d; 4], [Some(0xff767676); 4]);
                     // Botón 1px 6px, campo 1px 2px.
                     self.padding = if btn { [2. * d, 7. * d, 2. * d, 7. * d] } else { [2. * d, 3. * d, 2. * d, 3. * d] };
-                    g.radius = if btn || t == "select" { 3. * d } else { 0. };
-                    if el.attr("disabled").is_some() { (self.color, self.border_color) = (0x4d10_1010, 0x4d76_7676) }
+                    if btn || t == "select" { g.corners = [((3. * d, 0.), (3. * d, 0.)); 4] }
+                    if el.attr("disabled").is_some() { (self.color, self.border_colors) = (0x4d10_1010, [Some(0x4d76_7676); 4]) }
                     g.border_box = btn || kind == "search";
                     if !btn && t != "select" {
                         let cols = el.attr("size").or_else(|| el.attr("cols")).and_then(|n| n.parse::<u16>().ok()).unwrap_or(20);
@@ -365,10 +356,7 @@ impl Style {
         if t == "table" {
             g.spacing = el.attr("cellspacing").and_then(|v| v.trim().parse::<f32>().ok()).map(|n| n.max(0.) * d);
             if el.attr("border").is_some_and(|b| b != "0") {
-                self.border_style = true;
-                self.border_width = d;
-                self.border_widths = [d; 4];
-                self.border_color = 0xff808080;
+                (self.border_styles, self.border_widths, self.border_colors) = ([1; 4], [d; 4], [Some(0xff808080); 4]);
             }
         }
         if let Some(bg) = el.attr("bgcolor").and_then(color) {
@@ -390,12 +378,12 @@ impl Style {
         }
     }
 
-    fn px(&self, v: &str, em: f32, d: f32, relative: f32) -> Option<f32> {
+    pub(super) fn px(&self, v: &str, em: f32, d: f32, relative: f32) -> Option<f32> {
         length(v, em / d, self.root, relative / d, self.viewport)
             .map(|p| (p * d).clamp(-100000., 100000.))
     }
     /// Un tanto por ciento, solo o con puntos en un `calc`: cuánto de cada.
-    fn share(&self, v: &str, d: f32) -> Option<(f32, f32)> {
+    pub(super) fn share(&self, v: &str, d: f32) -> Option<(f32, f32)> {
         if let Some(p) = pct_signed(v) { return Some((p, 0.)) }
         if !v.contains('%') || !v.contains('(') { return None }
         let at = |r: f32| self.px(v, self.size, d, r);
@@ -403,64 +391,10 @@ impl Style {
         // Con `min` o `max` no es una recta: se deja a quien lo mide entero.
         ((c - 2. * b + a).abs() < 0.05 && (b - a).abs() > 0.001).then_some(((b - a) / 10., a))
     }
-    fn background_repeat(&mut self, v: &str) {
-        for w in v.split_whitespace() {
-            self.layout.bg_repeat = match w {
-                "no-repeat" => (false, false),
-                "repeat-x" => (true, false),
-                "repeat-y" => (false, true),
-                "repeat" | "round" | "space" => (true, true),
-                _ => continue,
-            };
-        }
-    }
-    fn background_size(&mut self, v: &str, d: f32) {
-        let g = &mut self.layout;
-        (g.bg_fit, g.bg_size, g.bg_size_pct) = (0, (None, None), (None, None));
-        match v.trim() {
-            "cover" => return self.layout.bg_fit = 1,
-            "contain" => return self.layout.bg_fit = 2,
-            _ => {}
-        }
-        let parts: Vec<&str> = v.split_whitespace().take(2).collect();
-        let one = |s: &Self, i: usize| parts.get(i).map(|p| (s.px(p, s.size, d, 0.).filter(|n| *n >= 0. && !p.contains('%')), pct(p))).unwrap_or_default();
-        let (w, h) = (one(self, 0), one(self, 1));
-        if [w.0, w.1, h.0, h.1].iter().any(Option::is_some) {
-            (self.layout.bg_fit, self.layout.bg_size, self.layout.bg_size_pct) = (3, (w.0, h.0), (w.1, h.1));
-        }
-    }
-    fn background_position(&mut self, v: &str, d: f32) {
-        let mut found: Vec<(Option<usize>, f32, Option<f32>)> = Vec::new();
-        for w in v.split_whitespace() {
-            found.push(match w {
-                "left" => (Some(0), 0., Some(0.)),
-                "right" => (Some(0), 0., Some(100.)),
-                "top" => (Some(1), 0., Some(0.)),
-                "bottom" => (Some(1), 0., Some(100.)),
-                "center" => (None, 0., Some(50.)),
-                _ if w.ends_with('%') => match pct_signed(w) { Some(p) => (None, 0., Some(p)), None => continue },
-                _ => match self.px(w, self.size, d, 0.) { Some(n) => (None, n, None), None => continue },
-            });
-        }
-        let (mut at, mut rel) = ((0., 0.), (Some(0.), Some(0.)));
-        match found.as_slice() {
-            [] => {}
-            [(Some(1), n, p), ..] if found.len() == 1 => (at, rel) = ((0., *n), (Some(50.), *p)),
-            [(_, n, p)] => (at, rel) = ((*n, 0.), (*p, Some(50.))),
-            [a, b, ..] => {
-                let (x, y) = if a.0 == Some(1) || b.0 == Some(0) { (b, a) } else { (a, b) };
-                (at, rel) = ((x.1, y.1), (x.2, y.2));
-            }
-        }
-        (self.layout.bg_at, self.layout.bg_at_pct) = (at, rel);
-    }
     fn line_height(&mut self, v: &str, d: f32) {
-        self.layout.line = v
-            .parse::<f32>()
-            .ok()
-            .map(|n| n * self.size)
-            .or_else(|| self.px(v, self.size, d, self.size))
-            .filter(|n| n.is_finite() && *n >= 0.);
+        let ok = |n: &f32| n.is_finite() && *n >= 0.;
+        self.layout.line_part = v.parse::<f32>().ok().filter(ok);
+        self.layout.line = self.layout.line_part.map(|n| n * self.size).or_else(|| self.px(v, self.size, d, self.size)).filter(ok);
     }
     /// `inherit`, `initial` y parecidas. Cierto si ya queda resuelta.
     pub(super) fn keyword(&mut self, k: &str, v: &str, parent: &Style) -> bool {
@@ -480,7 +414,7 @@ impl Style {
             "font-style" => g.italic = f.italic,
             "font-family" => (g.mono, g.family) = (f.mono, f.family),
             "font" => (self.size, self.bold, g.italic, g.mono, g.family, g.line) = (from.size, from.bold, f.italic, f.mono, f.family, f.line),
-            "line-height" => g.line = f.line,
+            "line-height" => (g.line, g.line_part) = (f.line, f.line_part),
             "text-align" => (self.align, g.moves) = (from.align, f.moves),
             "text-transform" => g.text_transform = f.text_transform,
             "text-decoration" | "text-decoration-line" => (self.underline, self.strike) = (from.underline, from.strike),
@@ -489,9 +423,10 @@ impl Style {
             "list-style" | "list-style-type" => g.list_style = f.list_style,
             "background" | "background-color" => {
                 self.background = from.background;
-                if k == "background" { g.bg_image = f.bg_image.clone() }
+                if k == "background" { g.bg = f.bg.clone() }
             }
-            "background-image" => g.bg_image = f.bg_image.clone(),
+            "background-image" => g.bg.images = f.bg.images.clone(),
+            "mask" | "mask-image" | "-webkit-mask" | "-webkit-mask-image" => g.mask = f.mask.clone(),
             "display" => (self.display, self.display_none) = (from.display, from.display_none),
             "width" => (self.width, g.width_pct, g.off.width) = (from.width, f.width_pct, f.off.width),
             "height" => (self.height, g.height_pct, g.off.height) = (from.height, f.height_pct, f.off.height),
@@ -501,8 +436,12 @@ impl Style {
             "min-height" => g.min_height = f.min_height,
             "margin" => (self.margin, g.margin_pct, g.auto_margin) = (from.margin, f.margin_pct, f.auto_margin),
             "padding" => (self.padding, g.pad_pct) = (from.padding, f.pad_pct),
-            "border" | "border-width" | "border-style" => (self.border_style, self.border_width, self.border_widths) = (from.border_style, from.border_width, from.border_widths),
-            "border-radius" => g.radius = f.radius,
+            "border" => (self.border_styles, self.border_widths, self.border_colors) = (from.border_styles, from.border_widths, from.border_colors),
+            "border-width" => self.border_widths = from.border_widths,
+            "border-style" => self.border_styles = from.border_styles,
+            "border-color" => self.border_colors = from.border_colors,
+            "border-top" | "border-right" | "border-bottom" | "border-left" => { let i = match k { "border-top" => 0, "border-right" => 1, "border-bottom" => 2, _ => 3 }; (self.border_styles[i], self.border_widths[i], self.border_colors[i]) = (from.border_styles[i], from.border_widths[i], from.border_colors[i]) }
+            "border-radius" => g.corners = f.corners,
             "position" => g.position = f.position,
             "float" => self.float = from.float,
             "opacity" => g.opacity = f.opacity,
@@ -525,6 +464,7 @@ impl Style {
         // La URL de background-image conserva mayúsculas: las rutas
         // son sensibles a ellas (Speedometer3.0/resources/gauge@2x.png).
         let original = v;
+        if self.backdrop(k, v, d) || self.corners(k, v, d) || self.edges(k, v, d) { return }
         let mut s = v.to_ascii_lowercase();
         // De los dos colores, el de día.
         while let Some(at) = s.find("light-dark(") {
@@ -562,10 +502,6 @@ impl Style {
             "min-inline-size" => "min-width",
             "min-block-size" => "min-height",
             "max-block-size" => "max-height",
-            "border-block-start" => "border-top",
-            "border-block-end" => "border-bottom",
-            "border-inline-start" => "border-left",
-            "border-inline-end" => "border-right",
             _ => k,
         };
         match k {
@@ -678,18 +614,6 @@ impl Style {
                     _ => 0,
                 }
             }
-            "mask" | "mask-image" | "-webkit-mask" | "-webkit-mask-image" => self.layout.masked = v.contains("url("),
-            "background-size" => self.background_size(v, d),
-            "background-position" => self.background_position(v, d),
-            "background-position-x" | "background-position-y" => {
-                let (at, pct) = (self.layout.bg_at, self.layout.bg_at_pct);
-                self.background_position(v, d);
-                let g = &mut self.layout;
-                // Con una sola palabra, la medida cae en su eje: `left` y `top` valen lo mismo.
-                let one = if matches!(v, "top" | "bottom") || g.bg_at_pct.1 != Some(50.) && g.bg_at_pct.0 == Some(50.) { (g.bg_at.1, g.bg_at_pct.1) } else { (g.bg_at.0, g.bg_at_pct.0) };
-                (g.bg_at, g.bg_at_pct) = if k.ends_with('x') { ((one.0, at.1), (one.1, pct.1)) } else { ((at.0, one.0), (pct.0, one.1)) };
-            }
-            "background-repeat" => self.background_repeat(v),
             "color" => {
                 if let Some(c) = color(v) {
                     self.color = c
@@ -702,30 +626,7 @@ impl Style {
                     color(v)
                 }
             }
-            "background" | "background-color" | "background-image" => {
-                if let Some((url, _)) = v.find("url(").and_then(|at| css_url(original, at)) {
-                    self.layout.bg_image = url;
-                } else if k == "background-image" {
-                    self.layout.bg_image.clear();
-                }
-                if k == "background" {
-                    // La primera capa, sin la dirección, trae sitio, medida y repetición.
-                    let plain = match v.find("url(").and_then(|a| Some((a, css_url(v, a)?.1))) {
-                        Some((a, b)) if !v[..a].contains(',') => format!("{} {}", &v[..a], split(&v[b..], ',').first().map_or("", |s| *s)),
-                        _ => split(v, ',').first().map(|s| s.to_string()).unwrap_or_default(),
-                    };
-                    let (at, size) = plain.split_once('/').unwrap_or((&plain, ""));
-                    self.layout.bg_repeat = (true, true);
-                    self.background_repeat(&plain);
-                    self.background_position(at, d);
-                    self.background_size(size.split_whitespace().take_while(|w| !w.contains("repeat") && !w.ends_with("-box") && !matches!(*w, "scroll" | "fixed" | "local" | "space" | "round") && color(w).is_none()).take(2).collect::<Vec<_>>().join(" ").as_str(), d);
-                }
-                if let Some(c) = words().find_map(color) {
-                    self.background = Some(c)
-                } else if k == "background" {
-                    self.background = None
-                }
-            }
+            "background-color" => if let Some(c) = color(v) { self.background = Some(c) },
             "font-size" => {
                 if let Some(n) = self.px(v, parent, d, parent).filter(|n| *n >= 0.) {
                     self.size = n
@@ -864,75 +765,6 @@ impl Style {
                     }
                 }
             }
-            "border-radius" => {
-                if let Some(p) = words().next() {
-                    if let Some(n) = pct(p) {
-                        self.layout.radius = if n >= 50. {
-                            100000.
-                        } else {
-                            self.size * n / 100.
-                        };
-                    } else if let Some(n) = positive(p) {
-                        self.layout.radius = n;
-                    }
-                }
-            }
-            "border" | "border-width" | "border-style" | "border-color"
-            | "border-top" | "border-right" | "border-bottom" | "border-left"
-            | "border-top-width" | "border-right-width" | "border-bottom-width"
-            | "border-left-width" => {
-                // border-width admite shorthand de 1-4 valores por lado
-                // (12px 0 en el textarea de Google: vertical sí,
-                // horizontal no); el resto toma el primer ancho.
-                let side = match k {
-                    "border-top" | "border-top-width" => Some(0),
-                    "border-right" | "border-right-width" => Some(1),
-                    "border-bottom" | "border-bottom-width" => Some(2),
-                    "border-left" | "border-left-width" => Some(3),
-                    _ => None,
-                };
-                let widths: Vec<f32> = words()
-                    .filter_map(|a| match a {
-                        "thin" => Some(d),
-                        "medium" => Some(3. * d),
-                        "thick" => Some(5. * d),
-                        _ => positive(a),
-                    })
-                    .collect();
-                let w = widths.first().copied();
-                if let Some(c) = words().find_map(color) {
-                    self.border_color = c
-                } else if k == "border" {
-                    self.border_color = self.color
-                }
-                if k == "border-width" {
-                    if let Some(values) = quad(&widths) {
-                        self.border_widths = values;
-                    }
-                } else if let (Some(i), Some(n)) = (side, w) {
-                    self.border_widths[i] = n;
-                } else if let Some(n) = w {
-                    self.border_widths = [n; 4];
-                }
-                self.border_width = self
-                    .border_widths
-                    .into_iter()
-                    .fold(0., f32::max);
-                if matches!(k, "border" | "border-style")
-                    || side.is_some() && !k.ends_with("-width")
-                {
-                    self.border_style = words().any(|a| {
-                        matches!(
-                            a,
-                            "solid" | "dashed" | "dotted" | "inset" | "outset" | "double"
-                        )
-                    });
-                    if self.border_style && w.is_none() && self.border_width == 0. {
-                        self.border_width = 3. * d;
-                        self.border_widths = [3. * d; 4];
-                    }
-                }
-            }
             "position" => {
                 self.layout.position = match v {
                     "relative" => 1,
@@ -988,6 +820,15 @@ impl Style {
             }
             "appearance" | "-webkit-appearance" | "-moz-appearance" => self.layout.bare = v == "none",
             "user-select" | "-webkit-user-select" | "-moz-user-select" => self.layout.no_pick = v == "none",
+            "animation" | "-webkit-animation" | "animation-name" | "-webkit-animation-name" | "animation-fill-mode" | "-webkit-animation-fill-mode" => {
+                let list: Vec<&str> = split(original, ',').first().map_or(vec![], |l| split(l, ' ')).into_iter().map(str::trim).filter(|w| !w.is_empty()).collect();
+                let stays = list.iter().any(|w| matches!(*w, "forwards" | "both")) && !list.contains(&"infinite");
+                if k.ends_with("mode") { self.layout.motion.1 = stays } else {
+                    // De la forma corta, el nombre es lo que no es otra cosa.
+                    self.layout.motion.0 = list.iter().find(|w| !w.contains('(') && !w.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+') && !w.starts_with("--")) && !matches!(**w, "none" | "forwards" | "both" | "backwards" | "infinite" | "ease" | "linear" | "ease-in" | "ease-out" | "ease-in-out" | "step-start" | "step-end" | "normal" | "reverse" | "alternate" | "alternate-reverse" | "running" | "paused")).map(|w| w.trim_matches(['"', '\'']).to_owned());
+                    if !k.ends_with("name") { self.layout.motion.1 = stays }
+                }
+            }
             "clip" => self.layout.clipped[0] = v.strip_prefix("rect(").and_then(|v| v.strip_suffix(')')).is_some_and(|v| {
                 let n: Vec<f32> = v.split([' ', ',']).filter(|w| !w.is_empty()).filter_map(|w| w.trim_end_matches("px").parse().ok()).collect();
                 n.len() == 4 && (n[2] <= n[0] || n[1] <= n[3])

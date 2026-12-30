@@ -92,6 +92,12 @@ Con Speedometer se comparan todas sus páginas, también en uso (tareas añadida
 
 Lo que cambia la persona en un campo (`put` en `dom.js`) usa la propiedad de serie y no la que haya puesto un script encima: React vigila sus campos así, y si no, no se entera de que se ha escrito o marcado algo.
 
+Webs reales (Wikipedia, BBC, GitHub, MDN, El País, Rust, Debian, Hacker News, Python): se abren en Firefox y en Toby con la misma medida y se ponen lado a lado. De ahí salió lo que más se notaba: `css_paint.rs` (fondos en capas, degradados, máscaras, esquinas y bordes por lado), reglas anidadas, `@layer`, `@property`, `@supports`, `:has`, `:hover` y `:focus` (ver `moods` en `dom.rs`), `<base href>`, `line-height` sin unidad y altos mínimos en cajas flexibles. `@container` mira aún la ventana y no la caja.
+
+## Elegir texto
+
+`pick.rs`. Un sitio del texto es cuántas letras hay antes en la página, sin contar espacios: así lo elegido aguanta que cambien los renglones. En Linux el portapapeles lo lleva la propia ventana (X11), sin `xclip`. Su prueba necesita pantalla: `cargo test -- --ignored copied`.
+
 ## Avisos
 
 `desktop/notice.rs` hace la página que se ve cuando un sitio no se puede abrir. En el teléfono la enseña `WebActivity.showNotice`.

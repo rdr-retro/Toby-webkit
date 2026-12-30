@@ -98,6 +98,9 @@ fn group<'a>(s: &mut &'a str, close: char) -> Option<&'a str> {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Code(Vec<(Vec<Bit>, u8)>);
 
+/// Qué estados del ratón y del teclado le importan a alguna regla.
+pub(super) static STATES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 #[derive(Clone, Debug)]
 enum Bit {
     Tag(String), Class(String), Id(String),
@@ -108,11 +111,17 @@ enum Bit {
     Host(Vec<Bit>), Slotted(Vec<Bit>),
     /// De qué lado se cuenta, solo entre los de su etiqueta, y `an+b`.
     Nth(bool, bool, i64, i64),
+    /// `:has(…)`: cómo se llega (dentro, hijo, o detrás) y qué se busca.
+    Has(Vec<(u8, Code)>),
+    /// Con el ratón encima (1), con el teclado (2), apretado (4) o con quien tiene
+    /// el teclado dentro (8).
+    State(u8),
+    Lang(String), Rtl(bool), Hint, Must(bool), Edit(bool), Always,
     Only(bool), Root, Link, Empty, Checked, Able(bool),
     Never,
 }
 
-impl Code { fn ordered(&self) -> bool { fn bit(b: &Bit) -> bool { match b { Bit::Nth(..) | Bit::Only(_) => true, Bit::Any(l, _) => l.iter().any(Code::ordered), Bit::Host(l) | Bit::Slotted(l) => l.iter().any(bit), _ => false } } self.0.iter().any(|(l, join)| matches!(join, b'+' | b'~') || l.iter().any(bit)) } }
+impl Code { fn ordered(&self) -> bool { fn bit(b: &Bit) -> bool { match b { Bit::Nth(..) | Bit::Only(_) | Bit::Has(_) => true, Bit::Any(l, _) => l.iter().any(Code::ordered), Bit::Host(l) | Bit::Slotted(l) => l.iter().any(bit), _ => false } } self.0.iter().any(|(l, join)| matches!(join, b'+' | b'~') || l.iter().any(bit)) } }
 
 fn attribute(mut input: &str) -> Option<Bit> {
     input = input.trim();
@@ -158,9 +167,15 @@ fn nth(rule: &str) -> Option<(i64, i64)> {
 fn pseudo(name: &str, arg: Option<&str>) -> Bit {
     let (last, kind) = (name.contains("last"), name.ends_with("of-type"));
     if matches!(name, "nth-child" | "nth-of-type" | "nth-last-child" | "nth-last-of-type") { return arg.and_then(nth).map_or(Bit::Never, |(a, b)| Bit::Nth(last, kind, a, b)) }
-    if arg.is_some() { return Bit::Never }
+    match (name, arg) { ("lang", Some(l)) => return Bit::Lang(l.trim().trim_matches(['"', '\'']).to_ascii_lowercase()), ("dir", Some(d)) => return Bit::Rtl(d.trim() == "rtl"), (_, Some(_)) => return Bit::Never, _ => {} }
     match name {
-        "root" => Bit::Root,
+        "hover" | "focus" | "focus-visible" | "active" | "focus-within" => { let n = match name { "hover" => 1, "active" => 4, "focus-within" => 8, _ => 2 }; STATES.fetch_or(n, std::sync::atomic::Ordering::Relaxed); Bit::State(n) }
+        "placeholder-shown" => Bit::Hint,
+        "required" | "optional" => Bit::Must(name == "required"),
+        "read-write" | "read-only" => Bit::Edit(name == "read-write"),
+        "defined" | "valid" | "in-range" => Bit::Always,
+        "open" => Bit::Attr("open".into(), 0, String::new(), false),
+        "root" | "scope" => Bit::Root,
         "link" | "any-link" => Bit::Link,
         "empty" => Bit::Empty,
         "checked" => Bit::Checked,
@@ -199,7 +214,19 @@ fn compound(mut s: &str, depth: u8, budget: &mut usize) -> Option<(Vec<Bit>, Wei
                         };
                         bits.push(if name == "host" { Bit::Host(inner) } else { Bit::Slotted(inner) });
                     }
-                    "is" | "not" | "where" => {
+                    "has" => {
+                        let (mut list, mut most) = (vec![], (0, 0, 0));
+                        for choice in css_values::split(arg?, ',') {
+                            let c = choice.trim();
+                            let join = c.bytes().next().filter(|b| matches!(b, b'>' | b'+' | b'~')).unwrap_or(b' ');
+                            let (code, w) = compile(&tokens(c.trim_start_matches(['>', '+', '~']).trim())?, depth + 1, budget)?;
+                            list.push((join, code));
+                            most = most.max(w);
+                        }
+                        weight = (weight.0 + most.0, weight.1 + most.1, weight.2 + most.2);
+                        bits.push(Bit::Has(list));
+                    }
+                    "is" | "not" | "where" | "matches" | "-webkit-any" | "-moz-any" => {
                         let (mut list, mut most) = (vec![], (0, 0, 0));
                         for choice in css_values::split(arg?, ',') {
                             let (code, w) = compile(&tokens(choice)?, depth + 1, budget)?;
@@ -262,6 +289,14 @@ fn bit(b: &Bit, el: &Element, path: &[&Element], budget: &mut usize) -> bool {
         Bit::Link => matches!(el.tag.as_str(), "a" | "area") && el.attr("href").is_some(),
         Bit::Empty => el.children.is_empty(),
         Bit::Checked => el.attr("checked").is_some() || el.attr("selected").is_some(),
+        Bit::Has(list) => list.iter().any(|(join, code)| has(path, el, *join, code)),
+        Bit::State(n) => el.attr(super::STATE).is_some_and(|s| s.parse::<u8>().is_ok_and(|s| s & n != 0)),
+        Bit::Lang(l) => path.iter().rev().find_map(|e| e.attr("lang")).is_some_and(|v| { let v = v.to_ascii_lowercase(); v == *l || v.strip_prefix(l.as_str()).is_some_and(|r| r.starts_with('-')) }),
+        Bit::Rtl(yes) => path.iter().rev().find_map(|e| e.attr("dir")).is_some_and(|d| d.eq_ignore_ascii_case("rtl")) == *yes,
+        Bit::Hint => matches!(el.tag.as_str(), "input" | "textarea") && el.attr("placeholder").is_some() && el.attr("value").unwrap_or("").is_empty() && el.children.is_empty(),
+        Bit::Must(yes) => matches!(el.tag.as_str(), "input" | "textarea" | "select") && el.attr("required").is_some() == *yes,
+        Bit::Edit(yes) => (matches!(el.tag.as_str(), "input" | "textarea") && el.attr("readonly").is_none() && el.attr("disabled").is_none() || el.attr("contenteditable").is_some_and(|v| v != "false")) == *yes,
+        Bit::Always => true,
         Bit::Able(yes) => matches!(el.tag.as_str(), "input" | "textarea" | "select" | "button" | "option" | "fieldset") && el.attr("disabled").is_none() == *yes,
         Bit::Nth(last, kind, a, b) => {
             let Some(parent) = parent() else { return false };
@@ -282,6 +317,28 @@ fn count_to<'a>(list: impl Iterator<Item = &'a Node>, like: impl Fn(&Node) -> bo
     let mut n = 0;
     for x in list { if like(x) { n += 1; if me(x) { return Some(n) } if a == 0 && n >= b { return None } } }
     None
+}
+
+/// Hay algo dentro, o detrás, que cumple. Con un tope, por si la página es enorme.
+fn has(path: &[&Element], el: &Element, join: u8, code: &Code) -> bool {
+    fn dig<'a>(way: &mut Vec<&'a Element>, el: &'a Element, deep: bool, code: &Code, left: &mut usize) -> bool {
+        for c in &el.children {
+            let Node::Element(c) = c else { continue };
+            if *left == 0 { return false }
+            *left -= 1;
+            way.push(c);
+            let yes = test(way, &code.0, &mut 512) || deep && dig(way, c, deep, code, left);
+            way.pop();
+            if yes { return true }
+        }
+        false
+    }
+    if matches!(join, b' ' | b'>') { return dig(&mut path.to_vec(), el, join == b' ', code, &mut 5000) }
+    let Some(up) = path.len().checked_sub(2).map(|i| path[i]) else { return false };
+    let mut way = path.to_vec();
+    let last = way.len() - 1;
+    let after = up.children.iter().filter_map(|c| if let Node::Element(c) = c { Some(&**c) } else { None }).skip_while(|c| !std::ptr::eq(*c, el)).skip(1);
+    after.take(if join == b'+' { 1 } else { usize::MAX }).any(|c| { way[last] = c; test(&way, &code.0, &mut 512) })
 }
 
 fn test(path: &[&Element], parts: &[(Vec<Bit>, u8)], budget: &mut usize) -> bool {
@@ -319,6 +376,8 @@ pub(super) struct Part {
     ordered: bool,
     /// Las reglas que dicen con qué se pinta un dibujo, aparte: son pocas.
     inks: Option<Box<Part>>,
+    /// Cómo acaba cada animación.
+    ends: std::collections::HashMap<String, std::sync::Arc<Vec<(String, String, bool)>>>,
     /// Número único: la dirección de una hoja que se va la puede tener otra.
     id: u64,
 }
@@ -326,17 +385,19 @@ fn number() -> u64 { static NEXT: std::sync::atomic::AtomicU64 = std::sync::atom
 impl Part {
     /// `rules`, ya en orden de prioridad.
     pub(super) fn new(rules: Vec<Rule>) -> Part {
+        let (frames, rules): (Vec<Rule>, Vec<Rule>) = rules.into_iter().partition(|r| r.side == FRAMES);
+        let ends = frames.into_iter().map(|r| (r.selector[0].clone(), r.declarations)).collect();
         let ordered = rules.iter().any(|r| r.code.ordered());
         let ink: Vec<Rule> = rules.iter().filter(|r| r.side == 0 && r.declarations.iter().any(|d| matches!(d.0.as_str(), "fill" | "stroke" | "stroke-width" | "fill-opacity" | "stroke-opacity" | "text-anchor") || d.0 == "display" && d.1 == "none")).cloned().collect();
         let inks = (!ink.is_empty()).then(|| Box::new(Part::indexed(ink)));
         let (own, rest): (Vec<Rule>, Vec<Rule>) = rules.into_iter().partition(|r| r.side == 0);
         let mut sides: [Vec<Rule>; 3] = Default::default();
         for r in rest { sides[r.side as usize - 1].push(r) }
-        Part { sides: sides.into_iter().map(Part::indexed).collect(), ordered, inks, ..Part::indexed(own) }
+        Part { sides: sides.into_iter().map(Part::indexed).collect(), ordered, inks, ends, ..Part::indexed(own) }
     }
     fn indexed(mut rules: Vec<Rule>) -> Part {
         for r in &mut rules { r.id = number() }
-        let mut part = Part { rules: Vec::new(), by: Default::default(), any: Vec::new(), sides: Vec::new(), ordered: false, inks: None, id: number() };
+        let mut part = Part { rules: Vec::new(), by: Default::default(), any: Vec::new(), sides: Vec::new(), ordered: false, inks: None, ends: Default::default(), id: number() };
         for (i, rule) in rules.iter().enumerate() {
             match rule.selector.last().and_then(|part| key(part)) {
                 Some(k) => part.by.entry(k).or_default().push(i as u32),
@@ -393,6 +454,8 @@ impl Sheet {
     pub(super) fn inks(&self) -> bool { self.page.inks.is_some() || self.scopes.values().any(|p| p.inks.is_some()) }
     /// Solo las que dicen con qué se pinta un dibujo.
     pub(super) fn inked(&self, path: &[&Element]) -> Vec<&Rule> { self.all(path, 9) }
+    /// Lo que deja puesto una animación al acabar.
+    pub(super) fn end_of(&self, name: &str) -> Option<&[(String, String, bool)]> { self.page.ends.get(name).or_else(|| self.scopes.values().find_map(|p| p.ends.get(name))).map(|d| &d[..]) }
     pub(super) fn matching(&self, path: &[&Element]) -> Vec<&Rule> { self.all(path, 0) }
     /// 1: `::before`, 2: `::after`, 3: `::placeholder`.
     pub(super) fn beside(&self, path: &[&Element], side: usize) -> Vec<&Rule> { self.all(path, side) }
@@ -554,16 +617,95 @@ fn strip_comments(css: &str) -> String {
     out
 }
 
-fn rules(mut rest: &str, vp: Viewport, depth: u8, out: &mut Vec<Rule>, budget: &mut usize) {
+/// Las capas (`@layer`) en el orden en que se nombran, en todas las hojas.
+#[derive(Default)]
+pub(super) struct Layers { names: Vec<String>, loose: usize }
+impl Layers {
+    /// Número de una capa; las de fuera se apuntan antes que las de dentro.
+    fn id(&mut self, up: &str, name: &str) -> String {
+        let name = if name.is_empty() { self.loose += 1; format!("#{}", self.loose) } else { name.to_owned() };
+        let full = if up.is_empty() { name } else { format!("{up}.{name}") };
+        let mut part = String::new();
+        for w in full.split('.') {
+            if !part.is_empty() { part.push('.') }
+            part += w;
+            if !self.names.contains(&part) { self.names.push(part.clone()) }
+        }
+        full
+    }
+    /// Lugar de cada capa: la última manda más, y lo que va fuera de todas, más aún.
+    fn place(&self, name: &str) -> Vec<usize> {
+        // Los valores de partida, antes que nada.
+        if name == FIRST { return vec![] }
+        let mut out = Vec::new();
+        let mut end = 0;
+        while end < name.len() {
+            end = name[end..].find('.').map_or(name.len(), |i| end + i);
+            out.push(self.names.iter().position(|n| *n == name[..end]).unwrap_or(0));
+            end += 1;
+        }
+        out.push(usize::MAX);
+        out
+    }
+    /// Ordena reglas de una o varias hojas: por capa y por lo que concretan.
+    pub(super) fn sort(&self, rules: &mut [Rule]) {
+        if self.names.is_empty() { return rules.sort_by_key(|r| r.specificity) }
+        let known: std::collections::HashMap<&str, Vec<usize>> = self.names.iter().map(|n| (n.as_str(), self.place(n))).chain([("", vec![usize::MAX])]).collect();
+        rules.sort_by(|a, b| known.get(&*a.layer).cmp(&known.get(&*b.layer)).then(a.specificity.cmp(&b.specificity)));
+    }
+}
+
+/// `@supports`: lo que aquí no se hace dice que no, y la página usa su otro plan.
+fn supports(q: &str) -> bool {
+    let q = q.trim();
+    if let Some(r) = q.strip_prefix("not").filter(|r| r.starts_with([' ', '('])) { return !supports(r) }
+    let (mut parts, mut any, mut from) = (Vec::new(), false, 0);
+    let mut at = 0;
+    while at < q.len() {
+        at += boundary(&q[at..], |c| c == ' ');
+        if at >= q.len() { break }
+        if let Some(n) = [" and ", " or "].iter().find(|w| q[at..].starts_with(**w)) {
+            any |= n.trim() == "or";
+            parts.push(&q[from..at]);
+            from = at + n.len();
+            at = from;
+        } else { at += 1 }
+    }
+    parts.push(&q[from..]);
+    if parts.len() > 1 { return if any { parts.into_iter().any(supports) } else { parts.into_iter().all(supports) } }
+    if let Some(s) = q.strip_prefix("selector(") { return !s.contains("::-moz") && !s.contains("::-ms") }
+    let Some(inner) = q.strip_prefix('(').and_then(|q| q.strip_suffix(')')) else { return q.starts_with("font-") };
+    let inner = inner.trim();
+    if inner.starts_with('(') || inner.starts_with("not") || inner.starts_with("selector(") { return supports(inner) }
+    let (k, v) = inner.split_once(':').unwrap_or((inner, ""));
+    let k = k.trim();
+    !(["-moz-", "-ms-", "-webkit-touch", "-webkit-hyphens", "-webkit-overflow", "animation-timeline", "animation-range", "view-timeline", "scroll-timeline", "anchor", "position-a", "position-t", "hanging-punctuation", "offset-", "corner-shape", "text-box", "field-sizing", "interpolate-size", "backdrop-filter", "-webkit-backdrop-filter", "initial-letter"].iter().any(|p| k.starts_with(p))
+        || ["masonry", "subgrid", "-apple-system-body", "anchor(", "paint(", "sibling-"].iter().any(|p| v.contains(p)))
+}
+
+/// Dónde se está leyendo: la medida, la capa y, si van unas reglas dentro de
+/// otras, los selectores de la de fuera.
+const FRAMES: u8 = 9;
+const FIRST: &str = "#de serie";
+struct Place<'a> { vp: Viewport, layer: &'a str, up: &'a [String] }
+
+fn rules(mut rest: &str, here: &Place, depth: u8, out: &mut Vec<Rule>, layers: &mut Layers, budget: &mut usize) {
     if depth > 16 {
         return;
     }
+    let nested = !here.up.is_empty();
+    // Lo que se dice sin abrir otra regla es de la de fuera.
+    let mut loose = String::new();
     while !rest.is_empty() {
         let open = boundary(rest, |c| matches!(c, '{' | ';'));
         if open == rest.len() {
+            loose += rest;
             break;
         }
         if rest.as_bytes()[open] == b';' {
+            let said = rest[..open].trim();
+            if let Some(names) = said.strip_prefix("@layer") { for n in names.split(',') { if !n.trim().is_empty() { layers.id(here.layer, n.trim()); } } }
+            else if nested && !said.starts_with('@') { loose += said; loose.push(';') }
             rest = &rest[open + 1..];
             continue;
         }
@@ -573,24 +715,47 @@ fn rules(mut rest: &str, vp: Viewport, depth: u8, out: &mut Vec<Rule>, budget: &
         let head = rest[..open].trim();
         let body = &rest[open + 1..close];
         rest = &rest[close + 1..];
+        if nested && !loose.trim().is_empty() { add(here.up, &std::mem::take(&mut loose), here, out, budget) }
         if head.starts_with('@') {
             let header = head.to_ascii_lowercase();
-            if header.starts_with("@layer") && !header.contains(',')
-                || header.strip_prefix("@supports").is_some_and(|q| !q.trim_start().starts_with("not"))
-                || header.strip_prefix("@media").is_some_and(|q| media(q, vp))
+            if header.starts_with("@layer") {
+                let name = layers.id(here.layer, head[6..].trim());
+                rules(body, &Place { layer: &name, ..*here }, depth + 1, out, layers, budget)
+            } else if let Some(name) = header.starts_with("@property").then(|| head[9..].trim()).filter(|n| n.starts_with("--")) {
+                // Su valor de partida: lo que vale si nadie dice otra cosa.
+                if let Some(v) = parse_decls(body).into_iter().find(|d| d.0 == "initial-value") { let first = layers.id("", FIRST); add(&[":root".into()], &format!("{name}:{}", v.1), &Place { layer: &first, ..*here }, out, budget) }
+            } else if let Some(name) = header.contains("keyframes").then(|| head.split_whitespace().nth(1)).flatten() {
+                let mut at = 0;
+                while let Some(open) = body[at..].find('{').map(|i| i + at) {
+                    let Some(close) = find_close_brace(body, open) else { break };
+                    if body[at..open].split(',').any(|s| matches!(s.trim(), "to" | "100%")) {
+                        out.push(Rule { aim: 0, id: 0, selector: vec![name.trim_matches(['"', '\'']).to_owned()], code: Code(vec![]), side: FRAMES, declarations: std::sync::Arc::new(parse_decls(&body[open + 1..close])), specificity: (0, 0, 0), layer: here.layer.into() });
+                    }
+                    at = close + 1;
+                }
+            } else if header.strip_prefix("@supports").is_some_and(supports)
+                || header.strip_prefix("@media").is_some_and(|q| media(q, here.vp))
+                // Sin saber aún lo que mide la caja, se toma lo que mide la ventana.
+                || header.strip_prefix("@container").and_then(|q| q.find('(').map(|i| &q[i..])).is_some_and(|q| !q.contains("style(") && media(&q.replace("inline-size", "width").replace("block-size", "height"), here.vp))
             {
-                rules(body, vp, depth + 1, out, budget)
+                rules(body, here, depth + 1, out, layers, budget)
             }
             continue;
         }
-        let declarations = std::sync::Arc::new(parse_decls(body));
-        if declarations.is_empty() {
-            continue;
-        }
-        for part in css_values::split(head, ',') {
-            if part.len() > 8192 {
-                continue;
-            }
+        let parts: Vec<String> = css_values::split(head, ',').into_iter().map(str::trim).filter(|p| !p.is_empty() && p.len() <= 8192).flat_map(|p| {
+            if !nested { return vec![p.to_owned()] }
+            here.up.iter().map(|up| if p.contains('&') { p.replace('&', up) } else { format!("{up} {p}") }).collect()
+        }).take(2000).collect();
+        if body.contains('{') { rules(body, &Place { up: &parts, ..*here }, depth + 1, out, layers, budget) } else { add(&parts, body, here, out, budget) }
+    }
+    if nested && !loose.trim().is_empty() { add(here.up, &loose, here, out, budget) }
+}
+
+fn add(parts: &[String], body: &str, here: &Place, out: &mut Vec<Rule>, budget: &mut usize) {
+    let declarations = std::sync::Arc::new(parse_decls(body));
+    if declarations.is_empty() { return }
+    let layer: std::sync::Arc<str> = here.layer.into();
+        for part in parts {
             // Lo que se pinta antes o después de un elemento no es el elemento.
             let mut part = part.trim();
             let mut side = 0;
@@ -624,23 +789,19 @@ fn rules(mut rest: &str, vp: Viewport, depth: u8, out: &mut Vec<Rule>, budget: &
                 side,
                 declarations: declarations.clone(),
                 specificity,
+                layer: layer.clone(),
             });
         }
-    }
 }
 
-pub(super) fn stylesheet(css: &str, viewport: Viewport) -> Vec<Rule> {
+/// Las reglas de una hoja, tal como vienen: las ordena `Layers::sort`.
+pub(super) fn stylesheet(css: &str, viewport: Viewport, layers: &mut Layers) -> Vec<Rule> {
     let mut out = Vec::new();
-    rules(
-        &strip_comments(css),
-        viewport,
-        0,
-        &mut out,
-        &mut (32 * 1024 * 1024),
-    );
-    out.sort_by_key(|r| r.specificity);
+    rules(&strip_comments(css), &Place { vp: viewport, layer: "", up: &[] }, 0, &mut out, layers, &mut (32 * 1024 * 1024));
     out
 }
+#[cfg(test)]
+fn sorted(css: &str, viewport: Viewport) -> Vec<Rule> { let mut l = Layers::default(); let mut r = stylesheet(css, viewport, &mut l); l.sort(&mut r); r }
 
 #[cfg(test)]
 mod tests {
@@ -706,7 +867,7 @@ mod tests {
         let at = |i: usize| match &parent.children[i] { Node::Element(e) => &**e, _ => unreachable!() };
         let hit = |i: usize, s: &str| matches(&[&parent, at(i)], &tokens(s).unwrap());
         assert!(hit(2, "h2 + p") && !hit(3, "h2 + p") && hit(3, "h2 ~ p") && hit(3, "div > .uno + .dos") && !hit(0, "p ~ h2"));
-        let sheet = Sheet::new(Part::new(stylesheet("p{a:1} .dos{b:2} .uno.dos{c:3} .md\\:x{d:4} *{e:5} h2~p:not(.uno){f:6}", (100., 100.))).into(), Default::default(), None);
+        let sheet = Sheet::new(Part::new(sorted("p{a:1} .dos{b:2} .uno.dos{c:3} .md\\:x{d:4} *{e:5} h2~p:not(.uno){f:6}", (100., 100.))).into(), Default::default(), None);
         let mut got: Vec<String> = sheet.matching(&[&parent, at(3)]).iter().map(|r| r.declarations[0].0.clone()).collect();
         got.sort();
         assert_eq!(got, ["a", "b", "d", "e", "f"]);
@@ -743,15 +904,35 @@ mod tests {
             @media (width < 640px), print { .small {color:yellow} }
             :where(#id){color:black}
             .last {content:"/*literal*/"}"#;
-        let wide = stylesheet(css, (1024., 768.));
+        let wide = sorted(css, (1024., 768.));
         assert_eq!(
             wide.iter().map(|r| r.specificity).collect::<Vec<_>>(),
-            vec![(0, 0, 0), (0, 1, 0), (0, 1, 0), (1, 0, 0), (1, 0, 1)]
+            vec![(0, 1, 0), (1, 0, 1), (0, 0, 0), (0, 1, 0), (1, 0, 0)],
+            "lo de una capa va antes que lo de fuera"
         );
-        assert_eq!(wide[1].declarations[0].1, "green");
-        assert_eq!(wide[2].declarations[0].1, r#""/*literal*/""#);
-        let narrow = stylesheet(css, (410., 850.));
+        assert_eq!(wide[0].declarations[0].1, "green");
+        assert_eq!(wide[3].declarations[0].1, r#""/*literal*/""#);
+        let narrow = sorted(css, (410., 850.));
         assert_eq!(narrow.len(), 4);
         assert_eq!(narrow[1].declarations[0].1, "yellow");
+    }
+
+    #[test]
+    fn rules_inside_rules_layers_and_support() {
+        let css = "@layer base,top;@layer top{p{a:4}}@layer base{#x.y p{a:3} @layer in{p{a:2}}}@property --k{syntax:'*';inherits:false;initial-value:7px}\
+            .c,.d{a:1;&:hover{a:9}.e &{a:5}> b{a:6}@media (min-width:9px){a:7}@media (max-width:9px){a:8} i,&.z{a:0}}\
+            @supports (display:grid) and (not (-moz-appearance:none)){q{a:1}}@supports (backdrop-filter:blur(1px)) or (animation-timeline:view()){q{a:2}}@container box (min-width:50px){q{a:3}}";
+        let list: Vec<String> = sorted(css, (100., 100.)).iter().map(|r| format!("{}={}", r.selector.join(""), r.declarations.iter().map(|d| d.1.as_str()).collect::<Vec<_>>().join(","))).collect();
+        let at = |s: &str| list.iter().position(|x| x == s).unwrap_or_else(|| panic!("falta {s} en {list:?}"));
+        assert!(at("p=2") < at("#x.yp=3") && at("#x.yp=3") < at("p=4") && at("p=4") < at("q=1"), "{list:?}");
+        assert!(at(".c=1") < at(".c=7") && list.contains(&".e.d=5".into()) && list.contains(&".d>b=6".into()) && list.contains(&".ci=0".into()) && list.contains(&".d.z=0".into()));
+        assert!(!list.iter().any(|x| x.ends_with("=8") || x == "q=2") && at("q=3") > 0 && at(":root=7px") < at("p=2"));
+    }
+
+    #[test]
+    fn what_it_has_inside_or_after() {
+        let page = super::super::render_with_scripts("<!doctype html><style>i{color:#000}div:has(> b.x) i{color:#f00}div:has(b + u) i{letter-spacing:3px}p:not(:has(b)) i{color:#00f}i:lang(es){font-size:33px}</style><div><b class=x></b><u></u><i>1</i></div><div><p lang=es-ES><i>2</i></p></div>", "https://e.org/", 1., false);
+        let list: Vec<_> = page.visuals.iter().filter_map(|v| match &**v { super::super::Visual::Box { tag, style, .. } if tag == "i" => Some((style.color, style.layout.letter, style.size)), _ => None }).collect();
+        assert_eq!(list, [(0xffff0000, 3., 16.), (0xff0000ff, 0., 33.)]);
     }
 }

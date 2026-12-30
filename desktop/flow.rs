@@ -262,7 +262,8 @@ impl<'a> Flow<'a> {
         let e = self.edges(n, 0.0);
         let s = &elems[n].style;
         let sizes = if let Some(w) = self.asked_width(n, None, &e) {
-            (w, w)
+            // Una imagen con tope en % puede encoger, diga lo que diga su ancho.
+            (if self.replaced(n) && s.layout.max_pct.is_some() { 0.0 } else { w }, w)
         } else if self.replaced(n) {
             let (w, _) = self.natural_box(n, None, self.asked_height(n, None, &e));
             // Un campo o una imagen en % puede encoger del todo.
@@ -304,8 +305,9 @@ impl<'a> Flow<'a> {
             let mut pieces = Vec::new();
             self.pieces(n, &children[at..end], &mut pieces, &mut 0.0, true);
             let (mut line, mut word) = (0.0f32, 0.0f32);
-            let keep = self.elems[n].style.layout.nowrap;
+            let whole = self.elems[n].style.layout.nowrap;
             for p in &pieces {
+                let keep = whole && matches!(p, Piece::Box { .. });
                 let (w, space, split) = match p {
                     Piece::Word { w, space, split, .. } => (*w, *space, *split),
                     Piece::Box { frag, space, split } => (*frag as f32 / 64.0, *space, *split),
@@ -380,8 +382,13 @@ impl<'a> Flow<'a> {
             self.natural_box(n, Some(width), height).1
         } else {
             match s.display {
-                Display::Flex | Display::InlineFlex => self.flex(mark, n, width, height),
-                Display::Grid => self.grid(mark, n, width, height),
+                Display::Flex | Display::InlineFlex | Display::Grid => {
+                    let go = |s: &mut Self, h: Option<f32>| if s.elems[n].style.display == Display::Grid { s.grid(mark, n, width, h) } else { s.flex(mark, n, width, h) };
+                    let used = go(self, height);
+                    // Con un alto mínimo que no se llena, lo de dentro se reparte en él.
+                    let least = self.hold_height(n, &e, used);
+                    if height.is_none() && least > used + 0.5 { self.frags[mark].children.clear(); go(self, Some(least)) } else { used }
+                }
                 Display::Table => self.lay_table(mark, n, width, height),
                 _ => {
                     // Un elemento de flex, rejilla o tabla también: sus márgenes no salen.
@@ -656,7 +663,7 @@ impl<'a> Flow<'a> {
                         continue;
                     }
                     let frag = if measure { (self.outer_sizes(c).1 * 64.0) as usize } else { usize::MAX - c };
-                    out.push(Piece::Box { frag, space: std::mem::take(space), split: true });
+                    out.push(Piece::Box { frag, space: std::mem::take(space).abs(), split: true });
                 }
             }
         }
@@ -685,7 +692,7 @@ impl<'a> Flow<'a> {
                         let before = if blank == 0 || first { 0.0 } else if kind == 1 { gap * blank as f32 } else { gap };
                         if text.is_empty() { *space = before.max(*space); break }
                         let w = self.fonts.measure(f, &text);
-                        let before = before.max(std::mem::take(space));
+                        let before = before.max(std::mem::take(space).abs());
                         out.push(Piece::Word { node: n, text, w, space: before, split: before > 0.0 });
                         (rest, first) = (&word[end..], false);
                     }
@@ -705,25 +712,27 @@ impl<'a> Flow<'a> {
             let text = std::mem::take(word);
             let w = self.fonts.measure(f, &text);
             let space = std::mem::take(space);
-            out.push(Piece::Word { node: n, text, w, split: split || space > 0.0, space });
+            out.push(Piece::Word { node: n, text, w, split: split || space > 0.0, space: space.abs() });
         };
         for ch in raw.chars() {
             if matches!(ch, ' ' | '\n' | '\t' | '\r' | '\u{c}') {
                 flush(&mut word, split, space, out);
-                (split, *space) = (false, gap);
+                // El espacio es de quien lo escribe: si no parte líneas, por ahí no se corta.
+                split = false;
+                if *space <= 0.0 { *space = if e.style.layout.nowrap { -gap } else { gap } }
             } else if ch == '\u{200b}' || ch == '\u{ad}' {
                 flush(&mut word, split, space, out);
-                split = true;
+                split = !e.style.layout.nowrap;
             } else if is_wide(ch) {
                 flush(&mut word, split, space, out);
                 word.push(ch);
-                flush(&mut word, true, space, out);
-                split = true;
+                flush(&mut word, !e.style.layout.nowrap, space, out);
+                split = !e.style.layout.nowrap;
             } else {
                 word.push(ch);
                 if ch == '-' && word.chars().count() > 2 {
                     flush(&mut word, split, space, out);
-                    split = true;
+                    split = !e.style.layout.nowrap;
                 }
             }
         }
@@ -824,7 +833,7 @@ impl<'a> Flow<'a> {
                         _ => unreachable!(),
                     };
                     let space = if empty { 0.0 } else { space };
-                    let own_keep = match &pieces[i] { Piece::Word { node, .. } => self.elems[*node].style.layout.nowrap, _ => keep };
+                    let own_keep = matches!(pieces[i], Piece::Box { .. }) && keep;
                     if used + space + w > room + 0.1 {
                         if !empty && split && !own_keep {
                             let h = self.close_line(mark, n, &pieces, &mut line, &mut open, l - ox, room, used, y, align, strut);
@@ -852,7 +861,7 @@ impl<'a> Flow<'a> {
                                 continue;
                             }
                         }
-                        if chop && !own_keep && used + space < room {
+                        if chop && !matches!(&pieces[i], Piece::Word { node, .. } if self.elems[*node].style.layout.nowrap) && used + space < room {
                             if let Some(tail) = self.cut(&mut pieces[i], room - used - space) { pieces.insert(i + 1, tail) }
                         }
                     }
@@ -918,12 +927,23 @@ impl<'a> Flow<'a> {
             let e = &s.elems[node];
             match e.style.layout.valign { 7 => e.style.size * 0.4, 8 => -e.style.size * 0.2, _ => 0.0 }
         };
+        // Lo que sube cada pieza: lo suyo y lo de todos los elementos donde está.
+        let mut held: Vec<(usize, f32)> = open.iter().map(|o| (o.0, raise(self, o.0))).collect();
+        let mut lifts: HashMap<usize, f32> = HashMap::new();
+        for &(_, _, i) in &line {
+            match &pieces[i] {
+                Piece::Open { node, .. } => held.push((*node, raise(self, *node))),
+                Piece::Close { node } => if let Some(k) = held.iter().rposition(|h| h.0 == *node) { held.remove(k); },
+                _ => { let all: f32 = held.iter().map(|h| h.1).sum(); if all != 0.0 { lifts.insert(i, all); } }
+            }
+        }
+        let lift_of = |i: usize| lifts.get(&i).copied().unwrap_or(0.0);
         let mut boxes: Vec<(usize, f32, f32)> = Vec::new(); // pieza, alto, base
         for &(_, _, i) in &line {
             match &pieces[i] {
                 Piece::Word { node, .. } => {
                     let (h, b) = self.leading(*node);
-                    let lift = if *node == n { 0.0 } else { raise(self, *node) };
+                    let lift = lift_of(i);
                     up = up.max(b + lift);
                     down = down.max(h - b - lift);
                 }
@@ -940,7 +960,7 @@ impl<'a> Flow<'a> {
                             fr.top + (fr.ch - self.fonts.linespace(f)) / 2.0 + self.fonts.baseline(f, self.fonts.linespace(f))
                         }
                         _ => self.base_of(*frag, 0).map_or(h, |b| b - self.frags[*frag].y),
-                    } + if matches!(code, 7 | 8) { raise(self, node) } else { 0.0 };
+                    } + lift_of(i) + if matches!(code, 7 | 8) { raise(self, node) } else { 0.0 };
                     boxes.push((i, h, base));
                     if matches!(code, 2 | 6) { edge = edge.max(h) } else {
                         up = up.max(base);
@@ -974,7 +994,7 @@ impl<'a> Flow<'a> {
         for (node, from, to, first, end) in frames {
             let s = &self.elems[node].style;
             let e = self.edges(node, 0.0);
-            let shown = s.background.is_some_and(|c| c >> 24 != 0) || e.b.iter().any(|b| *b > 0.0) || !self.elems[node].bg_image.is_empty() || s.layout.shadow.is_some();
+            let shown = s.background.is_some_and(|c| c >> 24 != 0) || e.b.iter().any(|b| *b > 0.0) || !s.layout.bg.is_empty() || s.layout.shadow.is_some();
             if !shown || to <= from { continue; }
             let key = self.elems[node].font_key();
             let h = self.fonts.linespace(key);
@@ -1004,7 +1024,7 @@ impl<'a> Flow<'a> {
                         }
                     }
                     let (h, b) = self.leading(*node);
-                    let lift = if *node == n { 0.0 } else { raise(self, *node) };
+                    let lift = lift_of(i);
                     let f = self.push(Fragment { node: *node, text: Some(text.clone()), w, h, cw: w, ch: h, ..Fragment::default() });
                     self.put(mark, f, shift + x, y + up - b - lift);
                     last = Some((*node, f, x + w));

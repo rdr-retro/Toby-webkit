@@ -34,27 +34,51 @@ pub fn paint(argb: u32) -> Paint<'static> {
     p
 }
 
-pub fn round_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Path> {
+/// Cuánto se redondea cada esquina, a lo ancho y a lo alto, desde arriba a la
+/// izquierda y en el sentido del reloj.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Round([(f32, f32); 4]);
+impl From<f32> for Round { fn from(r: f32) -> Round { Round([(r, r); 4]) } }
+impl Round {
+    pub fn of(c: &[((f32, f32), (f32, f32)); 4], w: f32, h: f32) -> Round { Round(c.map(|(x, y)| ((x.0 + w * x.1 / 100.0).max(0.0), (y.0 + h * y.1 / 100.0).max(0.0)))).fit(w, h) }
+    /// Las que no caben encogen todas a la vez.
+    fn fit(self, w: f32, h: f32) -> Round {
+        let r = self.0;
+        let k = [(w, r[0].0 + r[1].0), (w, r[3].0 + r[2].0), (h, r[0].1 + r[3].1), (h, r[1].1 + r[2].1)].iter().filter(|s| s.1 > s.0).map(|s| s.0.max(0.0) / s.1).fold(1.0, f32::min);
+        Round(r.map(|c| (c.0 * k, c.1 * k)))
+    }
+    pub fn most(&self) -> f32 { self.0.iter().map(|c| c.0.min(c.1)).fold(0.0, f32::max) }
+    fn flat(&self) -> bool { self.0.iter().all(|c| c.0 < 0.5 || c.1 < 0.5) }
+    /// Las de dentro de un borde de esos anchos.
+    pub fn less(self, [t, r, b, l]: [f32; 4]) -> Round {
+        let c = |c: (f32, f32), x: f32, y: f32| ((c.0 - x).max(0.0), (c.1 - y).max(0.0));
+        Round([c(self.0[0], l, t), c(self.0[1], r, t), c(self.0[2], r, b), c(self.0[3], l, b)])
+    }
+}
+
+pub fn round_rect_path(x: f32, y: f32, w: f32, h: f32, round: impl Into<Round>) -> Option<Path> {
     if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let r = radius.clamp(0.0, w * 0.5).min(h * 0.5);
-    if r < 0.5 {
+    let round = round.into().fit(w, h);
+    if round.flat() {
         let rect = Rect::from_xywh(x, y, w, h)?;
         return Some(PathBuilder::from_rect(rect));
     }
-    const K: f32 = 0.552_284_8;
-    let k = r * K;
+    // Lo que falta para que un arco de cuarto de vuelta llegue a la punta.
+    const K: f32 = 1.0 - 0.552_284_8;
+    let [a, b, c, d] = round.0;
+    let (r, u) = (x + w, y + h);
     let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.move_to(x + a.0, y);
+    pb.line_to(r - b.0, y);
+    if b.0 > 0.0 { pb.cubic_to(r - b.0 * K, y, r, y + b.1 * K, r, y + b.1) }
+    pb.line_to(r, u - c.1);
+    if c.0 > 0.0 { pb.cubic_to(r, u - c.1 * K, r - c.0 * K, u, r - c.0, u) }
+    pb.line_to(x + d.0, u);
+    if d.0 > 0.0 { pb.cubic_to(x + d.0 * K, u, x, u - d.1 * K, x, u - d.1) }
+    pb.line_to(x, y + a.1);
+    if a.0 > 0.0 { pb.cubic_to(x, y + a.1 * K, x + a.0 * K, y, x + a.0, y) }
     pb.close();
     pb.finish()
 }
@@ -176,7 +200,8 @@ impl Canvas {
         x + w > cx0 && y + h > cy0 && x < cx1 && y < cy1
     }
 
-    pub fn push_clip(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+    pub fn push_clip(&mut self, x: f32, y: f32, w: f32, h: f32, radius: impl Into<Round>) {
+        let radius = radius.into().fit(w, h);
         let (px0, py0, px1, py1) = self.clip_bounds();
         let nx0 = x.max(px0).clamp(px0, px1);
         let ny0 = y.max(py0).clamp(py0, py1);
@@ -186,7 +211,7 @@ impl Canvas {
 
         let parent = self.round();
         let empty = nx1 <= nx0 || ny1 <= ny0;
-        let mask = if radius < 0.5 || empty {
+        let mask = if radius.flat() || empty {
             parent
         } else {
             round_rect_path(x, y, w, h, radius).and_then(|p| {
@@ -315,107 +340,122 @@ impl Canvas {
         self.fill_round_rect(x, y, w, h, 0.0, argb);
     }
 
-    fn side_trapezoids(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        [t, r, b, l]: [f32; 4],
-        color: u32,
-    ) {
-        let mut pb = PathBuilder::new();
-        if t > 0.0 {
-            pb.move_to(x, y);
-            pb.line_to(x + w, y);
-            pb.line_to(x + w - r, y + t);
-            pb.line_to(x + l, y + t);
-            pb.close();
-        }
-        if r > 0.0 {
-            pb.move_to(x + w, y);
-            pb.line_to(x + w, y + h);
-            pb.line_to(x + w - r, y + h - b);
-            pb.line_to(x + w - r, y + t);
-            pb.close();
-        }
-        if b > 0.0 {
-            pb.move_to(x, y + h);
-            pb.line_to(x + l, y + h - b);
-            pb.line_to(x + w - r, y + h - b);
-            pb.line_to(x + w, y + h);
-            pb.close();
-        }
-        if l > 0.0 {
-            pb.move_to(x, y);
-            pb.line_to(x + l, y + t);
-            pb.line_to(x + l, y + h - b);
-            pb.line_to(x, y + h);
-            pb.close();
-        }
-        if let Some(path) = pb.finish() {
-            self.fill(&path, color, FillRule::Winding);
-        }
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_box_frame(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, bg: u32, bws: [f32; 4], border_color: u32, skip_bg: bool) {
+        self.draw_frame(x, y, w, h, radius, if skip_bg { 0 } else { bg }, bws, [border_color; 4], [1; 4])
     }
 
-    /// Background + border in one pass without seams or double compositing.
+    /// Fondo y bordes, sin costuras. Cada lado, con su ancho, su color y su forma:
+    /// 1 seguido, 2 rayas, 3 puntos y 4 doble.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_box_frame(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        radius: f32,
-        bg: u32,
-        bws: [f32; 4],
-        border_color: u32,
-        skip_bg: bool,
-    ) {
-        if w <= 0.0 || h <= 0.0 || !self.intersects(x, y, w, h) {
+    pub fn draw_frame(&mut self, x: f32, y: f32, w: f32, h: f32, round: impl Into<Round>, bg: u32, bws: [f32; 4], mut tones: [u32; 4], mut forms: [u8; 4]) {
+        if w <= 0.0 || h <= 0.0 || !self.intersects(x, y, w, h) { return }
+        let round = round.into().fit(w, h);
+        let mut e = [bws[0].clamp(0.0, h), bws[1].clamp(0.0, w), bws[2].clamp(0.0, h), bws[3].clamp(0.0, w)];
+        for i in 0..4 { if forms[i] == 0 { e[i] = 0.0 } }
+        // Un lado que no mide nada no tiene color que decir.
+        let Some(first) = (0..4).find(|i| e[*i] > 0.0) else { return self.fill_round(x, y, w, h, round, bg) };
+        for i in 0..4 { if e[i] <= 0.0 { (tones[i], forms[i]) = (tones[first], forms[first]) } }
+        let same = tones.iter().all(|t| *t == tones[0]) && forms.iter().all(|f| *f == forms[0]);
+        // Bajo un borde opaco el fondo no se ve: se queda a la mitad, para que
+        // no asome por fuera al suavizar las esquinas.
+        let k = if same && forms[0] == 1 && alpha_of(tones[0]) == 255 { e.map(|v| v * 0.5) } else { [0.0; 4] };
+        self.fill_round(x + k[3], y + k[0], w - k[1] - k[3], h - k[0] - k[2], round.less(k), bg);
+        let ring = |from: [f32; 4], to: [f32; 4]| {
+            let mut p = PathBuilder::new();
+            let at = |v: [f32; 4]| round_rect_path(x + v[3], y + v[0], w - v[1] - v[3], h - v[0] - v[2], round.less(v));
+            if let Some(o) = at(from) { p.push_path(&o) }
+            if let Some(i) = at(to) { p.push_path(&i) }
+            p.finish()
+        };
+        if same && matches!(forms[0], 1 | 4) {
+            if alpha_of(tones[0]) == 0 { return }
+            let third = e.map(|v| v / 3.0);
+            let parts = if forms[0] == 4 && e.iter().any(|v| *v >= 3.0) { vec![([0.0; 4], third), (third.map(|v| v * 2.0), e)] } else { vec![([0.0; 4], e)] };
+            for (a, b) in parts { if let Some(p) = ring(a, b) { self.fill(&p, tones[0], FillRule::EvenOdd) } }
             return;
         }
-        let [t, r, b, l] = [
-            bws[0].max(0.0).min(h),
-            bws[1].max(0.0).min(w),
-            bws[2].max(0.0).min(h),
-            bws[3].max(0.0).min(w),
-        ];
-        let has_border =
-            alpha_of(border_color) != 0 && (t > 0.0 || r > 0.0 || b > 0.0 || l > 0.0);
-        let uniform = (t - r).abs() < 0.01 && (t - b).abs() < 0.01 && (t - l).abs() < 0.01;
-
-        if !has_border {
-            if !skip_bg && alpha_of(bg) > 0 {
-                self.fill_round_rect(x, y, w, h, radius, bg);
-            }
+        let even = e.iter().all(|v| (*v - e[0]).abs() < 0.01);
+        if same && even && !round.flat() {
+            let m = [e[0] / 2.0; 4];
+            if let Some(p) = round_rect_path(x + m[0], y + m[0], w - e[0], h - e[0], round.less(m)) { self.dashes(&p, e[0], tones[0], forms[0], None) }
             return;
         }
+        // Lados distintos: cada uno en su trozo, partidos por las esquinas.
+        let inner = (x + e[3], y + e[0], x + w - e[1], y + h - e[2]);
+        if !round.flat() { self.push_clip(x, y, w, h, round) }
+        for i in 0..4 {
+            if e[i] <= 0.0 || alpha_of(tones[i]) == 0 { continue }
+            if matches!(forms[i], 2 | 3) {
+                let m = e[i] / 2.0;
+                let (a, b) = match i { 0 => ((x, y + m), (x + w, y + m)), 1 => ((x + w - m, y), (x + w - m, y + h)), 2 => ((x, y + h - m), (x + w, y + h - m)), _ => ((x + m, y), (x + m, y + h)) };
+                let mut p = PathBuilder::new();
+                p.move_to(a.0, a.1);
+                p.line_to(b.0, b.1);
+                if let Some(p) = p.finish() { self.dashes(&p, e[i], tones[i], forms[i], Some((b.0 - a.0) + (b.1 - a.1))) }
+                continue;
+            }
+            let (l, t, r, b) = inner;
+            let corners = match i { 0 => [(x, y), (x + w, y), (r, t), (l, t)], 1 => [(x + w, y), (x + w, y + h), (r, b), (r, t)], 2 => [(x + w, y + h), (x, y + h), (l, b), (r, b)], _ => [(x, y + h), (x, y), (l, t), (l, b)] };
+            let mut p = PathBuilder::new();
+            p.move_to(corners[0].0, corners[0].1);
+            for c in &corners[1..] { p.line_to(c.0, c.1) }
+            p.close();
+            if let Some(p) = p.finish() { self.fill(&p, tones[i], FillRule::Winding) }
+        }
+        if !round.flat() { self.pop_clip() }
+    }
 
-        if !skip_bg && alpha_of(bg) > 0 {
-            // Bajo un borde opaco el fondo no se ve: se queda a la mitad, para
-            // que no asome por fuera al suavizar las esquinas.
-            let k = if uniform && alpha_of(border_color) == 255 { t * 0.5 } else { 0.0 };
-            self.fill_round_rect(x + k, y + k, w - 2.0 * k, h - 2.0 * k, (radius - k).max(0.0), bg);
-        }
-        if uniform {
-            let iw = w - 2.0 * t;
-            let ih = h - 2.0 * t;
-            let mut full = PathBuilder::new();
-            if let Some(op) = round_rect_path(x, y, w, h, radius) {
-                full.push_path(&op);
-            }
-            if iw > 0.0 && ih > 0.0 {
-                if let Some(ip) = round_rect_path(x + t, y + t, iw, ih, (radius - t).max(0.0)) {
-                    full.push_path(&ip);
-                }
-            }
-            if let Some(ring) = full.finish() {
-                self.fill(&ring, border_color, FillRule::EvenOdd);
-            }
-        } else {
-            self.side_trapezoids(x, y, w, h, [t, r, b, l], border_color);
-        }
+    fn fill_round(&mut self, x: f32, y: f32, w: f32, h: f32, round: Round, argb: u32) {
+        if alpha_of(argb) == 0 || w <= 0.0 || h <= 0.0 || !self.intersects(x, y, w, h) { return }
+        if round.flat() { self.plain_rect(x, y, w, h, argb) } else if let Some(p) = round_rect_path(x, y, w, h, round) { self.fill(&p, argb, FillRule::Winding) }
+    }
+
+    /// Un borde a rayas (2) o a puntos (3). Con `len`, encajan de punta a punta.
+    fn dashes(&mut self, path: &Path, wide: f32, argb: u32, form: u8, len: Option<f32>) {
+        let (on, step) = if form == 3 { if wide < 2.0 { (wide, wide * 2.0) } else { (0.01, wide * 2.0) } } else { (wide * 2.0, wide * 2.0 + (wide * 1.5).max(2.0)) };
+        let step = len.filter(|l| *l > on + step).map_or(step, |l| { let l = l - if on < 0.1 { wide } else { on }; l / (l / step).round().max(1.0) });
+        let from = if on < 0.1 && len.is_some() { -wide / 2.0 } else { 0.0 };
+        let round = on < 0.1;
+        let stroke = tiny_skia::Stroke { width: wide, line_cap: if round { tiny_skia::LineCap::Round } else { tiny_skia::LineCap::Butt }, dash: tiny_skia::StrokeDash::new(vec![on, (step - on).max(0.1)], from), ..Default::default() };
+        let mask = self.mask_for(path.bounds().outset(wide, wide).unwrap_or(path.bounds()));
+        self.pixmap.stroke_path(path, &paint(argb), &stroke, Transform::identity(), mask.as_deref());
+    }
+
+    /// Un rectángulo pintado con un degradado.
+    pub fn fill_shader(&mut self, (x, y, w, h): (f32, f32, f32, f32), shader: tiny_skia::Shader) {
+        let c = self.clip_bounds();
+        let Some(r) = Rect::from_ltrb(x.max(c.0), y.max(c.1), (x + w).min(c.2), (y + h).min(c.3)) else { return };
+        let mask = self.mask_for(r);
+        self.pixmap.fill_rect(r, &Paint { shader, anti_alias: true, ..Default::default() }, Transform::identity(), mask.as_deref());
+    }
+
+    fn part(&self, (x, y, w, h): (f32, f32, f32, f32)) -> (usize, usize, usize, usize) {
+        let (l, t) = (x.floor().max(0.0) as usize, y.floor().max(0.0) as usize);
+        (l.min(self.width() as usize), t.min(self.height() as usize), ((x + w).ceil().max(0.0) as usize).min(self.width() as usize), ((y + h).ceil().max(0.0) as usize).min(self.height() as usize))
+    }
+    /// Deja solo lo que tapa otro lienzo, dentro de un trozo.
+    pub fn keep(&mut self, sheet: &Canvas, at: (f32, f32, f32, f32)) {
+        let (l, t, r, b) = self.part(at);
+        let wide = self.width() as usize;
+        let d = self.pixmap.data_mut();
+        for y in t..b { for i in (y * wide + l)..(y * wide + r.max(l)) {
+            let a = sheet.pixmap.data()[i * 4 + 3] as u32;
+            if a < 255 { for v in &mut d[i * 4..i * 4 + 4] { *v = div255(*v as u32 * a) as u8 } }
+        } }
+    }
+    /// Pone encima un trozo de otro lienzo, más o menos transparente.
+    pub fn fade_part(&mut self, top: &Canvas, alpha: f32, at: (f32, f32, f32, f32)) {
+        let k = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let (l, t, r, b) = self.part(at);
+        let wide = self.width() as usize;
+        let d = self.pixmap.data_mut();
+        for y in t..b { for i in (y * wide + l)..(y * wide + r.max(l)) {
+            let s = &top.pixmap.data()[i * 4..i * 4 + 4];
+            if s[3] == 0 { continue }
+            let rest = 255 - div255(s[3] as u32 * k);
+            for c in 0..4 { d[i * 4 + c] = (div255(s[c] as u32 * k) + div255(d[i * 4 + c] as u32 * rest)).min(255) as u8 }
+        } }
     }
 
     /// Pone encima un lienzo girado y escalado alrededor de un punto.
@@ -454,7 +494,7 @@ impl Canvas {
         let color = color | 0xff00_0000;
         for row in y0..y1 {
             let py = row as f32 + 0.5;
-            let at = |p: i32| { let px = p as f32 + 0.5; if far(px, py, (x, y, x + w, y + h), own) < -0.5 { 0 } else { look(far(px, py, (l, t, r, b), rad)) } };
+            let at = |p: i32| { let px = p as f32 + 0.5; let cover = (0.5 + far(px, py, (x, y, x + w, y + h), own)).clamp(0.0, 1.0); if cover <= 0.0 { 0 } else { (look(far(px, py, (l, t, r, b), rad)) as f32 * cover) as u32 } };
             // De la parte recta de la caja no se ve nada: se salta.
             let inside = py > y + own + 1.0 && py < y + h - own - 1.0;
             let (a, z) = if inside { ((x.ceil() as i32 + 1).clamp(x0, x1.max(x0)), ((x + w).floor() as i32 - 1).clamp(x0, x1.max(x0))) } else { (x1, x1) };
@@ -474,8 +514,9 @@ impl Canvas {
         y: f32,
         w: f32,
         h: f32,
-        radius: f32,
+        radius: impl Into<Round>,
     ) -> bool {
+        let radius = radius.into();
         if w < 1.0 || h < 1.0 || !self.intersects(x, y, w, h) {
             return false;
         }
@@ -494,9 +535,9 @@ impl Canvas {
             cache.insert(name.clone(), pm);
         }
         let Some(pm) = cache.get(&name) else { return false };
-        if radius >= 0.5 { self.push_clip(x, y, w, h, radius) }
+        if !radius.flat() { self.push_clip(x, y, w, h, radius) }
         self.copy(pm, x.round() as i32, y.round() as i32);
-        if radius >= 0.5 { self.pop_clip() }
+        if !radius.flat() { self.pop_clip() }
         true
     }
 
