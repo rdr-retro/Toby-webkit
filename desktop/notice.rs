@@ -7,7 +7,8 @@ fn reason(error: &str, host: &str) -> (&'static str, String, &'static [&'static 
     // Un corte a mitad del saludo no dice nada de la seguridad del sitio.
     let low = error.to_lowercase();
     let cut = code == 35 && ["recv failure", "send failure", "reset", "reinicializada", "unexpected eof", "syscall"].iter().any(|w| low.contains(w));
-    match if cut { 56 } else { code } {
+    let code = if cut { 56 } else { code };
+    match code {
         6 | 5 => ("No se encuentra este sitio", format!("No existe ningún sitio en «{host}», o no hay conexión a Internet."), &["Comprueba que la dirección está bien escrita.", "Comprueba que tienes conexión a Internet."]),
         7 => ("No se puede conectar", format!("«{host}» existe, pero no acepta la conexión."), &["Puede estar apagado o caído: prueba dentro de un rato.", "Comprueba tu conexión y tu cortafuegos."]),
         28 => ("El sitio tarda demasiado", format!("«{host}» no ha contestado a tiempo."), &["Prueba dentro de un rato.", "Comprueba que tu conexión funciona con otra página."]),
