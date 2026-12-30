@@ -956,7 +956,7 @@ pub fn fetch(u: &str) -> Option<String> {
     if let Some(d) = u.strip_prefix("data:") { let (m, b) = d.split_once(',')?; let b = super::page::decode_percent(b); return Some(if m.ends_with(";base64") { String::from_utf8_lossy(&unb64(&String::from_utf8_lossy(&b))?).into_owned() } else { String::from_utf8_lossy(&b).into_owned() }) }
     if !(u.starts_with("https://") || u.starts_with("http://")) || u.chars().any(|c| c.is_control() || c == '\\') { return None }
     let r = crate::android::http_request("GET", u, &[], b"", true, 5000, 20000).ok()?;
-    ((200..300).contains(&(r.status as i32)) && r.body.len() <= 12_000_000).then(|| { let b = r.body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&r.body); String::from_utf8_lossy(b).into_owned() })
+    ((200..300).contains(&(r.status as i32)) && r.body.len() <= 40_000_000).then(|| { let b = r.body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&r.body); String::from_utf8_lossy(b).into_owned() })
 }
 fn decode_percent(s: &str) -> Vec<u8> { let b = s.as_bytes(); let (mut o, mut i) = (vec![], 0); while i < b.len() { if b[i] == b'%' { if let Some(v) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) { o.push(v); i += 3; continue } } o.push(b[i]); i += 1 } o }
 /// Ha llegado un script: si va en fila, espera a los que se pusieron antes.
