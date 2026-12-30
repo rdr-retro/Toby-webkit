@@ -209,7 +209,7 @@ impl Dom {
             TEXT => Some(Tree::Text(n.text.text())),
             ELEMENT | DOCUMENT | FRAGMENT => {
                 let mut children: Vec<Tree> = n.kids.iter().filter_map(|k| self.export(*k)).collect();
-                if &*n.name == "iframe" { children.clear(); if let Some(d) = n.inner { children.extend(self.n(d).kids.iter().filter_map(|k| self.export(*k))) } }
+                if &*n.name == "iframe" { children.clear() }
                 Some(Tree::Element(Element { handle: Some(handle(i)), tag: n.name.to_string(), attrs: n.attrs.iter().filter(|(k, _)| n.typed.is_none() || &**k != "value").map(|(k, v)| (k.to_string(), v.to_string())).chain(n.typed.iter().map(|v| ("value".to_owned(), v.to_string()))).collect(), children }))
             }
             _ => None,
@@ -465,7 +465,12 @@ fn style_text(d: &[(String, String, bool)]) -> String { d.iter().map(|(k, v, i)|
 // --- Funciones que usa dom.js ---------------------------------------------
 
 /// Todo lo de la página que no es el núcleo de JavaScript.
-pub struct Data { pub dom: Dom, pub protos: Vec<HashMap<Rc<str>, Id>>, pub bases: Vec<[Option<Id>; 12]>, pub focus: Option<N>, pub paths: HashMap<String, Option<Rc<Vec<Path>>>>, pub more: Box<dyn std::any::Any> }
+pub struct Data { pub dom: Dom, pub protos: Vec<HashMap<Rc<str>, Id>>, pub bases: Vec<[Option<Id>; 12]>, pub focus: Option<N>, pub paths: HashMap<String, Option<Rc<Vec<Path>>>>, pub more: Box<dyn std::any::Any>,
+    /// Documentos con alguien que observa sus cambios.
+    pub watching: std::collections::HashSet<u16>,
+    /// Documento del mundo de JavaScript actual.
+    pub doc_of: fn(&mut Vm) -> N,
+}
 
 pub fn data(vm: &mut Vm) -> &mut Data { vm.data.downcast_mut().expect("página") }
 pub fn dom(vm: &mut Vm) -> &mut Dom { &mut data(vm).dom }
@@ -530,10 +535,14 @@ pub fn install(vm: &mut Vm, h: Id) {
     });
     on!(h, "make", 3, |vm, c| { let v = c.a(vm, 0); let d = need(vm, &v)?; let kind = vm.to_num(&c.a(vm, 1))? as u8; let s = vm.to_str(&c.a(vm, 2))?; let dm = dom(vm); let i = match kind { TEXT => dm.text_node(s, d), COMMENT => { let i = dm.add(COMMENT, "#comment", d); dm.m(i).text = s; i } DOCTYPE => dm.add(DOCTYPE, &s.text(), d), _ => dm.add(FRAGMENT, "#document-fragment", d) }; Ok(wrap(vm, i)) });
     on!(h, "parseDoc", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; let t = crate::web::parse_document(&s); let i = dom(vm).document(&t); let mut all = vec![i]; let dm = dom(vm); while let Some(k) = all.pop() { dm.m(k).spent = true; all.extend(dm.n(k).kids.iter().copied()) } Ok(wrap(vm, i)) });
-    on!(h, "focus", 1, |vm, c| { let v = c.a(vm, 0); let n = node(vm, &v); if c.n > 0 { data(vm).focus = n } let f = data(vm).focus.filter(|f| dom(vm).connected(*f)); Ok(wrap_opt(vm, f)) });
-    on!(h, "watch", 1, |vm, c| { let w = c.a(vm, 0).truth(); dom(vm).watched = w; Ok(Undef) });
+    on!(h, "focus", 1, |vm, c| { let v = c.a(vm, 0); let n = node(vm, &v); if c.n > 0 { data(vm).focus = n } let me = (data(vm).doc_of)(vm); let f = data(vm).focus.filter(|f| { let d = dom(vm); d.connected(*f) && d.n(*f).doc == me }); Ok(wrap_opt(vm, f)) });
+    on!(h, "watch", 1, |vm, c| { let w = c.a(vm, 0).truth(); let r = vm.realm; let d = data(vm); if w { d.watching.insert(r); } else { d.watching.remove(&r); } d.dom.watched = !d.watching.is_empty(); Ok(Undef) });
     on!(h, "changes", 0, |vm, _| {
-        let l = std::mem::take(&mut dom(vm).changes);
+        // Cada mundo recoge solo lo de su documento.
+        let me = (data(vm).doc_of)(vm);
+        let all = std::mem::take(&mut dom(vm).changes);
+        let (l, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|x| { let d = dom(vm); x.on == me || d.n(x.on).doc == me });
+        dom(vm).changes = rest;
         let mut out = vec![];
         for x in l {
             let o = vm.object();

@@ -33,9 +33,6 @@ pub enum Act {
     Layout(Vec<(String, [f32; 4])>),
     /// Imágenes que ya han llegado, con su medida.
     Images(Vec<(String, u32, u32)>),
-    /// Mensaje de otro marco: texto en JSON, origen y de quién.
-    Message { data: String, origin: String, from: u64, ports: Vec<u64> },
-    Port { to: u64, data: String },
 }
 
 pub enum Msg {
@@ -48,12 +45,13 @@ pub enum Msg {
     Image(N, u32, u32),
     /// Módulos que faltaban, y quién los espera: un `<script>` o un `import()`.
     Modules(u16, Option<N>, u32, String, Vec<loader::Found>),
+    Worker(u16, u64, String, Option<String>),
     Close,
 }
 
 /// Algo que la página pide a la ventana.
 #[derive(Debug, Clone)]
-pub enum Wish { ScrollTo(f32), Reveal(String), Focus(Option<String>), Copy(String), Back(i32), Message { to: String, data: String, target: String, ports: Vec<u64> }, Port { to: u64, data: String } }
+pub enum Wish { ScrollTo(f32), Reveal(String), Focus(Option<String>), Copy(String), Back(i32) }
 
 /// Lo que cambia en la página.
 pub struct Update {
@@ -69,14 +67,35 @@ pub struct Update {
     pub url: Option<String>,
 }
 
-pub type Show = Box<dyn FnMut(&Tree, &str, (usize, usize), Vec<String>, Option<(f32, f32)>) -> crate::web::Page + Send>;
+/// Documento de un `<iframe>`, para dibujarlo dentro de su caja.
+pub struct FrameView { pub handle: String, pub tree: Tree, pub base: String, pub size: (f32, f32), pub quirks: bool, pub still: bool }
+
+pub type Show = Box<dyn FnMut(&Tree, &str, (usize, usize), Vec<String>, Option<(f32, f32)>, Vec<FrameView>) -> crate::web::Page + Send>;
 
 pub struct Live { pub inbox: Receiver<Msg>, pub post: Sender<Msg>, pub updates: Sender<Update>, pub show: Show }
 
 struct Timer { id: u32, at: f64, seq: u64, f: Val, args: Vec<Val>, every: Option<f64>, realm: u16, depth: u8 }
 
 /// Un documento con su mundo de JavaScript: la página, o un marco de su sitio.
-struct World { doc: N, url: String, phase: &'static str, current: Option<N>, host: Option<N>, base_view: bool }
+#[derive(Default)]
+struct World {
+    doc: N, url: String, phase: &'static str, current: Option<N>,
+    /// El `<iframe>` que lo tiene, si no es la página.
+    host: Option<N>,
+    /// De qué sitio es. Uno opaco lleva un nombre único: solo es igual a lo que
+    /// él mismo escribe en sus marcos.
+    origin: String, opaque: bool,
+    /// Un marco con `sandbox` puede no dejar que haya scripts.
+    mute: bool,
+    cookies: String, size: (f32, f32), quirks: bool,
+    /// Su marco ya muestra otra cosa.
+    dead: bool,
+    /// Es un `Worker`: quién lo ha creado.
+    owner: Option<u16>,
+}
+/// La ventana de la página, donde las de los marcos van por su `<iframe>`.
+const TOP: N = N::MAX;
+const MOST_WORLDS: usize = 60;
 
 #[derive(Default)]
 pub struct Page {
@@ -99,21 +118,22 @@ pub struct Page {
     calls: HashMap<u32, (Val, u16)>,
     flying: usize,
     view: (f32, f32),
-    quirks: bool,
     rects: HashMap<N, [f32; 4]>,
     scrolls: HashMap<N, f32>,
     size: (usize, usize),
     frames: HashMap<N, u16>,
-    blocked: HashSet<N>,
-    cookies: String,
     tasks: VecDeque<Task>,
     next_port: u64,
+    /// Los dos mundos que tienen los extremos de un puerto.
+    ports: HashMap<u64, (u16, u16)>,
+    /// Se está atendiendo a algo que ha hecho la persona.
+    gesture: bool,
     pub modules: HashMap<u16, loader::Known>,
     /// Scripts bajados antes de que les toque.
     early: HashMap<String, Option<String>>,
     failed: bool,
 }
-enum Task { Frame(N, u16), Src(N, u16), Image(N, u16), Load(u16, String, u32) }
+enum Task { Frame(N, u16), Go(N, String, Option<(String, Vec<u8>)>), Src(N, u16), Image(N, u16), Load(u16, String, u32), Worker(u16, u64, String, Option<String>) }
 
 const HORIZON: f64 = 1500.0;
 const MOST_FLYING: usize = 8;
@@ -149,37 +169,69 @@ fn host(vm: &mut Vm, h: Id) {
     on!("origin0", 0, |_, _| Ok(Num(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0))));
     on!("log", 2, |vm, c| { let (a, b) = (vm.text(&c.a(vm, 0))?, vm.text(&c.a(vm, 1))?); note(vm, format!("{a}: {b}")); if a == "error" { page(vm).failed = true } Ok(Undef) });
     on!("document", 0, |vm, _| { let d = world(vm).doc; Ok(wrap(vm, d)) });
-    on!("viewOf", 1, |vm, c| { let n = need(vm, c, 0)?; let r = page(vm).worlds.iter().position(|w| w.doc == n); Ok(r.map_or(Null, |r| Obj(vm.realms[r].global))) });
+    on!("viewOf", 1, |vm, c| { let n = need(vm, c, 0)?; let r = page(vm).worlds.iter().position(|w| w.doc == n); let r = r.filter(|r| same(vm, *r as u16)); Ok(r.map_or(Null, |r| Obj(vm.realms[r].global))) });
     on!("url", 1, |vm, c| { let n = need(vm, c, 0)?; let u = page(vm).worlds.iter().find(|w| w.doc == n).map(|w| w.url.clone()); Ok(js(&u.unwrap_or("about:blank".into()))) });
     on!("setUrl", 1, |vm, c| { let u = vm.text(&c.a(vm, 0))?; world(vm).url = u.clone(); if vm.realm == 0 { page(vm).new_url = Some(u) } Ok(Undef) });
-    on!("origin", 0, |vm, _| { let u = world(vm).url.clone(); Ok(js(&net::origin(&u).unwrap_or("null".into()))) });
+    on!("origin", 0, |vm, _| { let w = world(vm); Ok(js(if w.opaque { "null" } else { &w.origin })) });
     on!("phase", 0, |vm, _| Ok(js(world(vm).phase)));
-    on!("quirks", 0, |vm, _| Ok(Bool(page(vm).quirks)));
+    on!("quirks", 0, |vm, _| Ok(Bool(world(vm).quirks)));
     on!("referrer", 0, |_, _| Ok(js("")));
     on!("current", 0, |vm, _| { let n = world(vm).current; Ok(n.map_or(Null, |n| wrap(vm, n))) });
     on!("agent", 0, |vm, _| { let v = page(vm).view; Ok(js(crate::web::user_agent(v))) });
     on!("cores", 0, |_, _| Ok(Num(std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) as f64)));
-    on!("view", 0, |vm, _| { let v = page(vm).view; Ok(vm.array(vec![Num(v.0 as f64), Num(v.1 as f64)])) });
+    on!("view", 0, |vm, _| { let v = room(vm); Ok(vm.array(vec![Num(v.0 as f64), Num(v.1 as f64)])) });
     on!("screen", 0, |vm, _| { let v = page(vm).view; Ok(vm.array(vec![Num(v.0 as f64), Num(v.1 as f64)])) });
     on!("ratio", 0, |vm, _| Ok(Num(if page(vm).view.0 <= 600.0 { 2.0 } else { 1.0 })));
-    on!("media", 1, |vm, c| { let q = vm.text(&c.a(vm, 0))?; let v = page(vm).view; Ok(Bool(crate::web::css_selectors::media(&q, v))) });
+    on!("media", 1, |vm, c| { let q = vm.text(&c.a(vm, 0))?; let v = room(vm); Ok(Bool(crate::web::css_selectors::media(&q, v))) });
     on!("cookie", 1, |vm, c| {
-        if c.n == 0 { let t = page(vm).cookies.clone(); return Ok(js(&t)) }
+        if c.n == 0 { let t = world(vm).cookies.clone(); return Ok(js(&t)) }
         let v = vm.text(&c.a(vm, 0))?;
+        if world(vm).opaque { return Ok(Undef) }
         if v.len() > 4096 || v.chars().any(char::is_control) || page(vm).effects.cookies.len() >= 64 { return Ok(Undef) }
         let Some((name, _)) = v.split(';').next().unwrap_or("").split_once('=') else { return Ok(Undef) };
         let name = name.trim().to_owned();
         let old = v.to_ascii_lowercase().split(';').skip(1).any(|a| { let a = a.trim(); a.strip_prefix("max-age=").is_some_and(|n| n.trim().parse::<i64>().is_ok_and(|n| n <= 0)) || a.strip_prefix("expires=").is_some_and(|d| d.contains("1970") || d.contains("-70 ")) });
-        let p = page(vm);
+        let p = world(vm);
         let mut list: Vec<String> = p.cookies.split("; ").filter(|x| !x.is_empty() && x.split('=').next() != Some(&name)).map(str::to_owned).collect();
         if !old { list.push(v.split(';').next().unwrap_or("").trim().to_owned()) }
         p.cookies = list.join("; ");
-        p.effects.cookies.push(v);
+        if vm.realm == 0 { page(vm).effects.cookies.push(v) } else if page(vm).live { let u = world(vm).url.clone(); crate::android::store_cookies(&u, &[v]) }
         Ok(Undef)
     });
-    on!("go", 1, |vm, c| { let u = vm.text(&c.a(vm, 0))?; if vm.realm == 0 { page(vm).effects.navigation = Some(u) } Ok(Undef) });
+    on!("go", 1, |vm, c| { let u = vm.text(&c.a(vm, 0))?; go(vm, u); Ok(Undef) });
     on!("back", 1, |vm, c| { let n = vm.to_num(&c.a(vm, 0))? as i32; page(vm).wishes.push(Wish::Back(n)); Ok(Undef) });
-    on!("submit", 2, |vm, c| { let n = need(vm, c, 0)?; page(vm).effects.submit = Some(dom::handle(n)); Ok(Undef) });
+    // `new Worker(…)`: da el número del puerto por el que se habla con él.
+    on!("worker", 3, |vm, c| {
+        let (u, name) = (vm.text(&c.a(vm, 0))?, vm.text(&c.a(vm, 2))?);
+        let text = c.a(vm, 1);
+        let text = if text.nullish() { None } else { Some(vm.text(&text)?) };
+        if page(vm).worlds.len() >= MOST_WORLDS { return Ok(Num(0.0)) }
+        let me = vm.realm;
+        let doc = dom(vm).document(&crate::web::parse_document(""));
+        let w = world(vm);
+        let w = World { doc, url: u.clone(), phase: "complete", origin: w.origin.clone(), opaque: w.opaque, size: w.size, owner: Some(me), ..World::default() };
+        let r = open_world(vm, w);
+        if std::env::var_os("TOBY_REGISTRO").is_some() { eprintln!("  [worker] {}", u.chars().take(160).collect::<String>()) }
+        let id = { let p = page(vm); p.next_port += 1; let id = p.next_port; p.ports.insert(id, (me, r)); id };
+        let f = helper(vm, r, "toWorker")?;
+        with(vm, r, |vm| vm.call(&f, &Undef, &[Num(id as f64), js(&name)]))?;
+        page(vm).tasks.push_back(Task::Worker(r, id, u, text));
+        Ok(Num(id as f64))
+    });
+    on!("drop", 1, |vm, c| { let k = vm.text(&c.a(vm, 0))?; let k = vm.names.of(&k); let g = vm.realms[vm.realm as usize].global; vm.o(g).props.remove(k); Ok(Undef) });
+    on!("workerStop", 1, |vm, c| { let id = vm.to_num(&c.a(vm, 0))? as u64; if let Some((_, r)) = page(vm).ports.get(&id).copied() { stop_world(vm, r) } Ok(Undef) });
+    // `importScripts`: espera a tenerlo y lo ejecuta ahí mismo.
+    on!("importScript", 1, |vm, c| { let u = vm.text(&c.a(vm, 0))?; let secure = world(vm).url.starts_with("https:"); let code = if secure && u.starts_with("http:") { None } else { fetch(&u) }; match code { Some(t) => { vm.eval_script(&t, &u)?; Ok(Bool(true)) } None => Ok(Bool(false)) } });
+    // Lo que hace un enlace o un formulario dentro de un marco.
+    on!("framed", 0, |vm, _| Ok(Bool(vm.realm != 0)));
+    on!("frameGo", 4, |vm, c| { let (u, t) = (vm.text(&c.a(vm, 0))?, vm.text(&c.a(vm, 1))?.to_ascii_lowercase()); let b = c.a(vm, 2); let body = if b.nullish() { None } else { let k = vm.text(&c.a(vm, 3))?; Some((k, bytes_of(vm, &b))) }; if matches!(t.as_str(), "_blank" | "_top") || t == "_parent" && window_parent(vm, vm.realm) == 0 { if page(vm).gesture && body.is_none() && net::origin(&u).is_some() { page(vm).effects.navigation = Some(u) } return Ok(Undef) } if let Some(h) = world(vm).host { page(vm).tasks.push_back(Task::Go(h, u, body)) } Ok(Undef) });
+    on!("farGet", 2, |vm, c| { let n = vm.to_num(&c.a(vm, 0))? as N; let k = vm.text(&c.a(vm, 1))?; far_get(vm, n, &k) });
+    on!("farGone", 1, |vm, c| { let n = vm.to_num(&c.a(vm, 0))? as N; Ok(Bool(n != TOP && !dom(vm).connected(n))) });
+    on!("farGo", 2, |vm, c| { let n = vm.to_num(&c.a(vm, 0))? as N; let u = vm.text(&c.a(vm, 1))?; if n == TOP { if page(vm).gesture && net::origin(&u).is_some() { page(vm).effects.navigation = Some(u) } } else { page(vm).tasks.push_back(Task::Go(n, u, None)) } Ok(Undef) });
+    on!("farPost", 4, |vm, c| { let n = vm.to_num(&c.a(vm, 0))? as N; let v = c.a(vm, 1); let l = vm.list(&c.a(vm, 2))?; let t = vm.text(&c.a(vm, 3))?; far_post(vm, n, &v, l, &t)?; Ok(Undef) });
+    // `ventana.postMessage(…)`: quien lo manda es quien llama, no la ventana.
+    on!("post", 3, |vm, c| { let me = window_id(vm, vm.realm); let from = caller(vm); let a = [Num(me as f64), c.a(vm, 0), c.a(vm, 1), c.a(vm, 2)]; with(vm, from, |vm| { let f = helper(vm, from, "sendOut")?; vm.call(&f, &Undef, &a) }) });
+    on!("submit", 2, |vm, c| { let n = need(vm, c, 0)?; if vm.realm == 0 { page(vm).effects.submit = Some(dom::handle(n)) } Ok(Undef) });
     on!("copy", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; page(vm).wishes.push(Wish::Copy(s)); Ok(Undef) });
     on!("focused", 1, |vm, c| { let v = c.a(vm, 0); let n = node(vm, &v).map(dom::handle); page(vm).wishes.push(Wish::Focus(n)); Ok(Undef) });
     on!("reveal", 1, |vm, c| { let n = need(vm, c, 0)?; page(vm).wishes.push(Wish::Reveal(dom::handle(n))); Ok(Undef) });
@@ -189,8 +241,8 @@ fn host(vm: &mut Vm, h: Id) {
     on!("laid", 0, |vm, _| Ok(Bool(!page(vm).rects.is_empty())));
     // Abierta en una ventana que aún no ha dicho dónde está cada cosa.
     on!("unlaid", 0, |vm, _| { let p = page(vm); Ok(Bool(p.live && p.rects.is_empty())) });
-    on!("rect", 1, |vm, c| { let n = need(vm, c, 0)?; let r = page(vm).rects.get(&n).copied().unwrap_or([0.0; 4]); let y = scroll_y(vm); Ok(vm.array(vec![Num(r[0] as f64), Num(r[1] as f64 - y), Num(r[2] as f64), Num(r[3] as f64)])) });
-    on!("fromPoint", 2, |vm, c| { let (x, y) = (vm.to_num(&c.a(vm, 0))? as f32, (vm.to_num(&c.a(vm, 1))? + scroll_y(vm)) as f32); let hit: Vec<N> = page(vm).rects.iter().filter(|(_, r)| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]).map(|(n, _)| *n).collect(); let d = dom(vm); let top = hit.into_iter().filter(|n| d.connected(*n)).max_by_key(|n| { let mut k = 0; let mut a = Some(*n); while let Some(x) = a { k += 1; a = d.n(x).up } k }); Ok(top.map_or(Null, |n| wrap(vm, n))) });
+    on!("rect", 1, |vm, c| { let n = need(vm, c, 0)?; let r = page(vm).rects.get(&n).copied().unwrap_or([0.0; 4]); let (x, y) = corner(vm); Ok(vm.array(vec![Num(r[0] as f64 - x), Num(r[1] as f64 - y), Num(r[2] as f64), Num(r[3] as f64)])) });
+    on!("fromPoint", 2, |vm, c| { let (ox, oy) = corner(vm); let (x, y) = ((vm.to_num(&c.a(vm, 0))? + ox) as f32, (vm.to_num(&c.a(vm, 1))? + oy) as f32); let me = world(vm).doc; let hit: Vec<N> = page(vm).rects.iter().filter(|(_, r)| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]).map(|(n, _)| *n).collect(); let d = dom(vm); let top = hit.into_iter().filter(|n| d.connected(*n) && d.n(*n).doc == me).max_by_key(|n| { let mut k = 0; let mut a = Some(*n); while let Some(x) = a { k += 1; a = d.n(x).up } k }); Ok(top.map_or(Null, |n| wrap(vm, n))) });
     on!("computed", 2, |_, _| Ok(Null));
     on!("shadow", 2, |vm, c| { let (e, r) = (need(vm, c, 0)?, need(vm, c, 1)?); let d = dom(vm); d.m(e).inner = Some(r); d.version += 1; Ok(Undef) });
     on!("css", 2, |vm, c| { let e = need(vm, c, 0)?; let s = vm.to_str(&c.a(vm, 1))?; let d = dom(vm); d.clear(e); let doc = d.n(e).doc; let t = d.text_node(s, doc); d.insert(e, t, None); Ok(Undef) });
@@ -235,14 +287,14 @@ fn host(vm: &mut Vm, h: Id) {
     on!("segment", 2, |vm, c| { let (t, v) = (vm.text(&c.a(vm, 0))?, c.a(vm, 1)); let b = bytes_of(vm, &v); let p = page(vm); if p.segments.iter().map(|s| s.1.len()).sum::<usize>() + b.len() < 256 << 20 { p.segments.push((t, b)) } Ok(Undef) });
     on!("stored", 2, |vm, c| {
         let kind = vm.to_num(&c.a(vm, 0))? as u8;
-        let u = world(vm).url.clone();
-        let place = (net::origin(&u).unwrap_or_default(), kind);
+        // Uno sin sitio propio no deja nada guardado para otros.
+        let place = (if world(vm).opaque { format!("null {}", vm.realm) } else { world(vm).origin.clone() }, kind);
         if c.n > 1 { let m = c.a(vm, 1); let mut l = vec![]; if let Obj(i) = m { if let Class::Map(t) = &vm.r(i).class { for (a, b) in t.list.iter().flatten() { if let (Str(a), Str(b)) = (a, b) { l.push((a.text(), b.text())) } } } } if let Ok(mut s) = STORES.lock() { s.get_or_insert_default().insert(place, l); } return Ok(Undef) }
         let l = STORES.lock().ok().and_then(|s| s.as_ref().and_then(|s| s.get(&place).cloned())).unwrap_or_default();
         let l = l.into_iter().map(|(a, b)| vm.array(vec![js(&a), js(&b)])).collect();
         Ok(vm.array(l))
     });
-    on!("portSend", 3, |vm, c| { let to = vm.to_num(&c.a(vm, 0))? as u64; let v = c.a(vm, 1); let d = pack(vm, &v)?; page(vm).wishes.push(Wish::Port { to, data: d }); Ok(Undef) });
+    on!("portSend", 3, |vm, c| { let to = vm.to_num(&c.a(vm, 0))? as u64; let (v, l) = (c.a(vm, 1), vm.list(&c.a(vm, 2))?); let me = vm.realm; let Some((a, b)) = page(vm).ports.get(&to).copied() else { return Ok(Undef) }; let other = if a == me { b } else { a }; if page(vm).worlds[other as usize].dead { return Ok(Undef) } deliver(vm, other, &v, l, |vm, v, l| { let f = helper(vm, other, "portGive")?; vm.call(&f, &Undef, &[Num(to as f64), v, l]) })?; Ok(Undef) });
 }
 /// Lo guardado con `localStorage`: dura lo que dure el navegador abierto.
 type Stores = HashMap<(String, u8), Vec<(String, String)>>;
@@ -274,18 +326,89 @@ fn reply_args(vm: &mut Vm, r: Result<NetReply, String>) -> Vec<Val> {
     }
 }
 
-// --- Mensajes entre marcos de sitios distintos ----------------------------
+// --- Mensajes entre marcos ------------------------------------------------
 
-/// Un valor sencillo como texto, para cruzar de un hilo a otro.
-fn pack(vm: &mut Vm, v: &Val) -> Res<String> {
-    let g = Obj(vm.realms[vm.realm as usize].global);
-    let j = vm.prop(&g, "JSON")?;
-    let f = vm.prop(&j, "stringify")?;
-    let l = vm.array(vec![v.clone()]);
-    let s = vm.call(&f, &j, &[l])?;
-    vm.text(&s)
+/// Medida del documento actual: la ventana, o la caja de su marco.
+fn room(vm: &mut Vm) -> (f32, f32) { if vm.realm == 0 { page(vm).view } else { world(vm).size } }
+/// Dónde empieza en la página lo que se ve del documento actual.
+fn corner(vm: &mut Vm) -> (f64, f64) {
+    match world(vm).host { None => (0.0, scroll_y(vm)), Some(h) => { let r = page(vm).rects.get(&h).copied().unwrap_or([0.0; 4]); (r[0] as f64, r[1] as f64) } }
 }
-fn unpack(vm: &mut Vm, s: &str) -> Res { let v = super::lib::json_parse(vm, &Str::new(s))?; vm.at(&v, 0) }
+/// ¿Es del mismo sitio que el mundo actual?
+fn same(vm: &mut Vm, other: u16) -> bool { let me = vm.realm; let w = &page(vm).worlds; let (a, b) = (&w[me as usize], &w[other as usize]); me == other || a.origin == b.origin }
+fn window_id(vm: &mut Vm, r: u16) -> N { page(vm).worlds[r as usize].host.unwrap_or(TOP) }
+fn window_realm(vm: &mut Vm, n: N) -> Option<u16> { if n == TOP { Some(0) } else { page(vm).frames.get(&n).copied() } }
+fn doc_realm(vm: &mut Vm, doc: N) -> u16 { page(vm).worlds.iter().position(|w| w.doc == doc).unwrap_or(0) as u16 }
+fn window_parent(vm: &mut Vm, r: u16) -> u16 { match page(vm).worlds[r as usize].host { Some(h) => { let d = dom(vm).n(h).doc; doc_realm(vm, d) } None => 0 } }
+/// La ventana tal como la puede ver el mundo actual: entera si es de su sitio.
+fn window_for(vm: &mut Vm, n: N) -> Res {
+    if let Some(r) = window_realm(vm, n) { if same(vm, r) { return Ok(Obj(vm.realms[r as usize].global)) } }
+    let f = helper(vm, vm.realm, "far")?;
+    vm.call(&f, &Undef, &[Num(n as f64)])
+}
+/// Mundo de la función que ha llamado a la de `dom.js` que se está ejecutando.
+fn caller(vm: &mut Vm) -> u16 { vm.frames.iter().rev().nth(1).map_or(vm.realm, |f| f.realm) }
+/// Marcos de un documento, en su orden.
+fn frames_in(vm: &mut Vm, r: u16) -> Vec<N> { let doc = page(vm).worlds[r as usize].doc; let d = dom(vm); let mut l = vec![]; let mut at = Some(doc); while let Some(i) = at { if &*d.n(i).name == "iframe" && !unscripted(d, i) { l.push(i) } at = d.after(i, doc) } l }
+/// Dentro de un `<noscript>`: con scripts es solo texto.
+fn unscripted(d: &Dom, i: N) -> bool { let mut u = d.n(i).up; while let Some(x) = u { if &*d.n(x).name == "noscript" { return true } u = d.n(x).up } false }
+fn far_get(vm: &mut Vm, n: N, k: &str) -> Res {
+    let Some(r) = window_realm(vm, n) else { return Ok(match k { "length" => Num(0.0), "parent" => { let d = dom(vm).n(n).doc; let p = doc_realm(vm, d); let p = window_id(vm, p); return window_for(vm, p) } "top" => return window_for(vm, TOP), _ => Null }) };
+    match k {
+        "top" => window_for(vm, TOP),
+        "parent" => { let p = window_parent(vm, r); let p = window_id(vm, p); window_for(vm, p) }
+        "length" => Ok(Num(frames_in(vm, r).len() as f64)),
+        _ => { let l = frames_in(vm, r); let hit = match k.parse::<usize>() { Ok(i) => l.get(i).copied(), Err(_) => l.into_iter().find(|i| dom(vm).attr(*i, "name") == Some(k)) }; match hit { Some(i) => window_for(vm, i), None => Ok(Null) } }
+    }
+}
+/// Entrega una copia de `v` en otro mundo, con sus puertos.
+fn deliver(vm: &mut Vm, to: u16, v: &Val, ports: Vec<Val>, done: impl FnOnce(&mut Vm, Val, Val) -> Res) -> Res<()> {
+    let me = vm.realm;
+    let parcel = super::pass::wrap_up(vm, v, &ports);
+    let mut ids = vec![];
+    if me != to {
+        let f = helper(vm, me, "portTake")?;
+        for p in &ports {
+            let id = { let g = page(vm); g.next_port += 1; g.next_port };
+            let Num(n) = vm.call(&f, &Undef, &[p.clone(), Num(id as f64)])? else { continue };
+            let id = n.abs() as u64;
+            // Negativo: el otro extremo se queda aquí. Si no, ya estaba lejos y cambia de manos.
+            if n < 0.0 { page(vm).ports.insert(id, (me, to)); } else if let Some(e) = page(vm).ports.get_mut(&id) { if e.0 == me { e.0 = to } else { e.1 = to } }
+            ids.push(id);
+        }
+    }
+    with(vm, to, |vm| {
+        let held = vm.held.len();
+        vm.nest += 1;
+        let r = (|| {
+            let mut mine = ports;
+            if me != to { mine = vec![]; let f = helper(vm, to, "port")?; for id in ids { let p = vm.call(&f, &Undef, &[Num(id as f64)])?; vm.held.push(p.clone()); mine.push(p) } }
+            let v = super::pass::unwrap_in(vm, parcel, &mine);
+            vm.held.push(v.clone());
+            let l = vm.array(mine);
+            done(vm, v, l).map(|_| ())
+        })();
+        vm.nest -= 1;
+        vm.held.truncate(held);
+        // Un fallo al otro lado es cosa suya.
+        finish(vm, r);
+    });
+    Ok(())
+}
+fn far_post(vm: &mut Vm, n: N, v: &Val, ports: Vec<Val>, target: &str) -> Res<()> {
+    let me = vm.realm;
+    let Some(to) = window_realm(vm, n) else { return Ok(()) };
+    if page(vm).worlds[to as usize].dead { return Ok(()) }
+    let good = match target { "*" => true, "/" => same(vm, to), t => { let Some(o) = net::origin(t) else { let f = helper(vm, me, "domError")?; let e = vm.call(&f, &Undef, &[js("SyntaxError"), js(&format!("Invalid target origin '{t}' in a call to 'postMessage'."))])?; return super::vm::thrown(e) }; let w = &page(vm).worlds[to as usize]; !w.opaque && w.origin == o } };
+    if !good { let o = page(vm).worlds[to as usize].origin.clone(); note(vm, format!("mensaje sin entregar: era para {target} y ahí está {o}")); return Ok(()) }
+    let w = &page(vm).worlds[me as usize];
+    let origin = if w.opaque { "null".to_owned() } else { w.origin.clone() };
+    let from = window_id(vm, me);
+    deliver(vm, to, v, ports, |vm, v, l| { let src = window_for(vm, from)?; let f = helper(vm, to, "message")?; vm.call(&f, &Undef, &[v, js(&origin), src, l]) })
+}
+/// Un documento cambia de dirección: la página lo pide a la ventana, un marco
+/// se carga aquí.
+fn go(vm: &mut Vm, u: String) { if world(vm).owner.is_some() { return } match world(vm).host { None => page(vm).effects.navigation = Some(u), Some(h) => page(vm).tasks.push_back(Task::Go(h, u, None)) } }
 
 // --- Scripts y marcos -----------------------------------------------------
 
@@ -304,7 +427,7 @@ fn arrived(vm: &mut Vm, n: N) -> Res<()> {
     let mut at = Some(n);
     while let Some(i) = at {
         let x = d.n(i);
-        if x.kind == ELEMENT { match &*x.name { "script" if !x.spent => list.push(i), "iframe" => list.push(i), _ => {} } }
+        if x.kind == ELEMENT { match &*x.name { "script" if !x.spent => list.push(i), "iframe" if !unscripted(d, i) => list.push(i), _ => {} } }
         at = d.after(i, n);
     }
     for i in list {
@@ -324,6 +447,7 @@ fn arrived(vm: &mut Vm, n: N) -> Res<()> {
 }
 /// Ejecuta un script y dice si ha acabado bien.
 fn run_script(vm: &mut Vm, i: N, code: &str, file: &str) -> bool {
+    if world(vm).mute || world(vm).dead { return false }
     let old = std::mem::replace(&mut world(vm).current, Some(i));
     let r = vm.eval_script(code, file);
     world(vm).current = old;
@@ -369,102 +493,180 @@ fn write(vm: &mut Vm, html: &str) -> Res<()> {
     Ok(())
 }
 
-fn new_world(vm: &mut Vm, doc: N, url: &str, host_el: Option<N>) -> u16 {
+fn lonely(vm: &mut Vm) -> String { let p = page(vm); p.next_port += 1; format!("opaco {}", p.next_port) }
+/// Qué puede hacer un documento según su dirección y el marco donde está.
+fn place_of(vm: &mut Vm, url: &str, host: Option<N>) -> World {
+    let mut w = World { url: url.to_owned(), phase: "loading", host, ..World::default() };
+    let own = net::origin(url);
+    if let Some(h) = host {
+        let d = dom(vm).n(h).doc;
+        let up = doc_realm(vm, d) as usize;
+        // Uno vacío o escrito en la propia página es de quien lo pone.
+        if url.starts_with("about:") { let u = &page(vm).worlds[up]; (w.origin, w.opaque) = (u.origin.clone(), u.opaque) }
+        else { w.opaque = own.is_none(); w.origin = own.unwrap_or_default() }
+        if let Some(s) = dom(vm).attr(h, "sandbox") { let s = s.to_ascii_lowercase(); let has = |k: &str| s.split_ascii_whitespace().any(|x| x == k); w.mute = !has("allow-scripts"); w.opaque |= !has("allow-same-origin") }
+        w.size = frame_size(vm, h);
+        if w.opaque && (w.origin.is_empty() || dom(vm).attr(h, "sandbox").is_some()) { w.origin = lonely(vm) }
+        if page(vm).live && !w.opaque { w.cookies = crate::android::page_cookies(url) }
+    } else { w.opaque = own.is_none(); w.origin = match own { Some(o) => o, None => lonely(vm) }; w.size = page(vm).view; if page(vm).live { w.cookies = crate::android::page_cookies(url) } }
+    w
+}
+/// Lo que mide la caja de un marco; antes de colocarla, lo que pide.
+fn frame_size(vm: &mut Vm, n: N) -> (f32, f32) {
+    if let Some(r) = page(vm).rects.get(&n) { if r[2] >= 1.0 && r[3] >= 1.0 { return (r[2], r[3]) } }
+    let d = dom(vm);
+    let side = |k: &str, usual: f32| d.attr(n, "style").and_then(|s| s.split(';').filter_map(|p| p.split_once(':')).find(|p| p.0.trim().eq_ignore_ascii_case(k)).and_then(|p| p.1.trim().strip_suffix("px")?.parse().ok())).or_else(|| d.attr(n, k).and_then(|v| v.trim().trim_end_matches("px").parse().ok())).filter(|v: &f32| *v >= 1.0).unwrap_or(usual);
+    (side("width", 300.0), side("height", 150.0))
+}
+fn new_world(vm: &mut Vm, doc: N, url: &str, host_el: Option<N>, quirks: bool) -> u16 {
+    let w = World { doc, quirks, ..place_of(vm, url, host_el) };
+    open_world(vm, w)
+}
+fn open_world(vm: &mut Vm, w: World) -> u16 {
+    let (doc, host_el, inside) = (w.doc, w.host, w.owner.is_none());
     let r = super::lib::realm(vm);
     let d = data(vm);
     d.protos.push(HashMap::new());
     d.bases.push([None; 12]);
-    page(vm).worlds.push(World { doc, url: url.to_owned(), phase: "loading", current: None, host: host_el, base_view: true });
+    page(vm).worlds.push(w);
+    if let Some(e) = host_el {
+        // Lo que hubiera antes en el marco se para.
+        if let Some(old) = page(vm).frames.insert(e, r) { stop_world(vm, old) }
+        dom(vm).m(e).inner = Some(doc);
+        dom(vm).version += 1;
+    }
     with(vm, r, |vm| {
         vm.nest += 1;
         let Obj(h) = vm.realms[r as usize].helpers.clone() else { return };
+        let _ = doc;
         dom::install(vm, h);
         host(vm, h);
         let run = vm.load(include_str!("dom.js"), "dom", Mode::Lib).and_then(|code| { let f = vm.run_code(code, None, None)?; vm.call(&f, &Undef, &[Obj(h)]) });
         if let Err(Err::Throw(e)) = run { let t = vm.describe(&e); note(vm, format!("error: dom.js {t}")); if cfg!(test) { panic!("dom.js: {t}") } }
+        let me = vm.realms[r as usize].global;
+        if !inside { vm.nest -= 1; if vm.nest == 0 { vm.held.clear() } return }
+        let up = window_parent(vm, r);
+        let pid = window_id(vm, up);
+        let (parent, top) = (window_for(vm, pid).unwrap_or(Null), window_for(vm, TOP).unwrap_or(Null));
+        let el = match host_el { Some(e) if same(vm, up) => with(vm, up, |vm| wrap(vm, e)), _ => Null };
+        let name = host_el.and_then(|e| dom(vm).attr(e, "name").map(str::to_owned)).unwrap_or_default();
+        for (k, v) in [("parent", parent), ("top", top), ("frameElement", el), ("name", js(&name))] { vm.put(me, k, v) }
         vm.nest -= 1;
         if vm.nest == 0 { vm.held.clear() }
-        if let Some(e) = host_el {
-            let top = Obj(vm.realms[0].global);
-            let me = vm.realms[r as usize].global;
-            let up = dom(vm).n(e).doc;
-            let up = page(vm).worlds.iter().position(|w| w.doc == up).unwrap_or(0);
-            let parent = Obj(vm.realms[up].global);
-            let el = wrap(vm, e);
-            for (k, v) in [("parent", parent), ("top", top), ("frameElement", el)] { vm.put(me, k, v) }
-        } else {
-            let g = vm.realms[r as usize].global;
-            for k in ["parent", "top"] { vm.put(g, k, Obj(g)) }
-            vm.put(g, "frameElement", Null);
+    });
+    if host_el.is_some() { let up = window_parent(vm, r); name_frames(vm, up) }
+    r
+}
+fn stop_world(vm: &mut Vm, r: u16) {
+    let p = page(vm);
+    p.worlds[r as usize].dead = true;
+    p.timers.retain(|t| t.realm != r);
+    p.calls.retain(|_, c| c.1 != r);
+}
+/// `window[0]`, `window.nombre` y `window.length` llevan a los marcos.
+fn name_frames(vm: &mut Vm, r: u16) {
+    let list = frames_in(vm, r);
+    let me = vm.realms[r as usize].global;
+    with(vm, r, |vm| {
+        vm.put(me, "length", Num(list.len() as f64));
+        for (i, n) in list.into_iter().enumerate() {
+            if window_realm(vm, n).is_none() { continue }
+            let Ok(w) = window_for(vm, n) else { continue };
+            vm.put(me, &i.to_string(), w.clone());
+            let Some(name) = dom(vm).attr(n, "name").filter(|s| !s.is_empty()).map(str::to_owned) else { continue };
+            let k = vm.names.of(&name);
+            // Una variable de la página con ese nombre manda; otro marco, no.
+            let free = vm.r(me).props.get(k).is_none_or(|p| p.flags & E == 0 && p.flags & C != 0 && matches!(p.val, Obj(_)));
+            if free && vm.realms[r as usize].lex.get(&k).is_none() { vm.o(me).props.put(k, w, W | C) }
         }
     });
-    r
 }
 /// La ventana de un marco; si aún no tiene, se le hace una vacía.
 fn frame_window(vm: &mut Vm, n: N) -> Res {
-    if let Some(r) = page(vm).frames.get(&n).copied() { return Ok(Obj(vm.realms[r as usize].global)) }
-    if page(vm).blocked.contains(&n) { return far_window(vm, n) }
+    if page(vm).frames.contains_key(&n) { return window_for(vm, n) }
     if !dom(vm).connected(n) { return Ok(Null) }
     let src = dom(vm).attr(n, "src").unwrap_or("").trim().to_owned();
-    if !src.is_empty() && !src.starts_with("about:") && dom(vm).attr(n, "srcdoc").is_none() {
+    if !src.is_empty() && !src.starts_with("about:") && !src.starts_with("javascript:") && dom(vm).attr(n, "srcdoc").is_none() {
         let u = url_of(vm, n, "src").unwrap_or_default();
-        let me = world(vm).url.clone();
-        if !u.starts_with("javascript:") && net::origin(&u) != net::origin(&me) { page(vm).blocked.insert(n); return far_window(vm, n) }
+        let w = world(vm);
+        if w.opaque || net::origin(&u).as_ref() != Some(&w.origin) { let f = helper(vm, vm.realm, "far")?; return vm.call(&f, &Undef, &[Num(n as f64)]) }
     }
-    if page(vm).worlds.len() >= 12 { return Ok(Null) }
+    if page(vm).worlds.len() >= MOST_WORLDS { return Ok(Null) }
     let doc = dom(vm).document(&crate::web::parse_document(""));
-    let u = world(vm).url.clone();
-    let r = new_world(vm, doc, if src.is_empty() || src.starts_with("about:") { "about:blank" } else { &u }, Some(n));
+    let r = new_world(vm, doc, "about:blank", Some(n), true);
     page(vm).worlds[r as usize].phase = "complete";
-    page(vm).frames.insert(n, r);
-    dom(vm).m(n).inner = Some(doc);
-    Ok(Obj(vm.realms[r as usize].global))
-}
-/// Lo poco que se puede tocar de la ventana de otro sitio.
-fn far_window(vm: &mut Vm, n: N) -> Res {
-    let el = wrap(vm, n);
-    let Obj(e) = el else { return Ok(Null) };
-    let key = vm.names.of("%lejos");
-    if let Some(p) = vm.r(e).props.get(key) { return Ok(p.val.clone()) }
-    let o = vm.object();
-    let f = vm.method(o, "postMessage", 2, |vm, c| {
-        let Some(Num(n)) = vm.r(c.me).props.get(k::value).map(|p| p.val.clone()) else { return Ok(Undef) };
-        let (v, t) = (c.a(vm, 0), c.a(vm, 1));
-        let target = if let Obj(_) = t { let x = vm.prop(&t, "targetOrigin")?; if let Undef = x { "/".into() } else { vm.text(&x)? } } else if let Undef = t { "/".into() } else { vm.text(&t)? };
-        let list = if let Obj(_) = t { vm.prop(&t, "transfer")? } else { c.a(vm, 2) };
-        let ports = ports_out(vm, &list)?;
-        let d = pack(vm, &v)?;
-        page(vm).wishes.push(Wish::Message { to: dom::handle(n as N), data: d, target, ports });
-        Ok(Undef)
-    });
-    vm.wake(f);
-    vm.o(f).props.put(k::value, Num(n as f64), 0);
-    let parent = Obj(vm.realms[vm.realm as usize].global);
-    for (k, v) in [("closed", Bool(false)), ("length", Num(0.0)), ("parent", parent.clone()), ("top", parent), ("window", Obj(o)), ("self", Obj(o)), ("frames", Obj(o))] { vm.put(o, k, v) }
-    vm.o(e).props.put(key, Obj(o), 0);
-    Ok(Obj(o))
-}
-fn ports_out(vm: &mut Vm, list: &Val) -> Res<Vec<u64>> {
-    let mut out = vec![];
-    if list.nullish() { return Ok(out) }
-    let f = helper(vm, vm.realm, "portTake")?;
-    for p in vm.list(list)? {
-        let id = { let g = page(vm); g.next_port += 1; let mut b = [0u8; 8]; b[..6].copy_from_slice(&random(6)); (u64::from_le_bytes(b) & 0xffff_ffff_ffff) ^ g.next_port };
-        let r = vm.call(&f, &Undef, &[p, Num(id as f64)])?;
-        if let Num(n) = r { if n != 0.0 { out.push(n.abs() as u64) } }
-    }
-    Ok(out)
+    window_for(vm, n)
 }
 
 fn load_frame(vm: &mut Vm, n: N, html: &str, url: &str) {
-    if page(vm).worlds.len() >= 12 { return note(vm, "marcos: demasiados".into()) }
+    // Un marco dentro de sí mismo no puede seguir para siempre.
+    let (mut deep, mut at) = (0, Some(n));
+    while let Some(h) = at { deep += 1; let d = dom(vm).n(h).doc; let r = doc_realm(vm, d); at = page(vm).worlds[r as usize].host }
+    if page(vm).worlds.len() >= MOST_WORLDS || deep > 5 { return note(vm, "marcos: demasiados".into()) }
     let doc = dom(vm).document(&crate::web::parse_document(html));
-    let r = new_world(vm, doc, url, Some(n));
-    page(vm).frames.insert(n, r);
-    dom(vm).m(n).inner = Some(doc);
-    dom(vm).version += 1;
-    with(vm, r, |vm| { let mut all = vec![]; run_all(vm, r, &mut all); ready(vm, r, true) });
+    let r = new_world(vm, doc, url, Some(n), crate::web::quirky(html));
+    if std::env::var_os("TOBY_REGISTRO").is_some() { let z = page(vm).worlds[r as usize].size; eprintln!("  [marco] n{n} {}x{}, {} bytes, sandbox {:?}: {}", z.0, z.1, html.len(), dom(vm).attr(n, "sandbox"), url.chars().take(160).collect::<String>()) }
+    let inner = frames_in(vm, r);
+    with(vm, r, |vm| { let mut all = vec![]; let n = run_all(vm, r, &mut all); if std::env::var_os("TOBY_REGISTRO").is_some() { eprintln!("  [marco] n{n}: {} de {n} scripts", all.iter().filter(|d| d.1).count()) } ready(vm, r, true) });
+    for i in inner { if !page(vm).frames.contains_key(&i) { page(vm).tasks.push_back(Task::Frame(i, r)) } }
     loaded(vm, n);
+}
+/// Documentos de los marcos que están en la página, los de fuera primero.
+fn frame_views(vm: &mut Vm) -> Vec<FrameView> {
+    let mut out = vec![];
+    for r in 1..page(vm).worlds.len() {
+        let w = &page(vm).worlds[r];
+        let (Some(h), false) = (w.host, w.dead) else { continue };
+        let (doc, base, size, quirks) = (w.doc, w.url.clone(), w.size, w.quirks);
+        if !dom(vm).connected(h) { continue }
+        if let Some(tree) = dom(vm).export(doc) { let still = dom(vm).attr(h, "scrolling").is_some_and(|v| v.eq_ignore_ascii_case("no")); out.push(FrameView { handle: dom::handle(h), tree, base, size, quirks, still }) }
+    }
+    out
+}
+/// Trae el documento de un marco, si su sitio deja que lo enseñen estos otros.
+fn fetch_frame(u: &str, from: &str, over: &[Option<String>], body: Option<(String, Vec<u8>)>) -> Option<(String, String)> {
+    if u.starts_with("data:") { let html = u[5..].to_ascii_lowercase().starts_with("text/html"); return fetch(u).map(|t| (u.to_owned(), if html { t } else { plain(&t) })) }
+    if from.starts_with("https:") && !u.starts_with("https:") { return None }
+    let mut headers = vec![("Accept".to_owned(), "text/html,application/xhtml+xml,*/*;q=0.8".to_owned())];
+    let post = body.map(|(k, b)| { headers.push(("Content-Type".into(), k)); b });
+    let r = crate::android::exchange(&NetAsk { method: if post.is_some() { "POST" } else { "GET" }.into(), url: u.to_owned(), headers, body: post, cookies: true, from: from.to_owned() }).ok()?;
+    let get = |k: &str| r.headers.iter().filter(|h| h.0.eq_ignore_ascii_case(k)).map(|h| h.1.as_str()).collect::<Vec<_>>();
+    if !may_frame(&r.url, &get("x-frame-options"), &get("content-security-policy"), over) { return None }
+    let kind = get("content-type").last().copied().unwrap_or("").to_owned();
+    let low = kind.to_ascii_lowercase();
+    if low.starts_with("image/") { return Some((r.url.clone(), format!("<!doctype html><body style='margin:0'><img src=\"{}\">", r.url.replace('"', "%22")))) }
+    let text = crate::web::decode_html(&r.body, &kind);
+    Some((r.url, if low.is_empty() || low.contains("html") { text } else { plain(&text) }))
+}
+fn plain(t: &str) -> String { format!("<!doctype html><pre>{}</pre>", t.replace('&', "&amp;").replace('<', "&lt;")) }
+/// `over` son los sitios que lo tienen dentro, de cerca a lejos.
+fn may_frame(url: &str, xfo: &[&str], csp: &[&str], over: &[Option<String>]) -> bool {
+    let own = net::origin(url);
+    let lists: Vec<&str> = csp.iter().flat_map(|c| c.split([';', ','])).map(str::trim).filter(|d| d.to_ascii_lowercase().starts_with("frame-ancestors")).collect();
+    if !lists.is_empty() {
+        return lists.iter().all(|l| over.iter().all(|o| l.split_ascii_whitespace().skip(1).any(|s| {
+            let Some(o) = o else { return false };
+            let s = s.trim_end_matches('/').to_ascii_lowercase();
+            let Some((scheme, host)) = o.split_once("://") else { return false };
+            if s == "*" { return true }
+            if s == "'self'" { return own.as_deref() == Some(o) }
+            if let Some(only) = s.strip_suffix(':') { return only == scheme }
+            let (want, name) = match s.split_once("://") { Some((a, b)) => (Some(a), b), None => (None, s.as_str()) };
+            let name = name.split('/').next().unwrap_or("");
+            want.is_none_or(|w| w == scheme || w == "http" && scheme == "https") && match name.strip_prefix("*.") { Some(end) => host.strip_suffix(end).is_some_and(|h| h.ends_with('.')), None => name.trim_end_matches(":*") == host.split(':').next().unwrap_or("") || name == host }
+        })));
+    }
+    xfo.iter().flat_map(|x| x.split(',')).all(|x| match x.trim().to_ascii_lowercase().as_str() { "deny" => false, "sameorigin" => over.iter().all(|o| o.is_some() && *o == own), _ => true })
+}
+fn worker_came(vm: &mut Vm, r: u16, id: u64, u: &str, code: Option<String>) {
+    if page(vm).worlds[r as usize].dead { return }
+    let owner = page(vm).worlds[r as usize].owner.unwrap_or(0);
+    let ok = match code { Some(c) => with(vm, r, |vm| { let x = vm.eval_script(&c, u).map(|_| ()); let ok = finish(vm, x); let x = helper(vm, r, "workerReady").and_then(|f| vm.call(&f, &Undef, &[])).map(|_| ()); finish(vm, x); ok }), None => { note(vm, format!("worker sin descargar: {u}")); false } };
+    if !ok { with(vm, owner, |vm| { let x = helper(vm, owner, "workerFailed").and_then(|f| vm.call(&f, &Undef, &[Num(id as f64)])).map(|_| ()); finish(vm, x); }) }
+}
+fn frame_came(vm: &mut Vm, n: N, u: String, got: Option<(String, String)>) {
+    if !dom(vm).connected(n) { return }
+    match got { Some((at, t)) => load_frame(vm, n, &t, &at), None => { note(vm, format!("marco sin abrir: {u}")); loaded(vm, n) } }
 }
 fn loaded(vm: &mut Vm, n: N) {
     let doc = dom(vm).n(n).doc;
@@ -492,16 +694,40 @@ fn do_task(vm: &mut Vm, t: Task) {
             match post { Some(p) => { std::thread::spawn(move || { let _ = p.send(Msg::Script(n, r, name, get())); }); } None => { let code = match page(vm).early.remove(&name) { Some(c) => c, None => get() }; script_came(vm, n, &name, code) } }
         }),
         Task::Frame(n, r) => with(vm, r, |vm| {
+            if world(vm).dead { return }
             let d = dom(vm);
             if !d.connected(n) { return }
-            if let Some(s) = d.attr(n, "srcdoc").map(str::to_owned) { let u = world(vm).url.clone(); return load_frame(vm, n, &s, &u) }
+            if let Some(s) = d.attr(n, "srcdoc").map(str::to_owned) { return load_frame(vm, n, &s, "about:srcdoc") }
             let src = d.attr(n, "src").unwrap_or("").trim().to_owned();
-            if src.is_empty() || src.starts_with("about:") || src.starts_with("javascript:") { let _ = frame_window(vm, n); return loaded(vm, n) }
-            let Some(u) = url_of(vm, n, "src") else { return };
-            let me = world(vm).url.clone();
-            if net::origin(&u) != net::origin(&me) { page(vm).blocked.insert(n); dom(vm).version += 1; return }
-            match post { Some(p) => { std::thread::spawn(move || { let t = fetch(&u); let _ = p.send(Msg::Frame(n, r, u, t)); }); } None => if let Some(t) = fetch(&u) { load_frame(vm, n, &t, &u) } }
+            if src.is_empty() || src.starts_with("about:") || src.starts_with("javascript:") {
+                // Quien lo ha puesto puede haber escrito ya en él.
+                let _ = frame_window(vm, n);
+                return loaded(vm, n);
+            }
+            if let Some(u) = url_of(vm, n, "src") { page(vm).tasks.push_front(Task::Go(n, u, None)) }
         }),
+        Task::Go(n, u, body) => {
+            if !dom(vm).connected(n) { return }
+            let d = dom(vm).n(n).doc;
+            let up = doc_realm(vm, d);
+            // Solo cambia lo de detrás de la almohadilla: no se carga otra vez.
+            if let Some(r) = page(vm).frames.get(&n).copied().filter(|_| body.is_none()) {
+                let w = &mut page(vm).worlds[r as usize];
+                if let Some((a, _)) = u.split_once('#') { if w.url.split('#').next() == Some(a) && !w.dead { w.url = u; return } }
+            }
+            let (mut over, mut r) = (vec![], up);
+            loop { let w = &page(vm).worlds[r as usize]; over.push((!w.opaque).then(|| w.origin.clone())); if w.host.is_none() { break } r = window_parent(vm, r) }
+            let mut from = page(vm).worlds[up as usize].url.clone();
+            if from.starts_with("about:") { from = page(vm).worlds[0].url.clone() }
+            match post {
+                Some(p) => { std::thread::spawn(move || { let (at, t) = match fetch_frame(&u, &from, &over, body) { Some((at, t)) => (at, Some(t)), None => (u, None) }; let _ = p.send(Msg::Frame(n, up, at, t)); }); }
+                None => { let got = fetch_frame(&u, &from, &over, body); frame_came(vm, n, u, got) }
+            }
+        }
+        Task::Worker(r, id, u, text) => match (post, text) {
+            (Some(p), None) => { std::thread::spawn(move || { let t = fetch(&u); let _ = p.send(Msg::Worker(r, id, u, t)); }); }
+            (_, text) => { let t = text.or_else(|| fetch(&u)); worker_came(vm, r, id, &u, t) }
+        },
         Task::Load(r, key, id) => with(vm, r, |vm| {
             let known = page(vm).modules.entry(r).or_default().clone();
             if known.has(&key) { return modules_came(vm, None, id, &key, vec![]) }
@@ -549,6 +775,7 @@ fn import_maps(vm: &mut Vm, doc: N) {
 
 /// Todos los scripts de un documento, en el orden que manda el estándar.
 fn run_all(vm: &mut Vm, r: u16, done: &mut Vec<(usize, bool)>) -> usize {
+    if page(vm).worlds[r as usize].mute { return 0 }
     let doc = page(vm).worlds[r as usize].doc;
     let mut list = vec![];
     let d = dom(vm);
@@ -608,11 +835,25 @@ fn jobs_all(vm: &mut Vm) {
         let Class::Promise(x) = &vm.r(p).class else { continue };
         let State::Bad(e) = &x.state else { continue };
         let e = e.clone();
-        let r = helper(vm, vm.realm, "lost").and_then(|f| vm.call(&f, &Undef, &[Obj(p), e]).map(|_| ()));
-        finish(vm, r);
+        // Se avisa en el mundo de la promesa, no en otro.
+        let up = vm.r(p).proto;
+        let at = vm.realms.iter().position(|r| Some(r.protos[super::vm::p::Promise]) == up).unwrap_or(vm.realm as usize) as u16;
+        with(vm, at, |vm| { let r = helper(vm, at, "lost").and_then(|f| vm.call(&f, &Undef, &[Obj(p), e]).map(|_| ())); finish(vm, r); });
     }
 }
-fn settle(vm: &mut Vm) -> bool { if dom(vm).changes.is_empty() { return false } let r = helper(vm, 0, "settle").and_then(|f| vm.call(&f, &Undef, &[])); match r { Ok(v) => v.truth(), Err(e) => { finish(vm, Err(e)); false } } }
+fn settle(vm: &mut Vm) -> bool {
+    if dom(vm).changes.is_empty() { return false }
+    let mut any = false;
+    let mut list: Vec<u16> = data(vm).watching.iter().copied().collect();
+    list.sort_unstable();
+    for r in list { with(vm, r, |vm| { let x = helper(vm, r, "settle").and_then(|f| vm.call(&f, &Undef, &[])); match x { Ok(v) => any |= v.truth(), Err(e) => { finish(vm, Err(e)); } } }) }
+    // Lo que nadie miraba en su documento no se guarda.
+    let docs: Vec<N> = data(vm).watching.iter().copied().collect::<Vec<_>>().into_iter().map(|r| page(vm).worlds[r as usize].doc).collect();
+    let d = dom(vm);
+    let left = std::mem::take(&mut d.changes);
+    d.changes = left.into_iter().filter(|c| docs.contains(&d.n(c.on).doc)).collect();
+    any
+}
 fn ready(vm: &mut Vm, r: u16, all: bool) {
     let say = |vm: &mut Vm, t: &str| { budget(vm); let x = helper(vm, r, "lifecycle").and_then(|f| vm.call(&f, &Undef, &[js(t)]).map(|_| ())); finish(vm, x); jobs_all(vm) };
     page(vm).worlds[r as usize].phase = "interactive";
@@ -625,6 +866,8 @@ fn ready(vm: &mut Vm, r: u16, all: bool) {
 }
 /// Un temporizador que ya toca. Falso si no hay ninguno antes de `limit`.
 fn tick(vm: &mut Vm, limit: f64) -> bool {
+    // Un marco que ya no está en la página no sigue contando.
+    for r in 1..page(vm).worlds.len() { let w = &page(vm).worlds[r]; if let (Some(h), false) = (w.host, w.dead) { if !dom(vm).connected(h) { stop_world(vm, r as u16); page(vm).frames.remove(&h); } } let w = &page(vm).worlds; if let (Some(o), false) = (w[r].owner, w[r].dead) { if w[o as usize].dead { stop_world(vm, r as u16) } } }
     let p = page(vm);
     let Some(k) = p.timers.iter().enumerate().filter(|(_, t)| t.at <= limit).min_by(|a, b| a.1.at.total_cmp(&b.1.at).then(a.1.seq.cmp(&b.1.seq))).map(|x| x.0) else { return false };
     let t = p.timers.remove(k);
@@ -681,20 +924,20 @@ fn roots(vm: &Vm, out: &mut Vec<Val>) {
 /// Ejecuta los scripts de una página. Si trae `live`, no vuelve hasta que se
 /// cierra. Devuelve cuántos han acabado bien y cuántos hay.
 #[allow(clippy::too_many_arguments)]
-pub fn run(root: &mut Tree, title: &mut String, log: &mut Vec<String>, base: &str, effects: &mut ScriptEffects, viewport: (f32, f32), quirks: bool, live: Option<Live>) -> (usize, usize) {
+pub fn run(root: &mut Tree, title: &mut String, log: &mut Vec<String>, base: &str, effects: &mut ScriptEffects, viewport: (f32, f32), quirks: bool, live: Option<Live>, frames: &mut Vec<FrameView>) -> (usize, usize) {
     let Tree::Element(top) = &*root else { return (0, 0) };
     let mut vm = Vm::new_bare();
-    vm.data = Box::new(Data { dom: Dom::default(), protos: vec![], bases: vec![], focus: None, paths: HashMap::new(), more: Box::new(Page { start: Some(Instant::now()), view: viewport, quirks, live: live.is_some(), post: live.as_ref().map(|l| l.post.clone()), cookies: if live.is_some() { crate::android::page_cookies(base) } else { String::new() }, ..Page::default() }) });
+    vm.data = Box::new(Data { dom: Dom::default(), protos: vec![], bases: vec![], focus: None, paths: HashMap::new(), watching: HashSet::new(), doc_of: |vm| world(vm).doc, more: Box::new(Page { start: Some(Instant::now()), view: viewport, live: live.is_some(), post: live.as_ref().map(|l| l.post.clone()), ..Page::default() }) });
     vm.extra_roots = Some(roots);
     vm.importer = Some(|vm, v| { let d = world(vm).doc; let base = base_of(vm, d); let f = helper(vm, vm.realm, "load")?; vm.call(&f, &Undef, &[v, js(&base)]) });
     let doc = dom(&mut vm).document(top);
     let had = title.clone();
-    new_world(&mut vm, doc, if base.is_empty() { "about:blank" } else { base }, None);
+    new_world(&mut vm, doc, if base.is_empty() { "about:blank" } else { base }, None, quirks);
     let mut done = vec![];
     // Marcos que ya venían en la página.
-    let frames: Vec<N> = { let d = dom(&mut vm); let mut l = vec![]; let mut at = Some(doc); while let Some(i) = at { if &*d.n(i).name == "iframe" { l.push(i) } at = d.after(i, doc) } l };
+    let inside = frames_in(&mut vm, 0);
     let total = run_all(&mut vm, 0, &mut done);
-    for n in frames { page(&mut vm).tasks.push_back(Task::Frame(n, 0)) }
+    for n in inside { page(&mut vm).tasks.push_back(Task::Frame(n, 0)) }
     ready(&mut vm, 0, true);
     tasks_all(&mut vm);
     let mut n = 0;
@@ -712,6 +955,7 @@ pub fn run(root: &mut Tree, title: &mut String, log: &mut Vec<String>, base: &st
     log.append(&mut lines);
     *title = title_of(&mut vm, doc).unwrap_or(had);
     if let Some(t) = dom(&mut vm).export(doc) { *root = t }
+    *frames = frame_views(&mut vm);
     let p = page(&mut vm);
     *effects = std::mem::take(&mut p.effects);
     effects.media_segments = std::mem::take(&mut p.segments);
@@ -720,8 +964,18 @@ pub fn run(root: &mut Tree, title: &mut String, log: &mut Vec<String>, base: &st
 }
 fn title_of(vm: &mut Vm, doc: N) -> Option<String> { let d = dom(vm); let mut at = Some(doc); while let Some(i) = at { if &*d.n(i).name == "title" && !d.n(i).svg { return Some(d.content(i).text().split_whitespace().collect::<Vec<_>>().join(" ")) } at = d.after(i, doc) } None }
 
-fn act(vm: &mut Vm, a: Act) -> Res<bool> {
-    let h = helper(vm, 0, "act")?;
+/// Cada suceso va al mundo del elemento donde ocurre, con sus coordenadas.
+fn act(vm: &mut Vm, mut a: Act) -> Res<bool> {
+    let on = match &a { Act::Click { target, .. } | Act::Enter { target, .. } | Act::Type { target, .. } | Act::Choose { target, .. } | Act::Hover { target, .. } | Act::Focus(target) | Act::Key { target: Some(target), .. } => dom::from_handle(target), Act::Blur | Act::Key { target: None, .. } => data(vm).focus, _ => None };
+    let r = on.filter(|n| (*n as usize) < dom(vm).nodes.len()).map_or(0, |n| { let d = dom(vm).n(n).doc; doc_realm(vm, d) });
+    if r != 0 { if let Act::Click { at, .. } | Act::Hover { at, .. } = &mut a { let y = with(vm, 0, scroll_y); let (l, t) = with(vm, r, corner); *at = (at.0 - l as f32, at.1 + (y - t) as f32) } }
+    page(vm).gesture = matches!(a, Act::Click { .. } | Act::Enter { .. } | Act::Type { .. } | Act::Choose { .. } | Act::Key { .. });
+    let out = with(vm, r, |vm| act_in(vm, r, a));
+    page(vm).gesture = false;
+    out
+}
+fn act_in(vm: &mut Vm, r: u16, a: Act) -> Res<bool> {
+    let h = helper(vm, r, "act")?;
     let el = |vm: &mut Vm, h: &str| match dom::from_handle(h) { Some(n) if (n as usize) < dom(vm).nodes.len() => wrap(vm, n), _ => Null };
     let opt = |vm: &mut Vm, h: &Option<String>| match h { Some(h) => el(vm, h), None => Null };
     let (name, args) = match a {
@@ -735,13 +989,40 @@ fn act(vm: &mut Vm, a: Act) -> Res<bool> {
         Act::Blur => ("blur", vec![]),
         Act::Resize(s) => { page(vm).view = s; ("resize", vec![Num(s.0 as f64), Num(s.1 as f64)]) }
         Act::Scroll(y) => ("scroll", vec![Num(y as f64)]),
-        Act::Layout(l) => { page(vm).rects = l.into_iter().filter_map(|(h, r)| dom::from_handle(&h).map(|n| (n, r))).collect(); for r in 0..page(vm).worlds.len() as u16 { with(vm, r, |vm| { let f = helper(vm, r, "look")?; vm.call(&f, &Undef, &[]) })?; } return Ok(true) }
-        Act::Images(l) => { let f = helper(vm, 0, "imageDone")?; let doc = page(vm).worlds[0].doc; let d = dom(vm); let mut hits = vec![]; let mut at = Some(doc); while let Some(i) = at { if &*d.n(i).name == "img" { hits.push(i) } at = d.after(i, doc) } for i in hits { let Some(u) = url_of(vm, i, "src") else { continue }; if let Some(x) = l.iter().find(|x| x.0 == u) { let e = wrap(vm, i); vm.call(&f, &Undef, &[e, Num(x.1 as f64), Num(x.2 as f64)])?; } } return Ok(true) }
-        Act::Message { data: d, origin, from, ports } => { let v = unpack(vm, &d)?; let f = helper(vm, 0, "message")?; let mk = helper(vm, 0, "port")?; let mut l = vec![]; for p in ports { l.push(vm.call(&mk, &Undef, &[Num(p as f64)])?) } let l = vm.array(l); let src = if from == u64::MAX { let g = Obj(vm.realms[0].global); vm.prop(&g, "parent")? } else { frame_window(vm, from as N)? }; vm.call(&f, &Undef, &[v, js(&origin), src, l])?; return Ok(true) }
-        Act::Port { to, data: d } => { let v = unpack(vm, &d)?; let f = helper(vm, 0, "portGive")?; vm.call(&f, &Undef, &[Num(to as f64), v])?; return Ok(true) }
+        Act::Layout(l) => { page(vm).rects = l.into_iter().filter_map(|(h, r)| dom::from_handle(&h).map(|n| (n, r))).collect(); fit_frames(vm); for r in 0..page(vm).worlds.len() as u16 { if page(vm).worlds[r as usize].dead { continue } with(vm, r, |vm| { let f = helper(vm, r, "look")?; vm.call(&f, &Undef, &[]) })?; } return Ok(true) }
+        Act::Images(l) => {
+            for r in 0..page(vm).worlds.len() as u16 {
+                let w = &page(vm).worlds[r as usize];
+                if w.dead { continue }
+                let doc = w.doc;
+                let d = dom(vm);
+                let (mut hits, mut at) = (vec![], Some(doc));
+                while let Some(i) = at { if &*d.n(i).name == "img" { hits.push(i) } at = d.after(i, doc) }
+                with(vm, r, |vm| -> Res<()> {
+                    let f = helper(vm, r, "imageDone")?;
+                    for i in hits { let Some(u) = url_of(vm, i, "src") else { continue }; if let Some(x) = l.iter().find(|x| x.0 == u) { let e = wrap(vm, i); vm.call(&f, &Undef, &[e, Num(x.1 as f64), Num(x.2 as f64)])?; } }
+                    Ok(())
+                })?;
+            }
+            return Ok(true)
+        }
     };
     let f = vm.prop(&h, name)?;
     Ok(vm.call(&f, &h, &args)?.truth())
+}
+
+/// Los marcos que han cambiado de tamaño lo saben y se vuelven a dibujar.
+fn fit_frames(vm: &mut Vm) {
+    for r in 1..page(vm).worlds.len() {
+        let w = &page(vm).worlds[r];
+        let (Some(h), false, old) = (w.host, w.dead, w.size) else { continue };
+        if !page(vm).rects.contains_key(&h) { continue }
+        let new = frame_size(vm, h);
+        if (new.0 - old.0).abs() < 0.5 && (new.1 - old.1).abs() < 0.5 { continue }
+        page(vm).worlds[r].size = new;
+        dom(vm).version += 1;
+        with(vm, r as u16, |vm| { let x = helper(vm, r as u16, "act").and_then(|h| { let f = vm.prop(&h, "resize")?; vm.call(&f, &h, &[Num(new.0 as f64), Num(new.1 as f64)]) }).map(|_| ()); finish(vm, x); });
+    }
 }
 
 /// La página abierta: atiende a la persona, a la red y a sus temporizadores, y
@@ -768,7 +1049,8 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
                 let title = title_of(vm, doc).unwrap_or(had.to_owned());
                 let sz = page(vm).size;
                 let tree = dom(vm).export(doc).unwrap_or(Tree::Text(String::new()));
-                let out = (live.show)(&tree, &title, sz, log.take().unwrap_or_default(), size);
+                let frames = frame_views(vm);
+                let out = (live.show)(&tree, &title, sz, log.take().unwrap_or_default(), size, frames);
                 cost = t.elapsed();
                 last = Instant::now();
                 shown = Some(ver);
@@ -795,7 +1077,7 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
         match msg {
             Some(Msg::Act(n, a)) => {
                 if trace && !matches!(a, Act::Layout(_)) { eprintln!("  [suceso] {}", format!("{a:?}").chars().take(200).collect::<String>()) }
-                let quiet = matches!(a, Act::Layout(_) | Act::Images(_) | Act::Scroll(_) | Act::Hover { .. } | Act::Message { .. } | Act::Port { .. });
+                let quiet = matches!(a, Act::Layout(_) | Act::Images(_) | Act::Scroll(_) | Act::Hover { .. });
                 if let Act::Resize(s) = &a { size = Some(*s); shown = None }
                 let r = act(vm, a);
                 let ok = *r.as_ref().unwrap_or(&true);
@@ -805,9 +1087,10 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
             }
             Some(Msg::Net(id, r)) => { page(vm).flying -= 1; if let Some((f, realm)) = page(vm).calls.remove(&id) { with(vm, realm, |vm| { let h = vm.held.len(); vm.nest += 1; vm.held.push(f.clone()); let a = reply_args(vm, r); let r = vm.call(&f, &Undef, &a).map(|_| ()); vm.nest -= 1; vm.held.truncate(h); finish(vm, r) }); } }
             Some(Msg::Script(n, r, name, code)) => with(vm, r, |vm| script_came(vm, n, &name, code)),
-            Some(Msg::Frame(n, r, u, t)) => with(vm, r, |vm| if let Some(t) = t { load_frame(vm, n, &t, &u) }),
+            Some(Msg::Frame(n, r, u, t)) => with(vm, r, |vm| { let got = t.map(|t| (u.clone(), t)); frame_came(vm, n, u, got) }),
             Some(Msg::Modules(r, n, call, key, found)) => with(vm, r, |vm| modules_came(vm, n, call, &key, found)),
-            Some(Msg::Image(n, w, h)) => { let e = wrap(vm, n); let r = helper(vm, 0, "imageDone").and_then(|f| vm.call(&f, &Undef, &[e, Num(w as f64), Num(h as f64)]).map(|_| ())); finish(vm, r); }
+            Some(Msg::Worker(r, id, u, t)) => worker_came(vm, r, id, &u, t),
+            Some(Msg::Image(n, w, h)) => { let d = dom(vm).n(n).doc; let at = doc_realm(vm, d); with(vm, at, |vm| { let e = wrap(vm, n); let r = helper(vm, at, "imageDone").and_then(|f| vm.call(&f, &Undef, &[e, Num(w as f64), Num(h as f64)]).map(|_| ())); finish(vm, r); }) }
             _ => {}
         }
         jobs_all(vm);
@@ -1081,5 +1364,54 @@ mod tests {
         let base = "https://a.org/x/y?q=1#z";
         for (rel, want) in [("k", "https://a.org/x/k"), ("../k?a b", "https://a.org/k?a%20b"), ("?n", "https://a.org/x/y?n"), ("#h", "https://a.org/x/y?q=1#h"), ("//B.com:443/p", "https://b.com/p"), ("http://ñandú.es:80", "http://xn--and-6ma2c.es/"), ("data:text/x,a b", "data:text/x,a b"), ("https://u:p@h.io:8/./a/../b", "https://u:p@h.io:8/b"), ("", "https://a.org/x/y?q=1"), ("https://a b/", "mal"), ("/é", "https://a.org/%C3%A9")] { assert_eq!(j(rel, base), want, "{rel}") }
         assert!(Url::parse("k", None).is_none());
+    }
+
+    #[test]
+    fn a_site_chooses_who_can_show_it_inside() {
+        let a = |l: &[&str]| l.iter().map(|o| Some(o.to_string())).collect::<Vec<_>>();
+        let u = "https://b.org/x";
+        assert!(may_frame(u, &[], &[], &a(&["https://a.org"])));
+        assert!(!may_frame(u, &["DENY"], &[], &a(&["https://b.org"])));
+        assert!(may_frame(u, &["SAMEORIGIN"], &[], &a(&["https://b.org"])) && !may_frame(u, &["SAMEORIGIN"], &[], &a(&["https://b.org", "https://a.org"])) && !may_frame(u, &["SAMEORIGIN"], &[], &[None]));
+        let c = |l: &str, o: &str| may_frame(u, &["DENY"], &[&format!("default-src *; frame-ancestors {l}")], &a(&[o]));
+        assert!(c("'self'", "https://b.org") && !c("'self'", "https://a.org") && !c("'none'", "https://b.org") && c("https:", "https://a.org") && c("*.a.org", "https://w.a.org") && !c("*.a.org", "https://a.org") && !c("*.a.org", "https://mala.org") && c("a.org", "https://a.org") && !c("a.org", "https://a.org.malo.net"));
+    }
+
+    #[test]
+    fn workers_answer_without_seeing_the_page() {
+        let html = "<!doctype html><title>x</title><body><script>var l=[],c=\"onmessage=function(e){postMessage([e.data.n*2,typeof document,typeof window,self===this||typeof this,self instanceof WorkerGlobalScope,name])};postMessage(typeof importScripts)\";\
+            var w=new Worker(URL.createObjectURL(new Blob([c])),{name:'w1'});w.onmessage=function(e){l.push(e.data);if(Array.isArray(e.data)){w.terminate();w.postMessage({n:1})}document.title=l.join('|')};w.postMessage({n:21});\
+            var m=new Worker(URL.createObjectURL(new Blob(['x y'])));m.onerror=function(){l.push('roto');document.title=l.join('|')};try{new Worker('https://otro.org/w.js')}catch(e){document.body.append(e.name)}</script>";
+        let page = crate::web::render_with_scripts(html, "https://e.org/a", 1., true);
+        assert!(page.title.contains("function") && page.title.contains("42,undefined,undefined,true,true,w1") && page.title.contains("roto"), "{} {:#?}", page.title, page.script_log);
+        assert_eq!(page.text.trim(), "SecurityError");
+    }
+
+    fn data(html: &str) -> String { format!("data:text/html,{}", html.bytes().map(|b| format!("%{b:02X}")).collect::<String>()) }
+
+    #[test]
+    fn frames_of_other_sites_only_exchange_copies() {
+        let inner = data("<!doctype html><p id=p>marco</p><script>var r=[];function no(n,f){try{f();r.push('MAL '+n)}catch(e){r.push(e.name+(e instanceof DOMException))}}\
+            no('doc',()=>parent.document);no('var',()=>parent.secreto);no('dir',()=>top.location.href);no('pone',()=>{parent.x=1});\
+            try{localStorage.setItem('k','v')}catch(e){}document.cookie='robo=1';\
+            onmessage=function(e){r.push(e.origin,e.source===parent,e.data.constructor===Object,e.data.l[1].getTime(),e.data.m.get('a'),new Uint8Array(e.data.b)[1],e.data.yo===e.data);r.push(self!==top,frameElement===null,origin,innerWidth);\
+            e.ports[0].onmessage=function(m){e.ports[0].postMessage(m.data*2)};e.source.postMessage({r:r.join(),c:document.cookie},'*')}</script>");
+        let html = format!("<!doctype html><title>x</title><body><p id=o></p><iframe id=f name=otro width=200 height=80 src=\"{inner}\"></iframe><script>var secreto=1,l=[];var f=document.getElementById('f');\
+            addEventListener('message',function(e){{l.push(e.data.r,'c'+e.data.c,e.origin,e.source===f.contentWindow,e.data.constructor===Object);c.port1.postMessage(21)}});var c=new MessageChannel();c.port1.onmessage=function(e){{l.push(e.data);document.getElementById('o').textContent=l.join('|')}};\
+            f.onload=function(){{try{{f.contentWindow.document;l.push('MAL')}}catch(e){{l.push(e.name)}}l.push(f.contentDocument===null,window.otro===f.contentWindow,window[0]===f.contentWindow,length);\
+            var d={{l:[1,new Date(7)],m:new Map([['a',3]]),b:new Uint8Array([4,5]).buffer}};d.yo=d;f.contentWindow.postMessage('perdido','https://otro.org');f.contentWindow.postMessage(d,'*',[c.port2])}}</script>");
+        let page = crate::web::render_with_scripts(&html, "https://e.org/a", 1., true);
+        assert!(page.text.contains("SecurityError|true|true|true|1|SecurityErrortrue,SecurityErrortrue,SecurityErrortrue,SecurityErrortrue,https://e.org,true,true,7,3,5,true,true,true,null,200|c|null|true|true|42"), "{} {:#?}", page.text, page.script_log);
+        // Se dibuja dentro de su caja, con su propio nombre para los sucesos.
+        let at = page.visuals.iter().position(|v| matches!(v, crate::web::Visual::Box { tag, .. } if tag == "iframe")).unwrap();
+        assert!(page.visuals[at..].iter().any(|v| matches!(v, crate::web::Visual::Text(_, t) if t == "marco")));
+    }
+
+    #[test]
+    fn frames_of_the_same_site_share_and_know_who_writes() {
+        let html = "<!doctype html><title>x</title><style>p{color:red}</style><body><p id=o></p><iframe id=f name=n1 srcdoc=\"<p id=q>dentro</p><script>var dato=5;addEventListener('message',function(e){parent.fin(e.source===parent,e.origin,e.data)});parent.postMessage('hola','*')</script>\"></iframe><iframe sandbox srcdoc=\"<script>parent.roto=1</script>\"></iframe><script>var l=[];\
+            function fin(a,b,c){l.push(a,b,c);document.getElementById('o').textContent=l.join('|')}onmessage=function(e){var w=document.getElementById('f').contentWindow;l.push(e.source===w,w!==window,w.dato,n1===w,w.document.getElementById('q').textContent,w.frameElement.id,w.location.href,typeof roto,e.data);w.postMessage([1],location.origin)}</script>";
+        let page = crate::web::render_with_scripts(html, "https://e.org/a", 1., true);
+        assert!(page.text.contains("true|true|5|true|dentro|f|about:srcdoc|undefined|hola|true|https://e.org|1"), "{} {:#?}", page.text, page.script_log);
     }
 }

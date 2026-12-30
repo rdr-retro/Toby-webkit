@@ -645,8 +645,10 @@ impl Vm {
         self.stack.extend_from_slice(args);
         self.enter(args.len(), Some(newt.clone()))
     }
-    /// Llama con todo ya en la pila y espera al resultado.
-    fn enter(&mut self, n: usize, newt: Option<Val>) -> Res {
+    /// Llama con todo ya en la pila y espera al resultado. El mundo queda como
+    /// estaba, aunque la función sea de otro.
+    fn enter(&mut self, n: usize, newt: Option<Val>) -> Res { let realm = self.realm; let r = self.enter_in(n, newt); self.realm = realm; r }
+    fn enter_in(&mut self, n: usize, newt: Option<Val>) -> Res {
         let bottom = self.stack.len() - n - 2;
         if self.nest > 220 { self.stack.truncate(bottom); return self.range_error("Maximum call stack size exceeded") }
         let held = self.held.len();

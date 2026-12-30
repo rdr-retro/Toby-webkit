@@ -24,9 +24,12 @@ impl<'a> Flow<'a> {
 
     fn table(&mut self, n: usize) -> Table {
         let g = &self.elems[n].style.layout;
-        let spacing = if g.collapse { 0.0 } else { g.spacing.unwrap_or(2.0) };
+        let spacing = if g.collapse { 0.0 } else { g.spacing.unwrap_or(if self.elems[n].tag == "table" { 2.0 } else { 0.0 }) };
         let (mut rows, mut captions) = (Vec::new(), Vec::new());
         self.table_rows(n, &mut rows, &mut captions, 0);
+        // Celdas sueltas: la tabla hace de su única fila.
+        let loose = rows.is_empty() && self.elems[n].children.iter().any(|c| matches!(c, Child::Elem(c) if self.elems[*c].style.display == Display::Cell && !self.elems[*c].gone()));
+        if loose { rows.push(n) }
         rows.truncate(20_000);
         let mut cells: Vec<TableCell> = Vec::new();
         // Filas que aún tapan cada columna las celdas de arriba.
@@ -35,7 +38,7 @@ impl<'a> Flow<'a> {
             let mut column = 0;
             for c in &self.elems[*row].children {
                 let Child::Elem(c) = c else { continue };
-                if self.elems[*c].gone() || self.elems[*c].absolute() { continue; }
+                if self.elems[*c].gone() || self.elems[*c].absolute() || loose && self.elems[*c].style.display != Display::Cell { continue; }
                 while busy.get(column).is_some_and(|b| *b > 0) { column += 1 }
                 let (span, tall) = self.elems[*c].style.layout.span;
                 let (span, tall) = (span.min(200), tall.min(rows.len() - r));
@@ -76,7 +79,7 @@ impl<'a> Flow<'a> {
         Table { columns, rows, cells, captions, spacing }
     }
 
-    fn lay_table(&mut self, mark: usize, n: usize, width: f32) -> f32 {
+    fn lay_table(&mut self, mark: usize, n: usize, width: f32, height: Option<f32>) -> f32 {
         let elems = self.elems;
         let t = self.table(n);
         let mut y = 0.0;
@@ -117,18 +120,21 @@ impl<'a> Flow<'a> {
         let mut x = gap;
         for w in &ws { xs.push(x); x += w + gap }
         let wide = |c: &TableCell| ws[c.column..c.column + c.span].iter().sum::<f32>() + gap * (c.span - 1) as f32;
-        let mut tall: Vec<f32> = t.rows.iter().map(|r| elems[*r].style.height.unwrap_or(0.0)).collect();
+        let mut tall: Vec<f32> = t.rows.iter().map(|r| if *r == n { 0.0 } else { elems[*r].style.height.unwrap_or(0.0) }).collect();
         let frags: Vec<usize> = t.cells.iter().map(|c| self.lay(c.node, wide(c), None, Want { w: Some(wide(c)), ..Want::default() }, None)).collect();
         for (c, f) in t.cells.iter().zip(&frags).filter(|(c, _)| c.tall == 1) { tall[c.row] = tall[c.row].max(self.frags[*f].h) }
         for (c, f) in t.cells.iter().zip(&frags).filter(|(c, _)| c.tall > 1) {
             let have = tall[c.row..c.row + c.tall].iter().sum::<f32>() + gap * (c.tall - 1) as f32;
             if self.frags[*f].h > have { tall[c.row + c.tall - 1] += self.frags[*f].h - have }
         }
+        // Lo que le sobra a una tabla con alto propio se reparte entre sus filas.
+        let spare = height.map_or(0.0, |h| h - y - tall.iter().sum::<f32>() - gap * (tall.len() as f32 + 1.0));
+        if spare > 0.0 { let sum = tall.iter().sum::<f32>() + tall.len() as f32; for h in &mut tall { *h += spare * (*h + 1.0) / sum } }
         let mut row_frags = Vec::with_capacity(t.rows.len());
         for (r, node) in t.rows.iter().enumerate() {
             y += gap;
             let inner = (width - 2.0 * gap).max(0.0);
-            let f = self.push(Fragment { node: *node, w: inner, h: tall[r], cw: inner, ch: tall[r], ..Fragment::default() });
+            let f = self.push(Fragment { node: *node, w: inner, h: tall[r], cw: inner, ch: tall[r], anon: *node == n, ..Fragment::default() });
             self.put(mark, f, gap, y);
             row_frags.push(f);
             y += tall[r];

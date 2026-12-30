@@ -726,7 +726,7 @@ impl Browser {
                     self.navigate(&url, false, win);
                 }
             }
-            Wish::Focus(_) | Wish::Copy(_) | Wish::Message { .. } | Wish::Port { .. } => {}
+            Wish::Focus(_) | Wish::Copy(_) => {}
         }
     }
     /// La página cambia su dirección sin cargar otra: solo dentro de su sitio.
@@ -1739,6 +1739,7 @@ fn run_presses(url: &str, out: &Path, size: (u32, u32), wait_ms: u64, presses: &
         println!("Escrito «{text}»: {}", b.current_url);
     }
     let canvas = b.render_frame();
+    if let Some(v) = b.view.as_ref().filter(|_| std::env::var_os("TOBY_REGISTRO").is_some_and(|v| v == "cajas")) { print_boxes(&v.tree, &b.frags, b.root, 0) }
     let _ = fs::remove_file(&jar);
     canvas.save_png(out)
 }
@@ -2518,6 +2519,23 @@ mod tests {
             var o={{}};o[Symbol.iterator]=function(){{var n=0;return{{next:function(){{return n<3?{{value:n++,done:false}}:{{done:true}}}}}}}};var t='';for(var v of o)t+=v;\
             document.getElementById('p').textContent=[x,String.doble('a'),'b'.eco(),t,String.prototype.slice.call('hola',1),String.fromCodePoint(233)].join(' ')</script>"));
         assert!(says(&b, "1 aa b! 012 ola é"));
+    }
+
+    #[test]
+    fn a_frame_takes_clicks_letters_links_and_forms() {
+        let hex = |h: &str| format!("data:text/html,{}", h.bytes().map(|b| format!("%{b:02X}")).collect::<String>());
+        let last = hex("<!doctype html><p id=ult>llegada</p>");
+        let inner = hex(&format!("<!doctype html><body style='margin:0'><p id=dice>-</p><button id=toca>toca</button><input id=letra><a id=va href='{last}'>va</a><script>var $=function(i){{return document.getElementById(i)}};$('toca').onclick=function(e){{$('dice').textContent='en '+(e.clientX<200&&e.clientY<200)+' '+innerWidth;parent.postMessage('tocado','*')}};$('letra').oninput=function(){{$('dice').textContent='letra '+this.value}}</script>"));
+        let (mut b, rx) = alive(&format!("<!doctype html><body style='margin:0'><div style='height:300px'></div><p id=o>-</p><iframe style='margin-left:300px;border:0' width=400 height=200 src=\"{inner}\"></iframe><script>onmessage=function(e){{document.getElementById('o').textContent='oye '+e.data+' '+e.origin}}</script>"));
+        until(&mut b, "marco dibujado", |b| b.view.as_ref().unwrap().tree.elems.iter().any(|e| e.id == "toca"));
+        press(&mut b, "toca");
+        until(&mut b, "clic dentro, con sus coordenadas", |b| says(b, "en true 400") && says(b, "oye tocado null"));
+        press(&mut b, "letra");
+        b.field_key(Key::Char('q'), false, false, false, None);
+        until(&mut b, "letra dentro", |b| says(b, "letra q"));
+        press(&mut b, "va");
+        until(&mut b, "el enlace cambia solo el marco", |b| says(b, "llegada") && says(b, "oye tocado"));
+        assert!(rx.try_recv().is_err(), "la página sigue siendo la misma");
     }
 
     #[test]

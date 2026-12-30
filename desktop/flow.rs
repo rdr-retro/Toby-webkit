@@ -100,6 +100,8 @@ pub struct Flow<'a> {
     sizes: Vec<Option<(f32, f32)>>,
     /// Margen de abajo que la última caja deja para su vecina.
     tail: Margin,
+    /// Alto fijo de la caja que se está llenando, para los altos en %.
+    inner: Option<f32>,
     depth: usize,
 }
 
@@ -122,7 +124,7 @@ fn spread(code: u8, free: f32, n: usize) -> (f32, f32) {
 
 impl<'a> Flow<'a> {
     pub fn new(elems: &'a [ElementData], fonts: &'a FontBook, dims: &'a HashMap<String, (u32, u32)>, viewport: (f32, f32)) -> Self {
-        Self { elems, fonts, dims, viewport, frags: Vec::new(), sizes: vec![None; elems.len()], tail: (0.0, 0.0), depth: 0 }
+        Self { elems, fonts, dims, viewport, frags: Vec::new(), sizes: vec![None; elems.len()], tail: (0.0, 0.0), inner: None, depth: 0 }
     }
 
     /// Coloca el documento entero y devuelve su caja.
@@ -167,7 +169,7 @@ impl<'a> Flow<'a> {
         h.min(g.max_height.map_or(f32::MAX, inner)).max(if g.min_height > 0.0 { inner(g.min_height) } else { 0.0 })
     }
 
-    fn replaced(&self, n: usize) -> bool { matches!(self.elems[n].tag.as_str(), "img" | "svg" | "video" | "input" | "textarea" | "select" | "canvas" | "iframe") || self.elems[n].tag == "button" && self.elems[n].children.is_empty() }
+    fn replaced(&self, n: usize) -> bool { matches!(self.elems[n].tag.as_str(), "img" | "svg" | "video" | "input" | "textarea" | "select" | "canvas") || matches!(self.elems[n].tag.as_str(), "button" | "iframe") && self.elems[n].children.is_empty() }
 
     /// Medida propia de imágenes y controles.
     fn natural(&self, n: usize) -> (f32, f32) {
@@ -369,7 +371,7 @@ impl<'a> Flow<'a> {
             match s.display {
                 Display::Flex | Display::InlineFlex => self.flex(mark, n, width, height),
                 Display::Grid => self.grid(mark, n, width, height),
-                Display::Table => self.lay_table(mark, n, width),
+                Display::Table => self.lay_table(mark, n, width, height),
                 _ => {
                     let own = self.own_context(n);
                     let mut mine = Floats::default();
@@ -499,7 +501,14 @@ impl<'a> Flow<'a> {
     /// Bloques uno debajo de otro y líneas entre ellos. Devuelve el alto y el
     /// margen que queda por debajo.
     #[allow(clippy::too_many_arguments)]
-    fn flow(&mut self, mark: usize, n: usize, children: &[Child], width: f32, tall: Option<f32>, floats: &mut Floats, (ox, oy): (f32, f32), open_top: bool) -> (f32, Margin) {
+    fn flow(&mut self, mark: usize, n: usize, children: &[Child], width: f32, tall: Option<f32>, floats: &mut Floats, at: (f32, f32), open_top: bool) -> (f32, Margin) {
+        let old = std::mem::replace(&mut self.inner, tall);
+        let out = self.flow_in(mark, n, children, width, tall, floats, at, open_top);
+        self.inner = old;
+        out
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn flow_in(&mut self, mark: usize, n: usize, children: &[Child], width: f32, tall: Option<f32>, floats: &mut Floats, (ox, oy): (f32, f32), open_top: bool) -> (f32, Margin) {
         let elems = self.elems;
         let mut y = 0.0f32;
         let mut last: Margin = (0.0, 0.0);
@@ -680,6 +689,11 @@ impl<'a> Flow<'a> {
         let b = &self.frags[f];
         if b.text.is_some() { return Some(b.y + self.fonts.baseline(self.elems[b.node].font_key(), b.h)); }
         if depth > 40 || !b.anon && self.elems[b.node].style.layout.overflow_hidden { return None; }
+        if !b.anon && self.elems[b.node].style.display == Display::Table {
+            // Si ninguna celda de la primera fila va por su base, vale el pie de la fila.
+            let row = b.children.iter().map(|c| &self.frags[*c]).find(|r| r.node == b.node || self.elems[r.node].style.display == Display::Row);
+            if let Some(r) = row { if r.children.iter().all(|c| matches!(self.elems[self.frags[*c].node].style.layout.valign, 1 | 2 | 6)) { return Some(b.y + b.top + r.y + r.h) } }
+        }
         b.children.iter().rev().filter(|c| !self.frags[**c].holder).find_map(|c| self.base_of(*c, depth + 1)).map(|v| b.y + b.top + v)
     }
 
@@ -745,7 +759,7 @@ impl<'a> Flow<'a> {
                     if let Piece::Box { frag, .. } = &mut pieces[i] {
                         if *frag > usize::MAX / 2 {
                             let c = usize::MAX - *frag;
-                            let f = self.lay(c, width, None, Want { shrink: true, ..Want::default() }, None);
+                            let f = self.lay(c, width, self.inner, Want { shrink: true, ..Want::default() }, None);
                             *frag = f;
                         }
                     }
@@ -823,7 +837,7 @@ impl<'a> Flow<'a> {
     }
 
     fn float(&mut self, mark: usize, node: usize, width: f32, y: f32, floats: &mut Floats, (ox, oy): (f32, f32)) {
-        let f = self.lay(node, width, None, Want { shrink: true, ..Want::default() }, None);
+        let f = self.lay(node, width, self.inner, Want { shrink: true, ..Want::default() }, None);
         let (w, h) = (self.frags[f].w, self.frags[f].h);
         let left = self.elems[node].style.float == Float::Left;
         // Nunca por encima de un flotante anterior.
@@ -1043,6 +1057,19 @@ mod tests {
         at(&b, 3, (100.0, 0.0, 200.0, 50.0));
         at(&b, 4, (0.0, 20.0, 100.0, 30.0));
         at(&b, 5, (0.0, 50.0, 300.0, 10.0));
+    }
+
+    #[test]
+    fn cells_without_a_row_make_one_as_tall_as_their_table() {
+        let b = boxes("<div style='z-index:1;height:74px;width:206px'><div style='z-index:2;display:inline-block;height:100%'><div style='z-index:3;display:table;height:100%'><div style='z-index:4;display:table-cell;vertical-align:middle'><b style='z-index:5;display:block;width:52px;height:30px'></b></div></div></div></div>", 400.0);
+        at(&b, 2, (0.0, 0.0, 52.0, 74.0));
+        at(&b, 3, (0.0, 0.0, 52.0, 74.0));
+        at(&b, 4, (0.0, 0.0, 52.0, 74.0));
+        at(&b, 5, (0.0, 22.0, 52.0, 30.0));
+        // Dos seguidas, una sin texto y otra con él, quedan a la misma altura.
+        let cell = |i: usize, t: &str| format!("<div style='display:inline-block;height:100%'><div style='z-index:{i};display:table;height:100%'><div style='display:table-cell;vertical-align:middle'>{t}</div></div></div>");
+        let b = boxes(&format!("<div style='height:74px;width:206px'>{}{}</div>", cell(1, "<b style='display:block;width:52px;height:30px'></b>"), cell(2, "hola")), 400.0);
+        assert_eq!((b["1"].1, b["2"].1), (0.0, 0.0));
     }
 
     #[test]

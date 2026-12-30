@@ -3477,7 +3477,7 @@ impl Drop for OpenPage {
 pub(crate) fn open_live(html: String, base: String, viewport: (f32, f32)) -> Option<(Page, Option<OpenPage>)> {
     let (post, inbox) = std::sync::mpsc::channel();
     let (tx, updates) = std::sync::mpsc::channel();
-    let live = live::Live { inbox, post: post.clone(), updates: tx.clone(), show: Box::new(|_, _, _, _, _| empty_page("")) };
+    let live = live::Live { inbox, post: post.clone(), updates: tx.clone(), show: Box::new(|_, _, _, _, _, _| empty_page("")) };
     std::thread::Builder::new().name("toby-pagina".into()).stack_size(8 << 20).spawn(move || {
         let page = render_with(&html, &base, 1., true, viewport, Some(live));
         // Sin scripts no hay sesión: la página llega entera de una vez.
@@ -3503,26 +3503,29 @@ fn render_with(
     let mut title = find_tag_text(&root, "title").unwrap_or_default();
     let mut log = Vec::new();
     let mut effects = ScriptEffects::default();
-    let quirks = !html.trim_start().get(..256.min(html.trim_start().len())).unwrap_or(html).to_ascii_lowercase().contains("<!doctype");
+    let quirks = quirky(html);
     let live = live.map(|mut l| {
         let base = base.to_owned();
         let (first, asked) = ((density, viewport), 1.);
-        l.show = Box::new(move |root, title, scripts, log, size| {
+        l.show = Box::new(move |root, title, scripts, log, size, frames| {
             let (density, viewport) = size.map_or(first, |s| fit(root, asked, s));
             STYLE_KEEP.set(true);
             let mut root = root.clone();
             let mut page = draw_tree(&mut root, title.to_owned(), scripts, quirks, true, &base, density, viewport);
+            put_frames(&mut page, frames, density);
             page.script_log = log;
             page
         });
         l
     });
+    let mut frames = Vec::new();
     let scripts = if enabled {
-        run_scripts(&mut root, &mut title, &mut log, base, &mut effects, viewport, quirks, live)
+        run_scripts(&mut root, &mut title, &mut log, base, &mut effects, viewport, quirks, live, &mut frames)
     } else {
         (0, 0)
     };
     let mut page = draw_tree(&mut root, title, scripts, quirks, enabled, base, density, viewport);
+    put_frames(&mut page, frames, density);
     page.effects = effects;
     page.script_log = log;
     page
@@ -3530,9 +3533,9 @@ fn render_with(
 
 /// Los scripts van en su propio hilo: quien llama puede tener poca pila.
 #[allow(clippy::too_many_arguments)]
-fn run_scripts(root: &mut Node, title: &mut String, log: &mut Vec<String>, base: &str, effects: &mut ScriptEffects, viewport: (f32, f32), quirks: bool, live: Option<live::Live>) -> (usize, usize) {
+fn run_scripts(root: &mut Node, title: &mut String, log: &mut Vec<String>, base: &str, effects: &mut ScriptEffects, viewport: (f32, f32), quirks: bool, live: Option<live::Live>, frames: &mut Vec<live::FrameView>) -> (usize, usize) {
     let done = std::thread::scope(|s| {
-        let work = || live::run(root, title, log, base, effects, viewport, quirks, live);
+        let work = || live::run(root, title, log, base, effects, viewport, quirks, live, frames);
         std::thread::Builder::new().name("toby-js".into()).stack_size(64 << 20).spawn_scoped(s, work).ok().and_then(|w| w.join().ok())
     });
     done.unwrap_or_else(|| { log.push("JavaScript se ha parado por un fallo interno".into()); (0, 0) })
@@ -3548,6 +3551,61 @@ fn fit(root: &Node, density: f32, viewport: (f32, f32)) -> (f32, (f32, f32)) {
         }
     }
     (density, viewport)
+}
+
+/// Sin `<!doctype html>` valen las reglas viejas.
+fn quirky(html: &str) -> bool {
+    let start = html.trim_start();
+    !start.get(..256.min(start.len())).unwrap_or(start).to_ascii_lowercase().contains("<!doctype")
+}
+
+thread_local! { static FRAME_SHEETS: std::cell::RefCell<HashMap<String, (u64, css_selectors::Sheet)>> = Default::default(); }
+
+/// Dibuja cada marco con sus estilos y su medida y lo mete en la caja de su
+/// `<iframe>`, como si fuera contenido suyo que se desplaza por dentro.
+fn put_frames(page: &mut Page, frames: Vec<live::FrameView>, density: f32) {
+    if frames.is_empty() { return }
+    let main = STYLE_SHEET.take();
+    for f in frames {
+        let Some(at) = page.visuals.iter().position(|v| matches!(v, Visual::Box { tag, handle, style, .. } if tag == "iframe" && *handle == f.handle && !style.layout.hidden && !style.display_none)) else { continue };
+        STYLE_SHEET.set(FRAME_SHEETS.with_borrow_mut(|s| s.remove(&f.handle)));
+        let mut tree = f.tree;
+        let size = (f.size.0 / density, f.size.1 / density);
+        let inner = draw_tree(&mut tree, String::new(), (0, 0), f.quirks, true, &f.base, density, size);
+        if let Some(s) = STYLE_SHEET.take() { FRAME_SHEETS.with_borrow_mut(|m| m.insert(f.handle.clone(), s)); }
+        let (forms, controls) = (page.sending.len(), page.controls.len());
+        let Visual::Box { depth, style, .. } = &mut page.visuals[at] else { continue };
+        let deep = *depth + 1;
+        let g = &mut style.layout;
+        if style.width.is_none() && g.width_pct.is_none() { style.width = Some(300. * density) }
+        if style.height.is_none() && g.height_pct.is_none() { style.height = Some(150. * density) }
+        if style.display == Display::Inline { style.display = Display::InlineBlock }
+        if g.position == 0 { (g.position, g.inset, g.inset_pct) = (1, [None; 4], [None; 4]) }
+        (g.overflow_hidden, g.scrolls) = (true, !f.still);
+        if let Some(b) = inner.background { style.background = Some(b) }
+        page.sending.extend(inner.sending);
+        page.controls.extend(inner.controls.into_iter().map(|mut c| { c.form = c.form.map(|n| n + forms); c }));
+        let list: Vec<Visual> = inner.visuals.into_iter().map(|mut v| {
+            match &mut v {
+                Visual::Text(d, _) => *d += deep,
+                Visual::Box { depth, tag, style, url, control, .. } => {
+                    *depth += deep;
+                    *control = control.map(|n| n + controls);
+                    // El fondo y los bordes de la página son los de la ventana, no los del marco.
+                    if tag == "html" || tag == "body" { *tag = "div".into() }
+                    // A dónde lleva un enlace lo decide el marco.
+                    if tag == "a" && !std::mem::take(url).is_empty() { style.layout.pointer = true }
+                    if style.layout.position == 3 { style.layout.position = 2 }
+                    let bg = &mut style.layout.bg_image;
+                    if !bg.is_empty() && !bg.starts_with("data:") { *bg = resolve_url(&f.base, bg) }
+                }
+                Visual::Choice(..) => {}
+            }
+            v
+        }).collect();
+        page.visuals.splice(at + 1..at + 1, list);
+    }
+    STYLE_SHEET.set(main);
 }
 
 /// De los elementos, con sus estilos, a lo que hay que dibujar.

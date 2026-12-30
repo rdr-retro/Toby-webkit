@@ -8,6 +8,7 @@ pub mod lib;
 pub mod loader;
 pub mod object;
 pub mod parse;
+pub mod pass;
 pub mod regex;
 pub mod value;
 pub mod vm;

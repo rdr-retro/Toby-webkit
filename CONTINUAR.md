@@ -30,7 +30,7 @@ Los archivos `vm/web.rs`, `vm/ecma/`, `vm/js.rs`, `vm/css_*.rs` y `vm/svg.rs` es
 1. `::before` y `::after`, máscaras, degradados e imágenes SVG: iconos y logotipos.
 2. Orden de pintado con `z-index` y cajas fijas al desplazar.
 3. Tiempo de carga de GitHub y BBC.
-4. `iframe` como página aparte (cada uno con sus scripts, `postMessage` y scripts añadidos sobre la marcha): sin eso no se ve el captcha de Google ni muchos vídeos y formularios incrustados.
+4. Comprobar a mano el captcha de Google y vídeos y formularios incrustados.
 5. Llevar `desktop/flow.rs` y la pintura a ASTEROID y servir con ellos `android.webkit.WebView`.
 
 ## Formularios
@@ -48,8 +48,6 @@ Está en `vm/ecma/`, escrito desde cero: `lex` y `parse` leen, `compile` traduce
 
 Lo que hizo un script antes de fallar se queda hecho, como en cualquier navegador.
 
-El motor de antes (`vm/js_runtime.rs`, `js_syntax.rs`, `js_pattern.rs`, `js_live.rs`, `js_prelude.js` y el empaquetador de módulos de `vm/web.rs`) ya no se usa: solo falta borrarlo. De `vm/js.rs` valen las pruebas.
-
 Pendiente: un módulo no ve las funciones de otro que lo pide a él hasta que ese se ejecuta; «atrás» tras `history.pushState` sale de la página en vez de volver un paso; `getComputedStyle` da valores por defecto, no los de las hojas de estilo.
 
 ## Páginas vivas
@@ -58,6 +56,16 @@ Pendiente: un módulo no ve las funciones de otro que lo pide a él hasta que es
 
 `--pulsa TEXTO` (repetible) pulsa lo que tenga ese texto usando la ventana sin abrirla, y `--banco` mide los milisegundos por imagen. GitHub necesita `--wait 6000` para acabar de llenarse.
 
+## Marcos y trabajadores
+
+Cada `<iframe>` es otro mundo de JavaScript (`World` en `page.rs`) dentro del hilo de la página, con su origen, sus cookies y su tamaño. `web::put_frames` lo dibuja con sus propios estilos y mete el resultado en la caja del `<iframe>`, así que el ratón, los campos y las imágenes van solos. Un suceso va al mundo del elemento donde ocurre.
+
+- Del mismo sitio se ven enteros. De otro sitio solo queda una ventana (`H.far`) que admite mensajes y cambiar de dirección. Lo que pasa entre mundos se copia en `pass.rs`: nunca debe llegar un objeto del otro lado.
+- Se respetan `X-Frame-Options`, `frame-ancestors`, `sandbox` y no meter HTTP en HTTPS.
+- Un `Worker` es un mundo sin documento que habla por un puerto. Comparte hilo con la página: si calcula mucho, la frena. No hay `SharedWorker` ni módulos en trabajadores.
+
+Es aislamiento entre mundos de un mismo motor, no entre procesos.
+
 ## Captcha de Google
 
-Se prueba en `https://www.google.com/recaptcha/api2/demo`, no con búsquedas (bloquean la conexión). El núcleo de JavaScript ya está; falta `iframe` de otro sitio como página viva aparte: `page.rs` ya aparta los mensajes que van a esos marcos (`Wish::Message` y `Wish::Port`) y sabe recibirlos (`Act::Message` y `Act::Port`), pero la ventana aún no los abre.
+Se prueba en `https://www.google.com/recaptcha/api2/demo`, no con búsquedas (bloquean la conexión). La casilla se ve y arrancan sus dos marcos y su `Worker`. Falta comprobar a mano qué pasa al marcarla: la casilla y las imágenes las resuelve la persona, nunca el programa.
