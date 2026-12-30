@@ -61,6 +61,7 @@ impl ElementData {
             Display::Block
                 | Display::Flex
                 | Display::Grid
+                | Display::InlineGrid
                 | Display::Row
                 | Display::Table
                 | Display::Cell

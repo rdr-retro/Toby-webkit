@@ -202,7 +202,7 @@ impl<'a> Flow<'a> {
         let auto_w = elems[n].style.width.is_none() && g.width_pct.is_none() && !self.replaced(n);
         let auto_h = elems[n].style.height.is_none() && g.height_pct.is_none() && !self.replaced(n) && g.ratio.is_none();
         let mut want = Want { shrink: true, ..Want::default() };
-        if let (Some(l), Some(r), true) = (left, right, auto_w && !g.shrinks) {
+        if let (Some(l), Some(r), true) = (left, right, auto_w && !g.shrinks && g.by[0] == 0) {
             let v = (w - l - r - margins.0).max(0.0);
             want.w = Some(self.hold_width(n, w, &e, (v - e.across()).max(0.0)) + e.across());
         }

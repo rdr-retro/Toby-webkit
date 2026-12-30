@@ -245,7 +245,13 @@ impl Browser {
             }
         }
     }
-    fn handle_open(&mut self, win: Option<&Window>) { self.sync(); self.v.handle_open(); self.attend(win); self.attend_kept(win) }
+    /// Con `TOBY_ACCESO=carpeta`, al aparecer ahí un fichero `pide` se deja al
+    /// lado el esqueleto de la página que se ve.
+    fn sketch(&mut self) {
+        let Some(dir) = std::env::var_os("TOBY_ACCESO").map(PathBuf::from).filter(|d| d.is_absolute()) else { return };
+        if fs::remove_file(dir.join("pide")).is_ok() { self.v.whisper(web::live::Act::Bones(dir.join("esqueleto.html"))) }
+    }
+    fn handle_open(&mut self, win: Option<&Window>) { if web::live::watching() { self.sketch() } self.sync(); self.v.handle_open(); self.attend(win); self.attend_kept(win) }
     /// Las páginas de las otras pestañas siguen atendiendo, sin pintarse.
     fn attend_kept(&mut self, win: Option<&Window>) {
         for i in 0..self.tabs.len() {
@@ -2388,6 +2394,29 @@ mod tests {
         let (mut b, _rx) = alive(&format!("<!doctype html><p id=o>-</p><script>{}</script>", include_str!("../vm/ecma/pruebas/claves.js")));
         until(&mut b, "termina", |b| says(b, "todo") || says(b, "mal:"));
         assert!(says(&b, "todo cuadra"), "{:?}", b.view.as_ref().unwrap().tree.elems.iter().find(|e| e.id == "o").map(|e| e.children.iter().filter_map(|c| if let layout::Child::Text(t) = c { Some(t.clone()) } else { None }).collect::<String>()));
+    }
+
+    #[test]
+    fn grids_in_a_line_center_once_and_content_rules() {
+        let html = "<!doctype html><style>*{box-sizing:border-box}body{margin:0;font-size:10px}.ib{display:inline-grid;place-content:center;width:32px;height:32px;padding:0;border:1px solid}img{max-width:100%}i{display:block;height:10px}</style>\
+            <div><button class=ib id=a><svg id=a1 width=16 height=16></svg></button><a class=ib id=b><svg id=b1 width=16 height=16></svg></a></div>\
+            <div style='display:grid;width:200px;grid-template-columns:max-content auto'><i id=c style='width:20px'></i><i id=d></i></div>\
+            <div style='display:grid;width:200px;grid-template-columns:min-content 1fr'><span id=e style='display:flex;min-width:max-content'><img id=e1 width=16 height=16></span><b>muchas letras seguidas</b></div>\
+            <div id=f style='width:max-content;height:5px'><i style='width:70px'></i></div><p id=t class='uno dos' title=secreto data-size=small data-user=ana>Hola ana</p><script>1</script>";
+        let (mut b, _rx) = alive(html);
+        b.render_frame();
+        let v = b.view.as_ref().unwrap();
+        let list = layout::boxes(&v.tree, &b.frags, b.root);
+        let of = |id: &str| { let h = &v.tree.elems.iter().find(|e| e.id == id).unwrap().handle; list.iter().find(|x| x.0 == *h).unwrap().1 };
+        for (o, i) in [("a", "a1"), ("b", "b1")] { let (o, i) = (of(o), of(i)); assert_eq!((i[0] - o[0], i[1] - o[1]), (8.0, 8.0)) }
+        assert_eq!(of("a")[1], of("b")[1], "uno al lado del otro");
+        assert_eq!((of("d")[0], of("e")[2], of("e1")[2], of("f")[2]), (20.0, 16.0, 16.0, 70.0));
+        let to = std::env::temp_dir().join(format!("toby-huesos-{}", std::process::id()));
+        b.v.whisper(web::live::Act::Bones(to.clone()));
+        until(&mut b, "esqueleto", |_| std::fs::read_to_string(&to).is_ok_and(|t| t.contains("</html>")));
+        let t = std::fs::read_to_string(&to).unwrap();
+        let _ = std::fs::remove_file(&to);
+        assert!(t.contains("<p class=\"uno dos\" data-size=\"small\">xxxx xxx</p>") && !t.contains("secreto") && !t.contains("ana"), "{t}");
     }
 
     #[test]

@@ -38,6 +38,8 @@ pub enum Act {
     /// Dónde ha quedado cada elemento: izquierda, arriba, ancho y alto.
     /// La ventana ha colocado la página. Lo que se ha desplazado por dentro.
     Layout(Vec<(String, f32)>),
+    /// Guarda en un fichero el esqueleto de la página: ver `Dom::bones`.
+    Bones(std::path::PathBuf),
     /// Habla otra ventana.
     Window(Word),
     /// Dónde está ahora una ventana que se abrió desde aquí, o nada si se ha cerrado.
@@ -1299,6 +1301,13 @@ fn act(vm: &mut Vm, mut a: Act) -> Res<bool> {
             if !page(vm).worlds.get(to.realm as usize).is_some_and(|w| !w.dead && !w.opaque && w.origin == origin) { return Ok(true) }
             return with(vm, to.realm, |vm| { let f = helper(vm, to.realm, "called")?; vm.call(&f, &Undef, &[Num(from.number()), js(&name), js(&text)]).map(|_| true) });
         }
+        Act::Bones(to) => {
+            let doc = page(vm).worlds[0].doc;
+            let mut s = String::from("<!doctype html>");
+            dom(vm).bones(doc, &mut s);
+            let _ = std::fs::write(to, s);
+            return Ok(true);
+        }
         Act::Window(_) => return Ok(true),
         Act::Other(to, who, url) => {
             if !page(vm).worlds.get(to.realm as usize).is_some_and(|w| !w.dead) { return Ok(true) }
@@ -1340,7 +1349,7 @@ fn act_in(vm: &mut Vm, r: u16, a: Act) -> Res<bool> {
     let opt = |vm: &mut Vm, h: &Option<String>| match h { Some(h) => el(vm, h), None => Null };
     let (name, args) = match a {
         // Ya las ha atendido `act`.
-        Act::Window(_) | Act::Other(..) => return Ok(true),
+        Act::Window(_) | Act::Other(..) | Act::Bones(_) => return Ok(true),
         Act::Click { target, at, form, held } => ("click", vec![el(vm, &target), Num(at.0 as f64), Num(at.1 as f64), opt(vm, &form), Bool(held)]),
         Act::Down { target, at } => ("down", vec![el(vm, &target), Num(at.0 as f64), Num(at.1 as f64)]),
         Act::Up { target, at } => ("up", vec![el(vm, &target), Num(at.0 as f64), Num(at.1 as f64)]),
@@ -1447,7 +1456,7 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
             Some(Msg::Act(n, a)) => {
                 if watching() { match &a { Act::Click { form, .. } => diary("persona", if form.is_some() { "pulsa un botón de enviar" } else { "pulsa" }), Act::Enter { .. } => diary("persona", "pulsa Intro"), Act::Window(_) => diary("ventana", "llega un mensaje de otra ventana"), Act::Other(_, _, u) => diary("ventana", if u.is_some() { "la otra ventana ha cambiado de página" } else { "la otra ventana se ha cerrado" }), _ => {} } }
                 if trace && !matches!(a, Act::Layout(_)) { eprintln!("  [suceso] {}", format!("{a:?}").chars().take(200).collect::<String>()) }
-                let quiet = matches!(a, Act::Layout(_) | Act::Images(_) | Act::Scroll(_) | Act::Hover { .. } | Act::Down { .. } | Act::Up { .. });
+                let quiet = matches!(a, Act::Layout(_) | Act::Images(_) | Act::Scroll(_) | Act::Hover { .. } | Act::Down { .. } | Act::Up { .. } | Act::Bones(_));
                 if let Act::Resize(s) = &a { size = Some(*s); shown = None }
                 let r = act(vm, a);
                 let ok = *r.as_ref().unwrap_or(&true);

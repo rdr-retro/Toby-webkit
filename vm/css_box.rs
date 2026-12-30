@@ -50,6 +50,8 @@ pub(crate) struct Geometry {
     pub min_width: f32,
     /// `min-width` escrito, aunque sea 0: deja encoger del todo.
     pub min_set: bool,
+    /// `width` y `min-width` según el contenido: 0 no, 1 lo menos, 2 lo más, 3 lo que quepa.
+    pub by: [u8; 2],
     pub min_height: f32,
     pub nowrap: bool,
     pub max_width: Option<f32>,
@@ -174,7 +176,7 @@ pub(crate) struct Geometry {
 impl Default for Geometry {
     fn default() -> Self {
         Self {
-            width_pct: None, height_pct: None, min_width: 0., min_set: false, min_height: 0.,
+            width_pct: None, height_pct: None, min_width: 0., min_set: false, by: [0; 2], min_height: 0.,
             nowrap: false, max_width: None, max_pct: None, corners: [((0., 0.), (0., 0.)); 4], bg: Default::default(), mask: Default::default(),
             line: None, line_part: None, border_box: false, auto_margin: [false; 4],
             column: false, gap: 0., justify: 0, items: 0, valign: 0,
@@ -451,11 +453,11 @@ impl Style {
             "background-image" => g.bg.images = f.bg.images.clone(),
             "mask" | "mask-image" | "-webkit-mask" | "-webkit-mask-image" => g.mask = f.mask.clone(),
             "display" => (self.display, self.display_none) = (from.display, from.display_none),
-            "width" => (self.width, g.width_pct, g.off.width) = (from.width, f.width_pct, f.off.width),
+            "width" => (self.width, g.width_pct, g.off.width, g.by[0]) = (from.width, f.width_pct, f.off.width, f.by[0]),
             "height" => (self.height, g.height_pct, g.off.height) = (from.height, f.height_pct, f.off.height),
             "max-width" => (g.max_width, g.max_pct) = (f.max_width, f.max_pct),
             "max-height" => g.max_height = f.max_height,
-            "min-width" => (g.min_width, g.min_pct, g.min_set) = (f.min_width, f.min_pct, f.min_set),
+            "min-width" => (g.min_width, g.min_pct, g.min_set, g.by[1]) = (f.min_width, f.min_pct, f.min_set, f.by[1]),
             "min-height" => g.min_height = f.min_height,
             "margin" => (self.margin, g.margin_pct, g.auto_margin) = (from.margin, f.margin_pct, f.auto_margin),
             "padding" => (self.padding, g.pad_pct) = (from.padding, f.pad_pct),
@@ -714,7 +716,8 @@ impl Style {
                 self.display = match v {
                     "none" => Display::None,
                     "block" | "list-item" | "flow-root" | "table-row-group" | "table-caption" => Display::Block,
-                    "grid" | "inline-grid" => Display::Grid,
+                    "grid" => Display::Grid,
+                    "inline-grid" => Display::InlineGrid,
                     "inline-block" => Display::InlineBlock,
                     "inline-flex" => Display::InlineFlex,
                     "flex" => Display::Flex,
@@ -1017,13 +1020,16 @@ impl Style {
                 let (rel, off) = self.share(v, d).filter(|s| v.contains('(') || s.0 >= 0.).map_or((None, 0.), |s| (Some(s.0), s.1));
                 if n.is_none()
                     && rel.is_none()
-                    && !matches!(v, "auto" | "none" | "fit-content" | "max-content")
+                    && !matches!(v, "auto" | "none" | "fit-content" | "max-content" | "min-content" | "-moz-fit-content" | "-webkit-fit-content" | "-webkit-max-content" | "-moz-max-content")
                 {
                     return;
                 }
                 let fixed = if rel.is_none() { n } else { None };
+                // Lo que pida su contenido: lo menos, lo más o lo que quepa.
+                let by = if v.ends_with("min-content") { 1 } else if v.ends_with("max-content") { 2 } else if v.ends_with("fit-content") { 3 } else { 0 };
                 match k {
                     "width" => {
+                        self.layout.by[0] = by;
                         self.width = fixed;
                         (self.layout.width_pct, self.layout.off.width) = (rel, off);
                     }
@@ -1037,7 +1043,8 @@ impl Style {
                     }
                     "min-width" => {
                         self.layout.min_width = n.unwrap_or(0.);
-                        self.layout.min_set = v != "auto";
+                        self.layout.by[1] = by;
+                        self.layout.min_set = v != "auto" && by == 0;
                         (self.layout.min_pct, self.layout.off.min) = (rel, off);
                     }
                     "max-height" => {

@@ -509,6 +509,7 @@ pub(crate) enum Display {
     Flex,
     InlineFlex,
     Grid,
+    InlineGrid,
     Table,
     Row,
     Cell,
@@ -4356,7 +4357,7 @@ impl Look {
         if let Some((n, what)) = k.strip_prefix("border-").and_then(|b| b.split_once('-')) { if let Some(i) = side(n) { match what { "width" => return Some(px(edge(i))), "color" => return Some(tone(s.border_tone(i))), "style" => return Some(line(i)), _ => {} } } }
         if let Some(i) = side(k) { return Some(hold(g.inset[i], g.inset_pct[i], "auto")) }
         Some(match k {
-            "display" => if s.display_none { "none" } else if g.contents { "contents" } else if g.list_item && s.display == Display::Block { "list-item" } else { match s.display { Display::Block => "block", Display::Inline if s.float != Float::None || matches!(g.position, 2 | 3) => "block", Display::Inline => "inline", Display::InlineBlock => "inline-block", Display::Flex => "flex", Display::InlineFlex => "inline-flex", Display::Grid => "grid", Display::Table => "table", Display::Row => "table-row", Display::Cell => "table-cell", Display::None => "none" } }.into(),
+            "display" => if s.display_none { "none" } else if g.contents { "contents" } else if g.list_item && s.display == Display::Block { "list-item" } else { match s.display { Display::Block => "block", Display::Inline if s.float != Float::None || matches!(g.position, 2 | 3) => "block", Display::Inline => "inline", Display::InlineBlock => "inline-block", Display::Flex => "flex", Display::InlineFlex => "inline-flex", Display::InlineGrid => "inline-grid", Display::Grid => "grid", Display::Table => "table", Display::Row => "table-row", Display::Cell => "table-cell", Display::None => "none" } }.into(),
             "position" => ["static", "relative", "absolute", "fixed", "sticky"].get(g.position as usize).copied().unwrap_or("static").into(),
             "visibility" => if g.hidden { "hidden" } else { "visible" }.into(),
             "opacity" => num(g.opacity),

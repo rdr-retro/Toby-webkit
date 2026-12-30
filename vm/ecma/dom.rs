@@ -372,6 +372,32 @@ impl Dom {
             _ => None,
         }
     }
+    /// La página sin nada de lo que dice: etiquetas, clases y medidas, con cada
+    /// letra cambiada por una `x`. Para ver por qué algo se coloca mal sin leer
+    /// lo que hay en la cuenta de nadie.
+    pub fn bones(&self, i: N, out: &mut String) {
+        let n = self.n(i);
+        match n.kind {
+            TEXT => out.extend(n.text.text().chars().map(|c| if c.is_whitespace() { c } else if c.is_alphanumeric() { 'x' } else if c == '<' || c == '&' { '.' } else { c })),
+            DOCUMENT | FRAGMENT => for k in &n.kids { self.bones(*k, out) },
+            ELEMENT => {
+                let name = &*n.name;
+                if matches!(name, "script" | "style" | "link" | "meta" | "title" | "base" | "noscript" | "iframe" | "template") { return }
+                *out += &format!("<{name}");
+                for (k, v) in &n.attrs {
+                    let plain = v.len() <= 40 && v.bytes().all(|b| b.is_ascii_alphabetic() || b"-_ ".contains(&b));
+                    let drawn = n.svg && matches!(&**k, "d" | "viewBox" | "fill" | "stroke" | "transform" | "points" | "cx" | "cy" | "r" | "x" | "y");
+                    let keep = match &**k { "class" | "width" | "height" | "size" | "rows" | "cols" | "colspan" | "rowspan" => true, "style" => !v.contains("url("), "type" | "role" | "hidden" | "open" | "disabled" | "dir" | "popover" => plain, k if k.starts_with("data-") => plain && v.len() <= 20 && !["url", "id", "name", "user", "login", "hydro", "repo", "value"].iter().any(|w| k.contains(w)), _ => drawn };
+                    if keep { *out += &format!(" {k}=\"{}\"", v.replace('&', "&amp;").replace('"', "&quot;")) }
+                }
+                out.push('>');
+                if let Some(r) = n.inner { if name != "template" { *out += "<!--sombra-->"; let _ = r; } }
+                for k in &n.kids { self.bones(*k, out) }
+                if !matches!(name, "br" | "hr" | "img" | "input" | "wbr" | "source" | "area" | "col") { *out += &format!("</{name}>") }
+            }
+            _ => {}
+        }
+    }
     pub fn html(&self, i: N, inner: bool) -> String {
         let mut out = String::new();
         if inner { let i = if &*self.n(i).name == "template" { self.n(i).inner.unwrap_or(i) } else { i }; for k in &self.n(i).kids { self.write(*k, &mut out) } } else { self.write(i, &mut out) }

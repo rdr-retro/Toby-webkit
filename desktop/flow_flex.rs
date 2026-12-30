@@ -398,7 +398,7 @@ impl<'a> Flow<'a> {
             let own = i.node.map(|c| &elems[c].style);
             let js = own.map_or(0, |s| s.layout.justify_self);
             let js = choose(js, g.justify_items);
-            let auto = own.is_some_and(|s| s.width.is_some() || s.layout.width_pct.is_some() || s.layout.auto_margin[1] || s.layout.auto_margin[3]) || i.node.is_some_and(|c| self.rigid(c));
+            let auto = own.is_some_and(|s| s.width.is_some() || s.layout.width_pct.is_some() || s.layout.by[0] != 0 || s.layout.auto_margin[1] || s.layout.auto_margin[3]) || i.node.is_some_and(|c| self.rigid(c));
             let full = js == 0 && !auto;
             // El máximo escrito también vale para una caja estirada.
             let most = own.and_then(|s| s.layout.max_pct.map(|p| room * p / 100.0 + s.layout.off.max).or(s.layout.max_width)).is_none_or(|m| m >= room);
@@ -428,7 +428,8 @@ impl<'a> Flow<'a> {
             let along = |free: f32, code: u8, before: bool, after: bool| match (before, after, code) { (true, true, _) | (false, false, 1) => free / 2.0, (true, false, _) | (false, false, 2) => free, _ => 0.0 };
             self.put(mark, f, xs[c[0]] + along(sx, js, a[3], a[1]), ys[c[2]] + along(sy, al, a[0], a[2]));
         }
-        used
+        // Con un alto dado, el contenido ya está repartido en él.
+        height.map_or(used, |h| h.max(used))
     }
 }
 
@@ -522,8 +523,9 @@ fn resolve(tracks: &[Track], room: Option<f32>, gap: f32, need: &[(usize, usize,
         for i in over { held[i] = true }
     }
     if fill && free > 0.01 && !out.iter().any(|t| matches!(t.2, Top::Share(_))) {
-        let open = out.iter().filter(|t| t.2 == Top::Most).count();
-        if open > 0 { for t in out.iter_mut().filter(|t| t.2 == Top::Most) { t.0 += free / open as f32 } }
+        // Solo las `auto` se reparten lo que sobra.
+        let loose: Vec<usize> = tracks.iter().enumerate().filter(|(_, t)| matches!(t, Track::Auto) || matches!(t, Track::Range(_, b) if matches!(**b, Track::Auto))).map(|t| t.0).collect();
+        for i in &loose { out[*i].0 += free / loose.len() as f32 }
     }
     out.iter().map(|t| t.0).collect()
 }

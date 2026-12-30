@@ -229,7 +229,7 @@ impl<'a> Flow<'a> {
     fn atomic(&self, n: usize) -> bool {
         let e = &self.elems[n];
         e.style.float == Float::None && !e.absolute()
-            && (matches!(e.style.display, Display::InlineBlock | Display::InlineFlex) || self.replaced(n) && !matches!(e.style.display, Display::Block | Display::Flex | Display::Grid | Display::Table))
+            && (matches!(e.style.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid) || self.replaced(n) && !matches!(e.style.display, Display::Block | Display::Flex | Display::Grid | Display::Table))
     }
     fn blocky(&self, n: usize) -> bool { !self.inline(n) && !self.atomic(n) || self.inline(n) && self.holds_block(n, 0) }
     /// Un enlace o un `span` con bloques dentro se comporta como un bloque.
@@ -246,7 +246,7 @@ impl<'a> Flow<'a> {
     fn own_context(&self, n: usize) -> bool {
         let e = &self.elems[n];
         n == 0 || e.style.layout.overflow_hidden || e.style.float != Float::None || e.absolute() || self.atomic(n)
-            || matches!(e.style.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::Table | Display::Cell | Display::InlineBlock)
+            || matches!(e.style.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid | Display::Table | Display::Cell | Display::InlineBlock)
     }
 
     // ---- anchos mínimo y preferido ----
@@ -276,7 +276,7 @@ impl<'a> Flow<'a> {
         } else {
             match s.display {
                 Display::Flex | Display::InlineFlex => self.flex_sizes(n),
-                Display::Grid => self.grid_sizes(n),
+                Display::Grid | Display::InlineGrid => self.grid_sizes(n),
                 Display::Table => {
                     let t = self.table(n);
                     let gaps = t.spacing * (t.columns.len() as f32 + 1.0);
@@ -287,6 +287,8 @@ impl<'a> Flow<'a> {
         };
         let sizes = (self.hold_width(n, 0.0, &e, sizes.0), if s.layout.max_pct.is_some() { sizes.1 } else { self.hold_width(n, 0.0, &e, sizes.1) });
         let sizes = (fin(sizes.0), fin(sizes.1).max(fin(sizes.0)));
+        // `width` o `min-width: max-content`: ni quien la contiene la puede encoger.
+        let sizes = if s.layout.by.contains(&2) { (sizes.1, sizes.1) } else if s.layout.by[0] == 1 { (sizes.0, sizes.0) } else { sizes };
         self.depth -= 1;
         self.sizes[n] = Some(sizes);
         sizes
@@ -366,6 +368,7 @@ impl<'a> Flow<'a> {
             None => {
                 let w = match asked {
                     Some(w) => w,
+                    None if s.layout.by[0] != 0 && !replaced => { let (lo, hi) = self.content_sizes(n); match s.layout.by[0] { 1 => lo, 2 => hi, _ => hi.min(free.max(lo)) } }
                     None if replaced => {
                         let (w, _) = self.natural_box(n, None, height);
                         if matches!(elems[n].tag.as_str(), "img" | "video" | "svg" | "canvas" | "iframe") { w } else { w.min(free) }
@@ -389,8 +392,8 @@ impl<'a> Flow<'a> {
             self.natural_box(n, Some(width), height).1
         } else {
             match s.display {
-                Display::Flex | Display::InlineFlex | Display::Grid => {
-                    let go = |s: &mut Self, h: Option<f32>| if s.elems[n].style.display == Display::Grid { s.grid(mark, n, width, h) } else { s.flex(mark, n, width, h) };
+                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => {
+                    let go = |s: &mut Self, h: Option<f32>| if matches!(s.elems[n].style.display, Display::Grid | Display::InlineGrid) { s.grid(mark, n, width, h) } else { s.flex(mark, n, width, h) };
                     let used = go(self, height);
                     // Con un alto mínimo que no se llena, lo de dentro se reparte en él.
                     let least = self.hold_height(n, &e, used);
@@ -450,7 +453,7 @@ impl<'a> Flow<'a> {
     /// Cajas que miden lo que su contenido aunque haya más sitio.
     fn own_width(&self, n: usize) -> bool {
         let e = &self.elems[n];
-        e.style.float != Float::None || matches!(e.style.display, Display::InlineBlock | Display::InlineFlex) || e.tag == "button"
+        e.style.float != Float::None || matches!(e.style.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid) || e.tag == "button"
     }
 
     /// Los botones centran su contenido a lo alto.
