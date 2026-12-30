@@ -15,7 +15,7 @@ El uso principal del WebView es **iniciar sesión en Google para Play Store y lo
 
 ## Cómo encajan
 
-Una sola pieza con dos usos: motor (`vm/`), colocación y pintura (`desktop/flow*.rs`, `layout.rs`, `paint.rs`), página viva y entrada de ratón y teclado. El navegador le pone ventana y pestañas; el WebView la pone dentro de una vista de Android. No se mantienen dos pintores.
+Una sola pieza con dos usos: motor (`vm/`) y vista (`desktop/view.rs`, con `flow*.rs`, `layout.rs`, `paint.rs`, `fonts.rs`, `woff.rs`, `fields.rs`, `edit.rs` y `keys.rs`). De fuera solo necesita cinco cosas de red: `Ask`, `ImageLoaded`, `fetch_images_async`, `fetch_font` y `percent_decode`. El navegador le pone ventana y pestañas; el WebView la pone dentro de una vista de Android. No se mantienen dos pintores.
 
 ## Lo que ha decidido Raúl
 
@@ -48,7 +48,7 @@ En ASTEROID, con el motor nuevo en una copia de prueba: la app Toby nav y un Web
 1. ~~Arreglar los fallos de script de las páginas de Google.~~ Hecho.
 2. ~~Fuentes web, imágenes SVG, `::before` y `::after`.~~ Hecho. También `getComputedStyle`.
    Hechos además «atrás» dentro de una página, la descarga por tandas y la carpeta privada de la sesión.
-3. Sacar la vista a una pieza común y usarla en `android.webkit.WebView`, con toques, teclado y desplazamiento.
+3. ~~Sacar la vista a una pieza común.~~ Hecho: `desktop/view.rs`. Falta usarla en `android.webkit.WebView`, con toques, teclado y desplazamiento.
 4. Completar lo que usan las apps al iniciar sesión: `CookieManager`, `addJavascriptInterface`, `evaluateJavascript`, `shouldOverrideUrlLoading` y ventanas nuevas.
 5. Recordar la sesión entre arranques, cifrada con el almacén de claves de Windows, macOS y Linux.
    Captcha: Raúl lo completa pero Google no lo valida. Comprobado que el justificante se envía; falta saber qué mensaje sale.

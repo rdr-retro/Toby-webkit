@@ -15,9 +15,10 @@
 //! - Content (`page`) slides right by `menuOffset`, gains rounded corners
 //!   `24 * fraction` (below the tab bar) and is covered by a `0x16000000` scrim (click to close).
 
+use crate::edit::{EditBox, SELECTION_BG};
 use crate::fonts::{FontBook, FontKey};
 use crate::paint::Canvas;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tiny_skia::{Path, PathBuilder};
 
 pub const HOME_URL: &str = "about:inicio";
@@ -66,7 +67,6 @@ const BLUE: u32 = 0xff17_62df;
 const BORDER: u32 = 0x1800_0000;
 const SCRIM: u32 = 0x1600_0000;
 const HINT_INK: u32 = 0xff61_6975;
-pub const SELECTION_BG: u32 = 0x3317_62df;
 
 // Address pill: same behavior as in `WebActivity.java`, but much smaller
 // (30 px high next to a 30 px button) to leave the room to the page.
@@ -363,97 +363,8 @@ pub fn address_submit_target(raw: &str) -> Option<String> {
     Some(text)
 }
 
-fn prev_char_boundary(text: &str, pos: usize) -> usize {
-    let mut p = pos.saturating_sub(1).min(text.len());
-    while p > 0 && !text.is_char_boundary(p) {
-        p -= 1;
-    }
-    p
-}
-
-fn next_char_boundary(text: &str, pos: usize) -> usize {
-    let mut p = (pos + 1).min(text.len());
-    while p < text.len() && !text.is_char_boundary(p) {
-        p += 1;
-    }
-    p
-}
-
-fn prev_word_boundary(text: &str, pos: usize) -> usize {
-    let mut p = pos.min(text.len());
-    while p > 0 {
-        let q = prev_char_boundary(text, p);
-        let ch = text[q..p].chars().next().unwrap_or(' ');
-        if ch.is_alphanumeric() {
-            break;
-        }
-        p = q;
-    }
-    while p > 0 {
-        let q = prev_char_boundary(text, p);
-        let ch = text[q..p].chars().next().unwrap_or(' ');
-        if !ch.is_alphanumeric() {
-            break;
-        }
-        p = q;
-    }
-    p
-}
-
-fn next_word_boundary(text: &str, pos: usize) -> usize {
-    let mut p = pos.min(text.len());
-    while p < text.len() {
-        let q = next_char_boundary(text, p);
-        let ch = text[p..q].chars().next().unwrap_or(' ');
-        p = q;
-        if ch.is_alphanumeric() {
-            break;
-        }
-    }
-    while p < text.len() {
-        let q = next_char_boundary(text, p);
-        let ch = text[p..q].chars().next().unwrap_or(' ');
-        if !ch.is_alphanumeric() {
-            break;
-        }
-        p = q;
-    }
-    p
-}
-
-#[derive(Clone)]
-/// Software-rendered single-line address field state (mirrors `EditText address`
-/// behavior: select-all on focus, UTF-8 safe editing, caret/selection).
-pub struct AddressUi {
-    pub text: String,
-    pub caret: usize,
-    pub anchor: usize,
-    pub focused: bool,
-    pub dragging: bool,
-    pub scroll_x: f32,
-    /// Máximo de bytes, y si admite saltos de línea.
-    pub limit: usize,
-    pub multiline: bool,
-    blink_at: Instant,
-    blink_on: bool,
-}
-
-impl AddressUi {
-    pub fn new() -> Self {
-        Self {
-            text: String::new(),
-            caret: 0,
-            anchor: 0,
-            focused: false,
-            dragging: false,
-            scroll_x: 0.0,
-            limit: MAX_ADDR_LEN,
-            multiline: false,
-            blink_at: Instant::now(),
-            blink_on: true,
-        }
-    }
-
+/// Lo que la caja de escribir hace de más cuando es la barra de direcciones.
+impl EditBox {
     /// Android `load()` / line 610: `HOME.equals(url) ? "" : url`.
     pub fn display_for_url(url: &str) -> String {
         if url.is_empty() || url == HOME_URL {
@@ -469,191 +380,6 @@ impl AddressUi {
         self.anchor = self.caret;
         self.scroll_x = 0.0;
         self.dragging = false;
-    }
-
-    pub fn unfocus(&mut self) {
-        self.focused = false;
-        self.dragging = false;
-        self.anchor = self.caret;
-        self.scroll_x = 0.0;
-        self.blink_on = true;
-    }
-
-    pub fn focus_select_all(&mut self) {
-        self.focused = true;
-        self.dragging = false;
-        self.anchor = 0;
-        self.caret = self.text.len();
-        self.scroll_x = 0.0;
-        self.reset_blink();
-    }
-
-    pub fn reset_blink(&mut self) {
-        self.blink_on = true;
-        self.blink_at = Instant::now();
-    }
-
-    pub fn caret_shown(&self) -> bool {
-        self.focused && self.blink_on
-    }
-
-    pub fn needs_caret_tick(&self) -> bool {
-        self.focused && self.blink_at.elapsed() >= Duration::from_millis(530)
-    }
-
-    pub fn tick_caret(&mut self) -> bool {
-        if self.needs_caret_tick() {
-            self.blink_on = !self.blink_on;
-            self.blink_at = Instant::now();
-            return true;
-        }
-        false
-    }
-
-    pub fn selection(&self) -> Option<(usize, usize)> {
-        if self.focused && self.anchor != self.caret {
-            Some((self.anchor.min(self.caret), self.anchor.max(self.caret)))
-        } else {
-            None
-        }
-    }
-
-    pub fn selected_text(&self) -> Option<String> {
-        self.selection().map(|(a, b)| self.text[a..b].to_owned())
-    }
-
-    pub fn delete_selection(&mut self) -> bool {
-        if let Some((a, b)) = self.selection() {
-            self.text.replace_range(a..b, "");
-            self.caret = a;
-            self.anchor = a;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn insert_char(&mut self, c: char) -> bool {
-        if c.is_control() && !(self.multiline && c == '\n') || (self.text.len() + c.len_utf8()) > self.limit {
-            return false;
-        }
-        self.delete_selection();
-        self.text.insert(self.caret, c);
-        self.caret += c.len_utf8();
-        self.anchor = self.caret;
-        self.reset_blink();
-        true
-    }
-
-    pub fn insert_str(&mut self, s: &str) -> bool {
-        let clean: String = s.chars().filter(|c| !c.is_control() || self.multiline && *c == '\n').collect();
-        if clean.is_empty() {
-            return false;
-        }
-        self.delete_selection();
-        let mut added = 0usize;
-        for ch in clean.chars() {
-            if self.text.len() + ch.len_utf8() > self.limit {
-                break;
-            }
-            self.text.insert(self.caret, ch);
-            self.caret += ch.len_utf8();
-            added += 1;
-        }
-        self.anchor = self.caret;
-        self.reset_blink();
-        added > 0
-    }
-
-    pub fn backspace(&mut self, ctrl: bool) -> bool {
-        if self.selection().is_some() {
-            self.delete_selection();
-            self.reset_blink();
-            return true;
-        }
-        if self.caret == 0 {
-            return false;
-        }
-        let target = if ctrl {
-            prev_word_boundary(&self.text, self.caret)
-        } else {
-            prev_char_boundary(&self.text, self.caret)
-        };
-        self.text.drain(target..self.caret);
-        self.caret = target;
-        self.anchor = target;
-        self.reset_blink();
-        true
-    }
-
-    pub fn delete_forward(&mut self, ctrl: bool) -> bool {
-        if self.selection().is_some() {
-            self.delete_selection();
-            self.reset_blink();
-            return true;
-        }
-        if self.caret >= self.text.len() {
-            return false;
-        }
-        let target = if ctrl {
-            next_word_boundary(&self.text, self.caret)
-        } else {
-            next_char_boundary(&self.text, self.caret)
-        };
-        self.text.drain(self.caret..target);
-        self.anchor = self.caret;
-        self.reset_blink();
-        true
-    }
-
-    pub fn move_left(&mut self, shift: bool) {
-        if !shift {
-            if let Some((a, _)) = self.selection() {
-                self.caret = a;
-            } else {
-                self.caret = prev_char_boundary(&self.text, self.caret);
-            }
-            self.anchor = self.caret;
-        } else {
-            self.caret = prev_char_boundary(&self.text, self.caret);
-        }
-        self.reset_blink();
-    }
-
-    pub fn move_right(&mut self, shift: bool) {
-        if !shift {
-            if let Some((_, b)) = self.selection() {
-                self.caret = b;
-            } else {
-                self.caret = next_char_boundary(&self.text, self.caret);
-            }
-            self.anchor = self.caret;
-        } else {
-            self.caret = next_char_boundary(&self.text, self.caret);
-        }
-        self.reset_blink();
-    }
-
-    pub fn move_home(&mut self, shift: bool) {
-        self.caret = 0;
-        if !shift {
-            self.anchor = 0;
-        }
-        self.reset_blink();
-    }
-
-    pub fn move_end(&mut self, shift: bool) {
-        self.caret = self.text.len();
-        if !shift {
-            self.anchor = self.caret;
-        }
-        self.reset_blink();
-    }
-
-    pub fn select_all(&mut self) {
-        self.anchor = 0;
-        self.caret = self.text.len();
-        self.reset_blink();
     }
 
     /// Maps a click x position (window coords) to a UTF-8 byte index in `text`.
@@ -734,7 +460,7 @@ fn byte_offset_for_x(fonts: &FontBook, key: FontKey, text: &str, target_x: f32) 
 pub fn draw_address_pill(
     canvas: &mut Canvas,
     fonts: &FontBook,
-    addr: &AddressUi,
+    addr: &EditBox,
     progress: f32,
     win_w: f32,
 ) {
@@ -773,7 +499,7 @@ pub fn draw_address_pill(
 
     if addr.text.is_empty() {
         canvas.draw_text(fonts, key, HINT_INK, ADDRESS_HINT, tx, line_top, lh);
-        if addr.focused && addr.blink_on {
+        if addr.caret_shown() {
             canvas.fill_round_rect(tx - 0.75, line_top + 0.5, 1.6, lh - 1.0, 0.8, BLUE);
         }
     } else {
@@ -794,7 +520,7 @@ pub fn draw_address_pill(
             line_top,
             lh,
         );
-        if addr.focused && addr.blink_on {
+        if addr.caret_shown() {
             let cx = text_x + fonts.measure(key, &addr.text[..addr.caret]);
             canvas.fill_round_rect(cx - 0.75, line_top + 0.5, 1.6, lh - 1.0, 0.8, BLUE);
         }
@@ -1645,7 +1371,7 @@ pub fn compose_frame(
     win: (u32, u32),
     page: &Canvas,
     fonts: &FontBook,
-    addr: &AddressUi,
+    addr: &EditBox,
     bar: &Bar,
     progress: f32,
     open: bool,
@@ -1809,7 +1535,7 @@ mod tests {
             (640, 480),
             &page,
             &fonts,
-            &AddressUi::new(),
+            &EditBox::new(),
             &Bar::default(),
             0.0,
             false,
@@ -1862,7 +1588,7 @@ mod tests {
             (640, 480),
             &page,
             &fonts,
-            &AddressUi::new(),
+            &EditBox::new(),
             &Bar::default(),
             1.0,
             true,
@@ -1984,9 +1710,9 @@ mod tests {
     #[test]
     fn address_editing_selection_caret_and_render() {
         let fonts = FontBook::new();
-        let mut a = AddressUi::new();
-        assert_eq!(AddressUi::display_for_url(HOME_URL), "");
-        assert_eq!(AddressUi::display_for_url("https://x.dev/"), "https://x.dev/");
+        let mut a = EditBox::new();
+        assert_eq!(EditBox::display_for_url(HOME_URL), "");
+        assert_eq!(EditBox::display_for_url("https://x.dev/"), "https://x.dev/");
 
         a.set_url_display(HOME_URL);
         assert!(a.text.is_empty());
@@ -2018,7 +1744,7 @@ mod tests {
         assert!(a.scroll_x > 0.0);
 
         // Rendering: hint ink when empty & unfocused, white pill interior, no overflow outside radius.
-        let mut pill = AddressUi::new();
+        let mut pill = EditBox::new();
         let mut c = Canvas::new(400, 130, 0xffff_ffff);
         c.fill_rect(0.0, 0.0, 400.0, 130.0, 0xff12_ab34);
         draw_address_pill(&mut c, &fonts, &pill, 0.0, 400.0);
@@ -2045,7 +1771,7 @@ mod tests {
     fn address_cap_height_distinguishes_uppercase() {
         let fonts = FontBook::new();
         let top_row = |s: &str| {
-            let mut a = AddressUi::new();
+            let mut a = EditBox::new();
             a.set_url_display(s);
             let mut c = Canvas::new(400, 130, 0xffffffff);
             draw_address_pill(&mut c, &fonts, &a, 0.0, 400.0);

@@ -1,10 +1,10 @@
 //! Lo que se escribe y se marca en los formularios de la página abierta.
-use crate::chrome::AddressUi;
+use crate::edit::EditBox;
 use crate::fonts::FontBook;
 use crate::layout::{self, Tree};
 use crate::paint::Canvas;
 use crate::web::forms::{self, Control, Form, Request};
-use crate::window::Key;
+use crate::keys::Key;
 use std::collections::HashSet;
 
 /// Sitio de un control en la ventana: izquierda, arriba, derecha, abajo.
@@ -24,7 +24,7 @@ pub fn field_at(seen: &[FieldRect], x: f32, y: f32) -> Option<&FieldRect> {
 
 pub struct Focus {
     pub control: usize,
-    pub edit: AddressUi,
+    pub edit: EditBox,
 }
 
 /// Lista abierta de un `<select>`.
@@ -109,7 +109,7 @@ impl Fields {
     pub fn focus_on(&mut self, i: usize) {
         self.popup = None;
         let Some(c) = self.controls.get(i).filter(|c| c.focusable()) else { self.focus = None; return };
-        let mut edit = AddressUi::new();
+        let mut edit = EditBox::new();
         edit.limit = PASTE_LIMIT;
         edit.multiline = c.multiline;
         edit.focused = true;

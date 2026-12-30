@@ -6,7 +6,7 @@ use crate::fields::{field_at, FieldRect, Fields, Outcome};
 use crate::fonts::{self, FontBook};
 use crate::layout::{self, compute_layout, paint_page, Fragment, LinkRect, Tree};
 use crate::paint::Canvas;
-use crate::window::Key;
+use crate::keys::Key;
 use crate::{android, web};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

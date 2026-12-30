@@ -46,6 +46,8 @@ mod gui {
 mod android;
 
 mod chrome;
+mod edit;
+mod keys;
 mod marks;
 mod fields;
 mod fonts;
@@ -126,7 +128,7 @@ struct Browser {
     menu: chrome::MenuUi,
     tabs: Vec<TabState>,
     current_tab: usize,
-    addr: chrome::AddressUi,
+    addr: edit::EditBox,
     marks: marks::Marks,
     mouse_down: bool,
     maximized: bool,
@@ -255,7 +257,7 @@ impl Browser {
             menu: chrome::MenuUi::new(),
             tabs: vec![TabState::fresh()],
             current_tab: 0,
-            addr: chrome::AddressUi::new(),
+            addr: edit::EditBox::new(),
             marks: marks::Marks::default(),
             mouse_down: false,
             maximized: false,
@@ -1060,7 +1062,7 @@ fn run_headless_screenshot(
         0.0,
         chrome::TOP_PAD,
     );
-    let mut addr = chrome::AddressUi::new();
+    let mut addr = edit::EditBox::new();
     addr.set_url_display(&final_url);
     let composed = chrome::compose_frame(
         size,

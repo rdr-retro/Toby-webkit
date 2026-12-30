@@ -4,7 +4,7 @@
 //! a tiny-skia pixmap. No native controls are created: form widgets are painted
 //! statically (box, border, value or placeholder text).
 
-use crate::chrome::AddressUi;
+use crate::edit::EditBox;
 use crate::fields::{FieldRect, Fields};
 use crate::flow::Flow;
 use crate::fonts::{FontBook, FontKey};
@@ -50,7 +50,7 @@ pub struct ElementData {
     /// Cuánto se ha desplazado por dentro.
     pub scroll: f32,
     /// Solo en el campo donde se está escribiendo.
-    pub edit: Option<AddressUi>,
+    pub edit: Option<EditBox>,
 }
 
 impl ElementData {
@@ -800,7 +800,7 @@ fn paint_static_control(
         if y + t.line < t.y || y > t.y + t.h { continue }
         let at = |p: usize| t.x - sx + fonts.measure(key, &shown[a..p]);
         if let Some((from, to)) = marked.map(|(f, g)| (f.max(a), g.min(b))).filter(|(f, g)| f < g) {
-            canvas.fill_rect(at(from), y, at(to) - at(from), t.line, crate::chrome::SELECTION_BG);
+            canvas.fill_rect(at(from), y, at(to) - at(from), t.line, crate::edit::SELECTION_BG);
         }
         canvas.draw_text(fonts, key, fg, &shown[a..b], t.x - sx, y, t.line);
         if row == Some(i) {
@@ -886,7 +886,7 @@ fn nearest(fonts: &FontBook, key: FontKey, text: &str, (a, b): (usize, usize), x
 }
 
 /// Letra que hay en un punto de la ventana.
-pub fn caret_at(e: &ElementData, edit: &AddressUi, fonts: &FontBook, area: (f32, f32, f32, f32), x: f32, y: f32) -> usize {
+pub fn caret_at(e: &ElementData, edit: &EditBox, fonts: &FontBook, area: (f32, f32, f32, f32), x: f32, y: f32) -> usize {
     let (key, t) = (e.font_key(), text_box(e, fonts, area));
     let text = shown(e, &edit.text);
     let lines = rows(e, fonts, key, &text, t.w);
@@ -899,7 +899,7 @@ pub fn caret_at(e: &ElementData, edit: &AddressUi, fonts: &FontBook, area: (f32,
 }
 
 /// Letra que queda encima o debajo del cursor.
-pub fn caret_row(e: &ElementData, edit: &AddressUi, fonts: &FontBook, area: (f32, f32, f32, f32), step: i32) -> usize {
+pub fn caret_row(e: &ElementData, edit: &EditBox, fonts: &FontBook, area: (f32, f32, f32, f32), step: i32) -> usize {
     let (key, t) = (e.font_key(), text_box(e, fonts, area));
     let lines = rows(e, fonts, key, &edit.text, t.w);
     let row = row_of(&lines, edit.caret);

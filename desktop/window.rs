@@ -4,25 +4,7 @@
 //! produced by our software renderer. No native widgets are created inside
 //! the window on any OS.
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Key {
-    Up,
-    Down,
-    Left,
-    Right,
-    PageUp,
-    PageDown,
-    Home,
-    End,
-    Escape,
-    Space,
-    Backspace,
-    Delete,
-    Tab,
-    Return,
-    F5,
-    Char(char),
-}
+pub use crate::keys::Key;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorShape {
