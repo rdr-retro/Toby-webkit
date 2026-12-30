@@ -3635,8 +3635,8 @@ pub(crate) fn render_viewport(
 pub(crate) struct OpenPage {
     post: std::sync::mpsc::Sender<live::Msg>,
     pub updates: std::sync::mpsc::Receiver<live::Update>,
-    /// Lo que la página ha pedido al cargar, y su dirección si la ha cambiado.
-    pub early: Option<(Vec<live::Wish>, Option<String>)>,
+    /// Lo que la página ha pedido al cargar.
+    pub early: Option<Vec<live::Wish>>,
     seq: u64,
 }
 
@@ -3663,12 +3663,12 @@ pub(crate) fn open_live(html: String, base: String, viewport: (f32, f32)) -> Opt
         let page = render_with(&html, &base, 1., true, viewport, Some(live));
         // Sin scripts no hay sesión: la página llega entera de una vez.
         let effects = page.effects.clone();
-        let _ = tx.send(live::Update { page: Some(page), effects, live: false, seq: 0, allowed: None, wishes: vec![], url: None });
+        let _ = tx.send(live::Update { page: Some(page), effects, live: false, seq: 0, allowed: None, wishes: vec![] });
     }).ok()?;
     let first = updates.recv().ok()?;
     let mut page = first.page?;
     page.effects = first.effects;
-    Some((page, first.live.then_some(OpenPage { post, updates, early: Some((first.wishes, first.url)), seq: 0 })))
+    Some((page, first.live.then_some(OpenPage { post, updates, early: Some(first.wishes), seq: 0 })))
 }
 
 fn render_with(

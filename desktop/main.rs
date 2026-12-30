@@ -132,6 +132,8 @@ struct Browser {
     asked_faces: Vec<web::FontFace>,
     face_line: (mpsc::Sender<NewFace>, mpsc::Receiver<NewFace>),
     history: Vec<String>,
+    /// Qué página puso cada paso: varios pueden ser de la misma.
+    docs: Vec<u64>,
     hist_index: usize,
     current_url: String,
     page_bg: Option<u32>,
@@ -277,6 +279,7 @@ impl Browser {
             asked_faces: Vec::new(),
             face_line: mpsc::channel(),
             history: Vec::new(),
+            docs: Vec::new(),
             hist_index: 0,
             current_url: String::new(),
             page_bg: None,
@@ -739,21 +742,47 @@ impl Browser {
             Wish::Copy(s) if self.touched.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) => if let Some(w) = win { w.set_clipboard(&s) },
             Wish::Back(n) => {
                 let to = self.hist_index as i64 + n as i64;
-                if n != 0 && (0..self.history.len() as i64).contains(&to) {
-                    self.hist_index = to as usize;
-                    let url = self.history[self.hist_index].clone();
-                    self.navigate(&url, false, win);
-                }
+                if n != 0 && to >= 0 { self.go_to(to as usize, win) }
             }
+            Wish::Moved(url, step) => self.renamed(url, step),
             Wish::Focus(_) | Wish::Copy(_) => {}
         }
     }
     /// La página cambia su dirección sin cargar otra: solo dentro de su sitio.
-    fn renamed(&mut self, url: String) {
+    fn renamed(&mut self, url: String, step: web::live::Step) {
+        use web::live::Step;
         if web::ecma::net::origin(&url).is_none() || web::ecma::net::origin(&url) != web::ecma::net::origin(&self.current_url) { return }
+        self.docs.resize(self.history.len(), 0);
+        match step {
+            Step::New => {
+                self.history.truncate(self.hist_index + 1);
+                self.docs.truncate(self.hist_index + 1);
+                self.history.push(url.clone());
+                self.docs.push(self.page_id);
+                if self.history.len() > MAX_HISTORY { self.history.remove(0); self.docs.remove(0); }
+                self.hist_index = self.history.len() - 1;
+            }
+            Step::Same => {}
+            Step::Go(n) => { let to = self.hist_index as i64 + n as i64; if self.docs.get(to as usize) == Some(&self.page_id) { self.hist_index = to as usize } }
+        }
         if let Some(slot) = self.history.get_mut(self.hist_index) { *slot = url.clone() }
         self.current_url = url.clone();
         self.sync_address_loaded(&url);
+        self.chrome_dirty = true;
+    }
+    /// Va a otro sitio del historial. Si es de la página abierta, se lo pide a
+    /// ella y no se vuelve a cargar.
+    fn go_to(&mut self, to: usize, win: Option<&Window>) {
+        if to >= self.history.len() || to == self.hist_index { return }
+        let same = !self.loading && self.open.is_some() && self.docs.get(to) == Some(&self.page_id) && self.docs.get(self.hist_index) == Some(&self.page_id);
+        let by = to as i32 - self.hist_index as i32;
+        self.hist_index = to;
+        let url = self.history[to].clone();
+        if same && self.open.as_mut().is_some_and(|o| o.send(web::live::Act::Travel(by)).is_some()) {
+            self.current_url = url.clone();
+            self.sync_address_loaded(&url);
+            self.chrome_dirty = true;
+        } else { self.navigate(&url, false, win) }
     }
 
     /// Lo que ha cambiado en la página desde la última vez.
@@ -761,13 +790,11 @@ impl Browser {
         self.take_faces();
         self.tell_size();
         self.tell_rest();
-        if let Some((wishes, url)) = self.open.as_mut().and_then(|o| o.early.take()) {
-            if let Some(u) = url { self.renamed(u) }
+        if let Some(wishes) = self.open.as_mut().and_then(|o| o.early.take()) {
             for w in wishes { self.grant(w, win) }
         }
         while let Some(u) = self.open.as_ref().and_then(|o| o.updates.try_recv().ok()) {
             let ready = u.seq >= self.sent;
-            if let Some(url) = u.url { self.renamed(url) }
             if let Some(page) = &u.page { self.refresh(page, ready) }
             let here = self.page_id;
             for w in u.wishes { self.grant(w, win) }
@@ -958,6 +985,9 @@ impl Browser {
         self.addr.set_url_display(&resolved);
         self.current_url = resolved.clone();
         self.page_id = self.page_id.wrapping_add(1).max(1);
+        self.docs.truncate(self.hist_index);
+        self.docs.resize(self.history.len(), 0);
+        if let Some(d) = self.docs.get_mut(self.hist_index) { *d = self.page_id }
         self.latest_id.store(self.page_id, Ordering::Relaxed);
         self.loading = true;
         self.loading_since = Instant::now();
@@ -992,19 +1022,11 @@ impl Browser {
     }
 
     fn go_back(&mut self, win: Option<&Window>) {
-        if self.hist_index > 0 {
-            self.hist_index -= 1;
-            let url = self.history[self.hist_index].clone();
-            self.navigate(&url, false, win);
-        }
+        if self.hist_index > 0 { self.go_to(self.hist_index - 1, win) }
     }
 
     fn go_forward(&mut self, win: Option<&Window>) {
-        if self.hist_index + 1 < self.history.len() {
-            self.hist_index += 1;
-            let url = self.history[self.hist_index].clone();
-            self.navigate(&url, false, win);
-        }
+        self.go_to(self.hist_index + 1, win)
     }
 
     fn reload(&mut self, win: Option<&Window>) {
@@ -2641,6 +2663,25 @@ mod tests {
     }
 
     #[test]
+    fn going_back_stays_in_a_page_that_moves_by_itself() {
+        let (mut b, rx) = alive("<!doctype html><body><button id=a>a</button><a id=h href='#z'>h</a><p id=o>inicio</p><p id=z>z</p><script>var o=document.getElementById('o');document.getElementById('a').onclick=function(){history.pushState({n:1},'','/uno');o.textContent='uno'};onpopstate=function(e){o.textContent='vuelta '+JSON.stringify(e.state)+location.pathname}</script>");
+        press(&mut b, "a");
+        until(&mut b, "paso nuevo", |b| says(b, "uno") && b.current_url == "https://e.org/uno" && b.hist_index == 1);
+        b.go_back(None);
+        until(&mut b, "atrás sin cargar", |b| says(b, "vuelta null/dir/"));
+        assert_eq!((b.current_url.as_str(), b.hist_index, b.loading), ("https://e.org/dir/", 0, false));
+        b.go_forward(None);
+        until(&mut b, "adelante", |b| says(b, "vuelta {\"n\":1}/uno"));
+        assert!(rx.try_recv().is_err(), "no se ha pedido nada");
+        // A una página anterior de verdad sí se va cargándola.
+        b.history.insert(0, "https://e.org/antes".into());
+        b.docs.insert(0, 0);
+        b.hist_index = 1;
+        b.go_back(None);
+        assert_eq!(rx.try_recv().unwrap().1.url, "https://e.org/antes");
+    }
+
+    #[test]
     fn the_mouse_is_told_as_it_happens_also_inside_frames() {
         let inner = "<body style=margin:0><div id=d style=height:80px;width:200px>dentro</div><p id=n>-</p><script>var l=[],t=0,d=document.getElementById(`d`);[`mouseover`,`mousemove`,`mousedown`,`mouseup`,`click`,`mouseout`].forEach(function(k){d.addEventListener(k,function(e){l.push(k.slice(5)||k,e.clientX,e.screenX-e.clientX,e.movementX,e.buttons,e.isTrusted);if(k==`mousedown`)t=e.timeStamp;if(k==`mouseup`)l.push(e.timeStamp-t>90);document.getElementById(`n`).textContent=l.join(` `)})})</script>";
         let (mut b, _rx) = alive(&format!("<!doctype html><body style='margin:0'><p id=f>fuera</p><iframe id=m style='margin-left:300px' width=400 height=300 srcdoc=\"{inner}\"></iframe><p id=o>-</p><script>document.getElementById('m').onmouseover=function(){{document.getElementById('o').textContent='sobre el marco'}}</script>"));
@@ -2693,7 +2734,7 @@ mod tests {
         until(&mut b, "se ha desplazado", |b| says(b, "baja true") && says(b, "visto"));
         assert!(b.scroll_y > 1000.0);
         assert!(b.fields.focus.is_some());
-        b.renamed("https://malo.org/".into());
+        b.renamed("https://malo.org/".into(), web::live::Step::New);
         assert_eq!(b.current_url, "https://e.org/otra?x");
     }
 

@@ -33,6 +33,8 @@ pub enum Act {
     /// La página tiene otro ancho y alto.
     Resize((f32, f32)),
     Scroll(f32),
+    /// Atrás o adelante dentro de la misma página.
+    Travel(i32),
     /// Dónde ha quedado cada elemento: izquierda, arriba, ancho y alto.
     Layout(Vec<(String, [f32; 4])>),
     /// Imágenes que ya han llegado, con su medida.
@@ -55,7 +57,10 @@ pub enum Msg {
 
 /// Algo que la página pide a la ventana.
 #[derive(Debug, Clone)]
-pub enum Wish { ScrollTo(f32), Reveal(String), Focus(Option<String>), Copy(String), Back(i32) }
+pub enum Wish { ScrollTo(f32), Reveal(String), Focus(Option<String>), Copy(String), Back(i32), /** La dirección ha cambiado sin cargar otra página. */ Moved(String, Step) }
+/// Qué hace eso en el historial: un paso nuevo, el mismo, o ir a otro.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Step { New, Same, Go(i32) }
 
 /// Lo que cambia en la página.
 pub struct Update {
@@ -67,8 +72,6 @@ pub struct Update {
     pub seq: u64,
     pub allowed: Option<bool>,
     pub wishes: Vec<Wish>,
-    /// Dirección nueva puesta con `history.pushState`.
-    pub url: Option<String>,
 }
 
 /// Documento de un `<iframe>`, para dibujarlo dentro de su caja.
@@ -115,7 +118,6 @@ pub struct Page {
     pub segments: Vec<(String, Vec<u8>)>,
     pub log: Vec<String>,
     pub wishes: Vec<Wish>,
-    pub new_url: Option<String>,
     live: bool,
     post: Option<Sender<Msg>>,
     asks: VecDeque<(u32, NetAsk, u8, bool)>,
@@ -183,7 +185,7 @@ fn host(vm: &mut Vm, h: Id) {
     on!("document", 0, |vm, _| { let d = world(vm).doc; Ok(wrap(vm, d)) });
     on!("viewOf", 1, |vm, c| { let n = need(vm, c, 0)?; let r = page(vm).worlds.iter().position(|w| w.doc == n); let r = r.filter(|r| same(vm, *r as u16)); Ok(r.map_or(Null, |r| Obj(vm.realms[r].global))) });
     on!("url", 1, |vm, c| { let n = need(vm, c, 0)?; let u = page(vm).worlds.iter().find(|w| w.doc == n).map(|w| w.url.clone()); Ok(js(&u.unwrap_or("about:blank".into()))) });
-    on!("setUrl", 1, |vm, c| { let u = vm.text(&c.a(vm, 0))?; world(vm).url = u.clone(); if vm.realm == 0 { page(vm).new_url = Some(u) } Ok(Undef) });
+    on!("setUrl", 2, |vm, c| { let u = vm.text(&c.a(vm, 0))?; world(vm).url = u.clone(); if vm.realm == 0 && c.n > 1 { let how = c.a(vm, 1); let step = match &how { Num(n) => Step::Go(*n as i32), v => if vm.text(v)? == "nueva" { Step::New } else { Step::Same } }; page(vm).wishes.push(Wish::Moved(u, step)) } Ok(Undef) });
     on!("origin", 0, |vm, _| { let w = world(vm); Ok(js(if w.opaque { "null" } else { &w.origin })) });
     on!("phase", 0, |vm, _| Ok(js(world(vm).phase)));
     on!("quirks", 0, |vm, _| Ok(Bool(world(vm).quirks)));
@@ -1063,6 +1065,7 @@ fn act_in(vm: &mut Vm, r: u16, a: Act) -> Res<bool> {
         Act::Focus(t) => ("focus", vec![el(vm, &t)]),
         Act::Blur => ("blur", vec![]),
         Act::Resize(s) => { page(vm).view = s; ("resize", vec![Num(s.0 as f64), Num(s.1 as f64)]) }
+        Act::Travel(n) => { let f = helper(vm, 0, "travel")?; return Ok(vm.call(&f, &Undef, &[Num(n as f64)])?.truth()) }
         Act::Scroll(y) => ("scroll", vec![Num(y as f64)]),
         Act::Layout(l) => { page(vm).rects = l.into_iter().filter_map(|(h, r)| dom::from_handle(&h).map(|n| (n, r))).collect(); fit_frames(vm); for r in 0..page(vm).worlds.len() as u16 { if page(vm).worlds[r as usize].dead { continue } with(vm, r, |vm| { let f = helper(vm, r, "look")?; vm.call(&f, &Undef, &[]) })?; } return Ok(true) }
         Act::Images(l) => {
@@ -1111,9 +1114,9 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
     loop {
         let p = page(vm);
         let effects = std::mem::take(&mut p.effects);
-        let (wishes, url) = (std::mem::take(&mut p.wishes), p.new_url.take());
+        let wishes = std::mem::take(&mut p.wishes);
         if !effects.cookies.is_empty() { let u = page(vm).worlds[0].url.clone(); crate::android::store_cookies(&u, &effects.cookies) }
-        let acts = effects.navigation.is_some() || effects.submit.is_some() || !wishes.is_empty() || url.is_some();
+        let acts = effects.navigation.is_some() || effects.submit.is_some() || !wishes.is_empty();
         let ver = dom(vm).version;
         let changed = shown != Some(ver);
         let hurry = allowed.is_some() || acts || shown.is_none();
@@ -1131,7 +1134,7 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
                 shown = Some(ver);
                 out
             });
-            if live.updates.send(Update { page: page_now, effects, live: true, seq, allowed: allowed.take(), wishes, url }).is_err() { return }
+            if live.updates.send(Update { page: page_now, effects, live: true, seq, allowed: allowed.take(), wishes }).is_err() { return }
         }
         let lines = std::mem::take(&mut page(vm).log);
         if trace { for l in lines { eprintln!("  [viva] {}", l.chars().take(6000).collect::<String>()) } }
