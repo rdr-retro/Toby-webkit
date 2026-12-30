@@ -158,6 +158,9 @@ struct Browser {
     told_boxes: Vec<(String, [f32; 4])>,
     told_scroll: f32,
     told_mouse: (f32, f32),
+    /// Elemento donde se ha apretado el botón, si la página ya lo sabe.
+    held: Option<String>,
+    held_at: (f32, f32),
     new_images: Vec<(String, u32, u32)>,
     /// Elemento que la página quiere que se vea, en cuanto esté colocado.
     reveal: Option<String>,
@@ -291,6 +294,8 @@ impl Browser {
             told_boxes: Vec::new(),
             told_scroll: 0.0,
             told_mouse: (-100.0, -100.0),
+            held: None,
+            held_at: (0.0, 0.0),
             new_images: Vec::new(),
             reveal: None,
             touched: None,
@@ -609,7 +614,11 @@ impl Browser {
             After::Press(i, _) if !self.fields.controls[i].submits() && self.fields.controls[i].kind != "reset" => After::Nothing,
             a => a,
         };
-        self.tell(web::live::Act::Click { target, at: (x, y - chrome::TOP_PAD), form }, after, win);
+        // Un clic empieza y acaba en el mismo sitio, aunque la página haya cambiado
+        // el elemento mientras tanto.
+        let far = (x - self.held_at.0).hypot(y - self.held_at.1) > 5.0;
+        let held = match self.held.take() { Some(h) if h != target && far => { self.held = Some(h); return } h => h.is_some() };
+        self.tell(web::live::Act::Click { target, at: (x, y - chrome::TOP_PAD), form, held }, after, win);
     }
 
     /// Cuenta un suceso a la página y deja pendiente lo de después.
@@ -683,10 +692,10 @@ impl Browser {
             self.told_scroll = self.scroll_y;
             self.whisper(web::live::Act::Scroll(self.scroll_y));
         }
-        if self.mouse != self.told_mouse && !self.mouse_down && !self.menu.is_active() {
+        if self.mouse != self.told_mouse && !self.menu.is_active() {
             self.told_mouse = self.mouse;
             let (x, y) = self.mouse;
-            if let Some(target) = self.hit(x, y).and_then(|n| self.handle_of(n)) { self.whisper(web::live::Act::Hover { target, at: (x, y - chrome::TOP_PAD) }) }
+            if let Some(target) = self.hit(x, y).and_then(|n| self.handle_of(n)) { self.whisper(web::live::Act::Hover { target, at: (x, y - chrome::TOP_PAD), down: self.held.is_some() }) }
         }
         if !self.new_images.is_empty() {
             let list = std::mem::take(&mut self.new_images);
@@ -831,7 +840,7 @@ impl Browser {
                 let c = &self.fields.controls[i];
                 let form = c.form.and_then(|f| self.fields.form_handle(f));
                 let button = c.form.and_then(|f| web::forms::default_button(&self.fields.controls, f)).map(|b| self.fields.controls[b].handle.clone());
-                let act = if c.writable() { web::live::Act::Enter { target, button, form } } else { web::live::Act::Click { target, at: (0.0, 0.0), form } };
+                let act = if c.writable() { web::live::Act::Enter { target, button, form } } else { web::live::Act::Click { target, at: (0.0, 0.0), form, held: false } };
                 self.tell(act, After::Send(r), win);
             }
             (Outcome::Done, Some(target), Some((i, old))) => {
@@ -841,7 +850,7 @@ impl Browser {
                     else if key == Key::Return { self.tell(web::live::Act::Enter { target, button: None, form: None }, After::Nothing, win) }
                 } else if matches!(key, Key::Space | Key::Return) && !c.submits() && c.tag != "select" {
                     // La casilla la cambia la página; aquí ya se ve cambiada.
-                    self.tell(web::live::Act::Click { target, at: (0.0, 0.0), form: None }, After::Nothing, win);
+                    self.tell(web::live::Act::Click { target, at: (0.0, 0.0), form: None, held: false }, After::Nothing, win);
                 } else if c.tag == "select" { self.chosen(i, win) }
             }
             (out, _, _) => self.settle(out, win),
@@ -963,6 +972,7 @@ impl Browser {
         self.new_images.clear();
         self.reveal = None;
         self.touched = None;
+        self.held = None;
         self.sent = 0;
         let _ = self.req_tx.send((self.page_id, android::Ask { url: resolved, ..ask }, vp));
     }
@@ -1161,6 +1171,13 @@ impl Browser {
                 Some(r) => if let Some(view) = &self.view { self.fields.press(&r, x, y, &view.tree, &self.fonts); }
                 None => { self.fields.blur(); }
             }
+            // La página sabe que se pulsa cuando se pulsa, no al soltar.
+            self.held = self.hit(x, y).and_then(|n| self.handle_of(n)).filter(|_| self.open.is_some());
+            if let Some(target) = self.held.clone() {
+                self.touched = Some(Instant::now());
+                (self.told_mouse, self.held_at) = ((x, y), (x, y));
+                self.whisper(web::live::Act::Down { target, at: (x, y - chrome::TOP_PAD) });
+            }
             self.tell_focus();
             self.paint_dirty = true;
         }
@@ -1213,6 +1230,8 @@ impl Browser {
         }
         let action = self.menu_action_at(x, y);
         self.handle_menu_action(action, x, y, win);
+        // Soltado fuera de donde vale un clic.
+        if let Some(target) = self.held.take() { self.whisper(web::live::Act::Up { target, at: (x, y - chrome::TOP_PAD) }) }
         self.chrome_dirty = true;
     }
 
@@ -2519,6 +2538,54 @@ mod tests {
             var o={{}};o[Symbol.iterator]=function(){{var n=0;return{{next:function(){{return n<3?{{value:n++,done:false}}:{{done:true}}}}}}}};var t='';for(var v of o)t+=v;\
             document.getElementById('p').textContent=[x,String.doble('a'),'b'.eco(),t,String.prototype.slice.call('hola',1),String.fromCodePoint(233)].join(' ')</script>"));
         assert!(says(&b, "1 aa b! 012 ola é"));
+    }
+
+    #[test]
+    fn layers_follow_their_number_and_veils_let_see_through() {
+        let html = "<!doctype html><body style='margin:0'>\
+            <div id=a style='position:absolute;z-index:9;left:0;top:0;width:50px;height:50px;background:#ff0000'></div><div style='position:fixed;z-index:5;left:0;top:0;width:100px;height:50px;background:#0000ff'></div>\
+            <div style='position:relative;z-index:1;left:200px;top:0;width:50px;height:50px;background:#00ff00'><i style='position:absolute;z-index:99;left:0;top:0;width:20px;height:20px;background:#ff0000'></i></div><div style='position:absolute;z-index:2;left:200px;top:0;width:10px;height:10px;background:#0000ff'></div>\
+            <div style='position:relative;left:300px;top:-50px;width:50px;height:50px'><i style='position:absolute;z-index:3;left:0;top:0;width:20px;height:20px;background:#ff0000'></i></div><div style='position:absolute;z-index:2;left:300px;top:0;width:50px;height:50px;background:#0000ff'></div>\
+            <div style='position:absolute;left:400px;top:0;width:50px;height:50px;background:#000;opacity:.5'><i style='display:block;width:20px;height:20px;background:#fff'></i></div><script>1</script>";
+        let (mut b, _rx) = alive(html);
+        let c = b.render_frame().to_framebuffer();
+        let at = |x: usize, y: usize| c[(y + chrome::TOP_PAD as usize) * b.win_size.0 as usize + x] & 0xff_ffff;
+        assert_eq!((at(10, 10), at(70, 10)), (0xff0000, 0x0000ff), "más número, más arriba, aunque la otra sea fija");
+        assert_eq!((at(205, 5), at(215, 15)), (0x0000ff, 0xff0000), "lo de dentro no sale de su capa");
+        assert_eq!((at(305, 5), at(340, 40)), (0xff0000, 0x0000ff), "sin número, sus hijos compiten fuera");
+        assert_eq!(at(410, 10), 0xffffff);
+        assert!((0x7f..=0x81).contains(&(at(440, 40) & 0xff)), "{:x}", at(440, 40));
+    }
+
+    #[test]
+    fn a_grid_of_pieces_shows_a_different_piece_in_each_cell() {
+        // Como los retos de imágenes: la misma foto, corrida en % dentro de cada celda.
+        let cell = |x: i32, y: i32| format!("<div style='position:absolute;overflow:hidden;left:{}px;top:{}px;width:50px;height:50px'><b id=p{x}{y} style='position:relative;display:block;width:100px;height:100px;left:-{}%;top:-{}%'><i style='position:absolute;left:0;top:0;width:50px;height:50px;background:#ff0000'></i><i style='position:absolute;left:50px;top:0;width:50px;height:50px;background:#00ff00'></i><i style='position:absolute;left:0;top:50px;width:50px;height:50px;background:#0000ff'></i></b></div>", x * 60, y * 60, x * 100, y * 100);
+        let (mut b, _rx) = alive(&format!("<!doctype html><body style='margin:0;background:#fff'>{}{}{}<p id=o style='margin-top:200px'></p><script>setInterval(function(){{var r=document.getElementById('p10').getBoundingClientRect();document.getElementById('o').textContent='mide '+r.left+' '+r.top}},100)</script>", cell(0, 0), cell(1, 0), cell(0, 1)));
+        let c = b.render_frame().to_framebuffer();
+        let at = |x: usize, y: usize| c[(y + chrome::TOP_PAD as usize) * b.win_size.0 as usize + x] & 0xff_ffff;
+        assert_eq!((at(25, 25), at(85, 25), at(25, 85)), (0xff0000, 0x00ff00, 0x0000ff));
+        until(&mut b, "medida", |b| says(b, "mide 10 0"));
+    }
+
+    #[test]
+    fn the_mouse_is_told_as_it_happens_also_inside_frames() {
+        let inner = "<body style=margin:0><div id=d style=height:80px;width:200px>dentro</div><p id=n>-</p><script>var l=[],t=0,d=document.getElementById(`d`);[`mouseover`,`mousemove`,`mousedown`,`mouseup`,`click`,`mouseout`].forEach(function(k){d.addEventListener(k,function(e){l.push(k.slice(5)||k,e.clientX,e.screenX-e.clientX,e.movementX,e.buttons,e.isTrusted);if(k==`mousedown`)t=e.timeStamp;if(k==`mouseup`)l.push(e.timeStamp-t>90);document.getElementById(`n`).textContent=l.join(` `)})})</script>";
+        let (mut b, _rx) = alive(&format!("<!doctype html><body style='margin:0'><p id=f>fuera</p><iframe id=m style='margin-left:300px' width=400 height=300 srcdoc=\"{inner}\"></iframe><p id=o>-</p><script>document.getElementById('m').onmouseover=function(){{document.getElementById('o').textContent='sobre el marco'}}</script>"));
+        until(&mut b, "marco", |b| b.view.as_ref().unwrap().tree.elems.iter().any(|e| e.id == "d"));
+        let n = b.view.as_ref().unwrap().tree.elems.iter().position(|e| e.id == "d").unwrap();
+        let r = b.hits.iter().find(|h| h.1 == n).unwrap().0;
+        b.handle_mouse_move(r.0 + 10.0, r.1 + 5.0);
+        until(&mut b, "entra", |b| says(b, "over 10 300 0 0 true move 10 300 0 0 true") && says(b, "sobre el marco"));
+        b.handle_mouse_move(r.0 + 14.0, r.1 + 5.0);
+        until(&mut b, "se mueve", |b| says(b, "move 14 300 4 0 true"));
+        b.handle_mouse_down(r.0 + 14.0, r.1 + 5.0);
+        until(&mut b, "aprieta sin soltar", |b| says(b, "down 14 300 0 1 true") && !says(b, "up"));
+        std::thread::sleep(Duration::from_millis(100));
+        b.handle_mouse_up(r.0 + 14.0, r.1 + 5.0, None);
+        until(&mut b, "suelta y hace clic", |b| says(b, "up 14 300 0 0 true true click 14 300 0 0 true"));
+        b.handle_mouse_move(5.0, chrome::TOP_PAD + 20.0);
+        until(&mut b, "sale", |b| says(b, "out"));
     }
 
     #[test]

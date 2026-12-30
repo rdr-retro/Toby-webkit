@@ -8,7 +8,7 @@ use crate::chrome::AddressUi;
 use crate::fields::{FieldRect, Fields};
 use crate::flow::Flow;
 use crate::fonts::{FontBook, FontKey};
-use crate::paint::{alpha_of, Canvas};
+use crate::paint::{Clips, alpha_of, Canvas};
 use crate::web::{self, Display, Style, Visual};
 use image::RgbaImage;
 use std::collections::{HashMap, HashSet};
@@ -291,11 +291,20 @@ struct Painter<'a> {
     fields: Vec<FieldRect>,
     hits: Vec<((f32, f32, f32, f32), usize)>,
     scrollers: Vec<Scroller>,
-    /// Capas fijas: van encima de todo y no se mueven con la página.
-    fixed: Vec<(usize, f32, f32)>,
+    /// Lo que se pinta después, por encima de lo normal.
+    layers: Vec<Layer>,
+    turn: usize,
+    /// Grupos transparentes que quedan: cada uno cuesta un lienzo.
+    veils: usize,
+    /// Medida de la caja que contiene a la que se va a pintar.
+    around: (f32, f32),
     scroll_y: f32,
     bottom: f32,
 }
+
+/// Caja que va en otra capa, con todo lo necesario para pintarla en su turno.
+struct Layer { idx: usize, x: f32, y: f32, shift: f32, z: i32, turn: usize, clips: Clips, around: (f32, f32) }
+const MOST_VEILS: usize = 24;
 
 #[allow(clippy::too_many_arguments)]
 pub fn paint_page(
@@ -321,21 +330,15 @@ pub fn paint_page(
         fields: Vec::new(),
         hits: Vec::new(),
         scrollers: Vec::new(),
-        fixed: Vec::new(),
+        layers: Vec::new(),
+        turn: 0,
+        veils: MOST_VEILS,
+        around: (0.0, 0.0),
         scroll_y,
         bottom: top_pad + frags[root].h,
     };
     p.paint(root, 0.0, top_pad - scroll_y, scroll_y, 0);
-    // Una capa fija puede traer otras dentro.
-    while !p.fixed.is_empty() {
-        let mut layers = std::mem::take(&mut p.fixed);
-        layers.sort_by_key(|l| tree.elems[frags[l.0].node].style.layout.z_index);
-        for (idx, x, y) in layers {
-            let bottom = p.bottom;
-            p.paint(idx, x, y, 0.0, 0);
-            p.bottom = bottom;
-        }
-    }
+    p.stack(0);
     Rendered {
         canvas: p.canvas,
         links: p.links,
@@ -372,13 +375,28 @@ pub fn top_of(tree: &Tree, frags: &[Fragment], root: usize, id: &str) -> Option<
     find(&tree.elems, frags, root, 0.0, id, 0)
 }
 
+/// Cuánto se aparta una caja de su sitio sin mover a las demás. `around` es la
+/// medida de quien la contiene, para lo que va en %.
+fn drift(e: &ElementData, b: &Fragment, around: (f32, f32)) -> (f32, f32) {
+    let g = &e.style.layout;
+    let (mut x, mut y) = (g.translate.0 + b.w * g.translate_pct.0 / 100.0, g.translate.1 + b.h * g.translate_pct.1 / 100.0);
+    if g.position == 1 {
+        let side = |i: usize, all: f32| g.inset[i].or(g.inset_pct[i].map(|p| all * p / 100.0));
+        x += side(3, around.0).unwrap_or_else(|| -side(1, around.0).unwrap_or(0.0));
+        y += side(0, around.1).unwrap_or_else(|| -side(2, around.1).unwrap_or(0.0));
+    }
+    (x, y)
+}
+
 /// Dónde ha quedado cada elemento en la página, sin su margen: izquierda,
 /// arriba, ancho y alto. Uno partido en varias líneas ocupa lo que todas juntas.
 pub fn boxes(tree: &Tree, frags: &[Fragment], root: usize) -> Vec<(String, [f32; 4])> {
-    fn walk(elems: &[ElementData], frags: &[Fragment], i: usize, x: f32, y: f32, out: &mut HashMap<usize, [f32; 4]>, depth: usize) {
+    fn walk(elems: &[ElementData], frags: &[Fragment], i: usize, x: f32, y: f32, around: (f32, f32), out: &mut HashMap<usize, [f32; 4]>, depth: usize) {
         let f = &frags[i];
         if depth > 300 { return }
-        let (x, y) = (x + f.x, y + f.y);
+        let (mut x, mut y) = (x + f.x, y + f.y);
+        if !f.anon && !f.holder && f.text.is_none() { let d = drift(&elems[f.node], f, around); (x, y) = (x + d.0, y + d.1) }
+        let inside = if f.anon || f.holder { around } else { (f.cw, f.ch) };
         // El texto suelto mide a quien lo lleva, si es de los que van en línea.
         let own = !f.anon && !f.holder && (f.text.is_none() || !elems[f.node].is_block());
         if own {
@@ -387,10 +405,10 @@ pub fn boxes(tree: &Tree, frags: &[Fragment], root: usize) -> Vec<(String, [f32;
             out.entry(f.node).and_modify(|o| *o = [o[0].min(r[0]), o[1].min(r[1]), o[2].max(r[2]), o[3].max(r[3])]).or_insert(r);
         }
         let scroll = if own { elems[f.node].scroll } else { 0.0 };
-        for &c in &f.children { walk(elems, frags, c, x + f.left, y + f.top - scroll, out, depth + 1) }
+        for &c in &f.children { walk(elems, frags, c, x + f.left, y + f.top - scroll, inside, out, depth + 1) }
     }
     let mut out = HashMap::new();
-    if root < frags.len() { walk(&tree.elems, frags, root, 0.0, 0.0, &mut out, 0) }
+    if root < frags.len() { walk(&tree.elems, frags, root, 0.0, 0.0, (0.0, 0.0), &mut out, 0) }
     let mut list: Vec<(usize, [f32; 4])> = out.into_iter().filter(|(n, _)| !tree.elems[*n].handle.is_empty()).collect();
     list.sort_by_key(|b| b.0);
     list.into_iter().map(|(n, r)| (tree.elems[n].handle.clone(), [r[0], r[1], (r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0)])).collect()
@@ -404,6 +422,29 @@ fn note(&mut self, n: usize, (l, t, r, b): (f32, f32, f32, f32)) {
     if area.2 > area.0 && area.3 > area.1 { self.hits.push((area, n)) }
 }
 
+/// Pinta las capas apuntadas desde `from`, de abajo arriba. Las que vayan
+/// saliendo por el camino entran en el mismo reparto.
+fn stack(&mut self, from: usize) {
+    while self.layers.len() > from {
+        let Some(at) = (from..self.layers.len()).min_by_key(|i| (self.layers[*i].z, self.layers[*i].turn)) else { return };
+        let l = self.layers.remove(at);
+        let g = &self.elems[self.frags[l.idx].node].style.layout;
+        let (inside, bottom) = (l.clips.inside() || g.position == 3, self.bottom);
+        self.around = l.around;
+        let old = self.canvas.use_clips(l.clips);
+        if g.opacity < 1.0 && self.veils > 0 {
+            self.veils -= 1;
+            let top = self.canvas.clear_twin();
+            let under = std::mem::replace(&mut self.canvas, top);
+            self.paint(l.idx, l.x, l.y, l.shift, 0);
+            let top = std::mem::replace(&mut self.canvas, under);
+            self.canvas.fade(&top, g.opacity);
+        } else { self.paint(l.idx, l.x, l.y, l.shift, 0) }
+        self.canvas.use_clips(old);
+        if inside { self.bottom = bottom }
+    }
+}
+
 /// `shift` es cuánto se ha movido ya por desplazamientos.
 fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usize) {
     let (elems, frags, fonts, images, scroll_y) = (self.elems, self.frags, self.fonts, self.images, self.scroll_y);
@@ -411,6 +452,7 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
         return;
     }
     let b = &frags[idx];
+    let around = self.around;
     let e = &elems[b.node];
     let s = &e.style;
     let g = &s.layout;
@@ -443,26 +485,26 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
         return;
     }
 
-    if g.position == 3 && !b.anon && !b.holder && depth > 0 {
-        self.fixed.push((idx, base_x, base_y + shift));
+    if !b.anon && !b.holder && depth > 0 && (g.position != 0 && g.z_index >= 0 || g.position == 3 || g.opacity < 1.0) {
+        let (y, shift, clips) = if g.position == 3 { (base_y + shift, 0.0, self.canvas.clips().outer()) } else { (base_y, shift, self.canvas.clips()) };
+        self.turn += 1;
+        self.layers.push(Layer { idx, x: base_x, y, shift, z: if g.position == 0 { 0 } else { g.z_index }, turn: self.turn, clips, around });
         return;
     }
+    // Con número propio, fija o transparente, reparte sus capas ella misma.
+    let own = !b.anon && !b.holder && depth == 0 && (g.position != 0 && g.z_set || matches!(g.position, 3 | 4) || g.opacity < 1.0);
+    let first = self.layers.len();
     let mut bx = base_x + b.x;
     let mut by = base_y + b.y;
     if b.anon || b.holder {
         for &child in &b.children {
+            self.around = around;
             self.paint(child, bx, by, shift, depth + 1);
         }
         return;
     }
-    if g.position == 1 {
-        // Relativa: se mueve al pintar, sin cambiar el sitio de las demás.
-        let near = |a: Option<f32>, b: Option<f32>| a.unwrap_or_else(|| -b.unwrap_or(0.0));
-        bx += near(g.inset[3], g.inset[1]);
-        by += near(g.inset[0], g.inset[2]);
-    }
-    bx += g.translate.0 + b.w * g.translate_pct.0 / 100.0;
-    by += g.translate.1 + b.h * g.translate_pct.1 / 100.0;
+    let (dx, dy) = drift(e, b, around);
+    (bx, by) = (bx + dx, by + dy);
 
     let m = b.m;
     let left = bx + m[3];
@@ -559,8 +601,10 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
         }
     }
     for &child in &b.children {
+        self.around = (b.cw, b.ch);
         self.paint(child, cx, cy - moved, shift + moved, depth + 1);
     }
+    if own { self.stack(first) }
     if clip {
         if self.scrollers.last().is_some_and(|z| z.elem == b.node) || moved > 0.0 {
             if let Some(z) = self.scrollers.iter().rev().find(|z| z.elem == b.node) {

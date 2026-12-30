@@ -17,13 +17,17 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone)]
 pub enum Act {
     /// Clic en un sitio; con `form`, después se envía ese formulario.
-    Click { target: String, at: (f32, f32), form: Option<String> },
+    /// `held`: antes se mandó `Down` para la misma pulsación.
+    Click { target: String, at: (f32, f32), form: Option<String>, held: bool },
+    /// Se aprieta el botón, o se suelta en otro sitio.
+    Down { target: String, at: (f32, f32) },
+    Up { target: String, at: (f32, f32) },
     /// Intro en un campo: pulsa el botón del formulario y lo envía.
     Enter { target: String, button: Option<String>, form: Option<String> },
     Type { target: String, key: String, value: String },
     Choose { target: String, at: usize },
     Key { target: Option<String>, key: String },
-    Hover { target: String, at: (f32, f32) },
+    Hover { target: String, at: (f32, f32), down: bool },
     Focus(String),
     Blur,
     /// La página tiene otro ancho y alto.
@@ -128,6 +132,8 @@ pub struct Page {
     ports: HashMap<u64, (u16, u16)>,
     /// Se está atendiendo a algo que ha hecho la persona.
     gesture: bool,
+    /// Documento donde está el ratón.
+    under: u16,
     pub modules: HashMap<u16, loader::Known>,
     /// Scripts bajados antes de que les toque.
     early: HashMap<String, Option<String>>,
@@ -240,6 +246,8 @@ fn host(vm: &mut Vm, h: Id) {
     on!("scroll", 2, |vm, c| { let n = need(vm, c, 0)?; if c.n > 1 { let v = vm.to_num(&c.a(vm, 1))? as f32; page(vm).scrolls.insert(n, v.max(0.0)); return Ok(Undef) } let v = page(vm).scrolls.get(&n).copied().unwrap_or(0.0); Ok(Num(v as f64)) });
     on!("laid", 0, |vm, _| Ok(Bool(!page(vm).rects.is_empty())));
     // Abierta en una ventana que aún no ha dicho dónde está cada cosa.
+    // Esquina del documento dentro de la ventana.
+    on!("corner", 0, |vm, _| { let (x, y) = if vm.realm == 0 { (0.0, 0.0) } else { let y = with(vm, 0, scroll_y); let c = corner(vm); (c.0, c.1 - y) }; Ok(vm.array(vec![Num(x), Num(y)])) });
     on!("unlaid", 0, |vm, _| { let p = page(vm); Ok(Bool(p.live && p.rects.is_empty())) });
     on!("rect", 1, |vm, c| { let n = need(vm, c, 0)?; let r = page(vm).rects.get(&n).copied().unwrap_or([0.0; 4]); let (x, y) = corner(vm); Ok(vm.array(vec![Num(r[0] as f64 - x), Num(r[1] as f64 - y), Num(r[2] as f64), Num(r[3] as f64)])) });
     on!("fromPoint", 2, |vm, c| { let (ox, oy) = corner(vm); let (x, y) = ((vm.to_num(&c.a(vm, 0))? + ox) as f32, (vm.to_num(&c.a(vm, 1))? + oy) as f32); let me = world(vm).doc; let hit: Vec<N> = page(vm).rects.iter().filter(|(_, r)| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]).map(|(n, _)| *n).collect(); let d = dom(vm); let top = hit.into_iter().filter(|n| d.connected(*n) && d.n(*n).doc == me).max_by_key(|n| { let mut k = 0; let mut a = Some(*n); while let Some(x) = a { k += 1; a = d.n(x).up } k }); Ok(top.map_or(Null, |n| wrap(vm, n))) });
@@ -966,25 +974,48 @@ fn title_of(vm: &mut Vm, doc: N) -> Option<String> { let d = dom(vm); let mut at
 
 /// Cada suceso va al mundo del elemento donde ocurre, con sus coordenadas.
 fn act(vm: &mut Vm, mut a: Act) -> Res<bool> {
-    let on = match &a { Act::Click { target, .. } | Act::Enter { target, .. } | Act::Type { target, .. } | Act::Choose { target, .. } | Act::Hover { target, .. } | Act::Focus(target) | Act::Key { target: Some(target), .. } => dom::from_handle(target), Act::Blur | Act::Key { target: None, .. } => data(vm).focus, _ => None };
+    let on = match &a { Act::Click { target, .. } | Act::Down { target, .. } | Act::Up { target, .. } | Act::Enter { target, .. } | Act::Type { target, .. } | Act::Choose { target, .. } | Act::Hover { target, .. } | Act::Focus(target) | Act::Key { target: Some(target), .. } => dom::from_handle(target), Act::Blur | Act::Key { target: None, .. } => data(vm).focus, _ => None };
     let r = on.filter(|n| (*n as usize) < dom(vm).nodes.len()).map_or(0, |n| { let d = dom(vm).n(n).doc; doc_realm(vm, d) });
-    if r != 0 { if let Act::Click { at, .. } | Act::Hover { at, .. } = &mut a { let y = with(vm, 0, scroll_y); let (l, t) = with(vm, r, corner); *at = (at.0 - l as f32, at.1 + (y - t) as f32) } }
-    page(vm).gesture = matches!(a, Act::Click { .. } | Act::Enter { .. } | Act::Type { .. } | Act::Choose { .. } | Act::Key { .. });
+    if r != 0 { if let Act::Click { at, .. } | Act::Down { at, .. } | Act::Up { at, .. } | Act::Hover { at, .. } = &mut a { let y = with(vm, 0, scroll_y); let (l, t) = with(vm, r, corner); *at = (at.0 - l as f32, at.1 + (y - t) as f32) } }
+    page(vm).gesture = matches!(a, Act::Click { .. } | Act::Down { .. } | Act::Enter { .. } | Act::Type { .. } | Act::Choose { .. } | Act::Key { .. });
+    if matches!(a, Act::Click { .. } | Act::Down { .. } | Act::Hover { .. }) { cross(vm, r) }
     let out = with(vm, r, |vm| act_in(vm, r, a));
     page(vm).gesture = false;
     out
+}
+/// El ratón pasa de un documento a otro: el que deja lo ve salir, y quien
+/// contiene al nuevo lo ve sobre su marco.
+fn cross(vm: &mut Vm, r: u16) {
+    let old = std::mem::replace(&mut page(vm).under, r);
+    if old == r { return }
+    let mut up = vec![];
+    let mut at = r;
+    while let Some(h) = page(vm).worlds[at as usize].host { at = window_parent(vm, at); up.push((at, h)) }
+    let tell = |vm: &mut Vm, w: u16, n: Option<N>| {
+        if page(vm).worlds[w as usize].dead { return }
+        with(vm, w, |vm| {
+            let mut args = vec![Null, Num(0.0), Num(0.0)];
+            if let Some(n) = n { let r = page(vm).rects.get(&n).copied().unwrap_or([0.0; 4]); let (x, y) = corner(vm); args = vec![wrap(vm, n), Num(r[0] as f64 - x), Num(r[1] as f64 - y)] }
+            let x = helper(vm, w, "act").and_then(|h| { let f = vm.prop(&h, "hover")?; vm.call(&f, &h, &args) }).map(|_| ());
+            finish(vm, x);
+        });
+    };
+    if old != 0 && !up.iter().any(|u| u.0 == old) { tell(vm, old, None) }
+    for (w, h) in up.into_iter().rev() { tell(vm, w, Some(h)) }
 }
 fn act_in(vm: &mut Vm, r: u16, a: Act) -> Res<bool> {
     let h = helper(vm, r, "act")?;
     let el = |vm: &mut Vm, h: &str| match dom::from_handle(h) { Some(n) if (n as usize) < dom(vm).nodes.len() => wrap(vm, n), _ => Null };
     let opt = |vm: &mut Vm, h: &Option<String>| match h { Some(h) => el(vm, h), None => Null };
     let (name, args) = match a {
-        Act::Click { target, at, form } => ("click", vec![el(vm, &target), Num(at.0 as f64), Num(at.1 as f64), opt(vm, &form)]),
+        Act::Click { target, at, form, held } => ("click", vec![el(vm, &target), Num(at.0 as f64), Num(at.1 as f64), opt(vm, &form), Bool(held)]),
+        Act::Down { target, at } => ("down", vec![el(vm, &target), Num(at.0 as f64), Num(at.1 as f64)]),
+        Act::Up { target, at } => ("up", vec![el(vm, &target), Num(at.0 as f64), Num(at.1 as f64)]),
         Act::Enter { target, button, form } => ("enter", vec![el(vm, &target), opt(vm, &button), opt(vm, &form)]),
         Act::Type { target, key, value } => ("type", vec![el(vm, &target), js(&key), js(&value)]),
         Act::Choose { target, at } => ("choose", vec![el(vm, &target), Num(at as f64)]),
         Act::Key { target, key } => ("key", vec![opt(vm, &target), js(&key)]),
-        Act::Hover { target, at } => ("hover", vec![el(vm, &target), Num(at.0 as f64), Num(at.1 as f64)]),
+        Act::Hover { target, at, down } => ("hover", vec![el(vm, &target), Num(at.0 as f64), Num(at.1 as f64), Num(down as u8 as f64)]),
         Act::Focus(t) => ("focus", vec![el(vm, &t)]),
         Act::Blur => ("blur", vec![]),
         Act::Resize(s) => { page(vm).view = s; ("resize", vec![Num(s.0 as f64), Num(s.1 as f64)]) }
@@ -1077,7 +1108,7 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
         match msg {
             Some(Msg::Act(n, a)) => {
                 if trace && !matches!(a, Act::Layout(_)) { eprintln!("  [suceso] {}", format!("{a:?}").chars().take(200).collect::<String>()) }
-                let quiet = matches!(a, Act::Layout(_) | Act::Images(_) | Act::Scroll(_) | Act::Hover { .. });
+                let quiet = matches!(a, Act::Layout(_) | Act::Images(_) | Act::Scroll(_) | Act::Hover { .. } | Act::Down { .. } | Act::Up { .. });
                 if let Act::Resize(s) = &a { size = Some(*s); shown = None }
                 let r = act(vm, a);
                 let ok = *r.as_ref().unwrap_or(&true);

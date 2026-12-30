@@ -100,6 +100,14 @@ pub struct Canvas {
     full: Vec<Option<Rc<Mask>>>,
 }
 
+/// Recortes guardados, para pintar más tarde como si se siguiera allí.
+pub struct Clips(Vec<(f32, f32, f32, f32)>, Vec<Option<Rc<Mask>>>, Vec<Option<Rc<Mask>>>);
+impl Clips {
+    /// Solo el borde de la ventana.
+    pub fn outer(mut self) -> Self { self.0.truncate(1); self.1.truncate(1); self.2.truncate(1); self }
+    pub fn inside(&self) -> bool { self.0.len() > 1 }
+}
+
 impl Canvas {
     pub fn new(width: u32, height: u32, background_argb: u32) -> Self {
         let w = width.clamp(1, 8192);
@@ -132,6 +140,26 @@ impl Canvas {
 
     pub fn height(&self) -> u32 {
         self.pixmap.height()
+    }
+
+    /// Lienzo transparente del mismo tamaño y con los mismos recortes.
+    pub fn clear_twin(&self) -> Canvas {
+        let pixmap = Pixmap::new(self.pixmap.width(), self.pixmap.height()).expect("medida válida");
+        Canvas { pixmap, clip_rects: self.clip_rects.clone(), masks: self.masks.clone(), full: self.full.clone() }
+    }
+    /// Pone encima un lienzo igual de grande, más o menos transparente.
+    pub fn fade(&mut self, top: &Canvas, alpha: f32) {
+        let k = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+        for (d, s) in self.pixmap.data_mut().chunks_exact_mut(4).zip(top.pixmap.data().chunks_exact(4)) {
+            if s[3] == 0 { continue }
+            let rest = 255 - (s[3] as u32 * k + 127) / 255;
+            for i in 0..4 { d[i] = ((s[i] as u32 * k + d[i] as u32 * rest + 127) / 255).min(255) as u8 }
+        }
+    }
+    pub fn clips(&self) -> Clips { Clips(self.clip_rects.clone(), self.masks.clone(), self.full.clone()) }
+    /// Cambia los recortes vigentes y da los que había.
+    pub fn use_clips(&mut self, c: Clips) -> Clips {
+        Clips(std::mem::replace(&mut self.clip_rects, c.0), std::mem::replace(&mut self.masks, c.1), std::mem::replace(&mut self.full, c.2))
     }
 
     pub fn clip_bounds(&self) -> (f32, f32, f32, f32) {

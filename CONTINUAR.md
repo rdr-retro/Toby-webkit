@@ -28,7 +28,7 @@ Los archivos `vm/web.rs`, `vm/ecma/`, `vm/js.rs`, `vm/css_*.rs` y `vm/svg.rs` es
 ## Qué falta, por orden
 
 1. `::before` y `::after`, máscaras, degradados e imágenes SVG: iconos y logotipos.
-2. Orden de pintado con `z-index` y cajas fijas al desplazar.
+2. `z-index` negativo y transiciones.
 3. Tiempo de carga de GitHub y BBC.
 4. Comprobar a mano el captcha de Google y vídeos y formularios incrustados.
 5. Llevar `desktop/flow.rs` y la pintura a ASTEROID y servir con ellos `android.webkit.WebView`.
@@ -68,4 +68,4 @@ Es aislamiento entre mundos de un mismo motor, no entre procesos.
 
 ## Captcha de Google
 
-Se prueba en `https://www.google.com/recaptcha/api2/demo`, no con búsquedas (bloquean la conexión). La casilla se ve y arrancan sus dos marcos y su `Worker`. Falta comprobar a mano qué pasa al marcarla: la casilla y las imágenes las resuelve la persona, nunca el programa.
+Se prueba en `https://www.google.com/recaptcha/api2/demo`, no con búsquedas (bloquean la conexión). La casilla se ve y arrancan sus dos marcos y su `Worker`. La cuadrícula de imágenes se ha probado con una copia local de su estructura. `TOBY_REGISTRO=faltas` apunta lo que una página busca y aquí no existe. El ratón se cuenta como ocurre (pulsar, mover, soltar), nunca inventado. Falta comprobar a mano qué pasa al marcarla: la casilla y las imágenes las resuelve la persona, nunca el programa.

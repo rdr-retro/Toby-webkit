@@ -58,7 +58,12 @@ pub struct Vm {
     /// Minutos al este de Greenwich en un instante, y nombre de la zona.
     pub zone: fn(f64) -> i32, pub zone_name: &'static str,
     seed: u64,
+    /// Con `TOBY_REGISTRO=faltas`: lo que se ha buscado en la ventana, el
+    /// documento o el navegador y no existe.
+    pub missing: Option<std::collections::BTreeSet<String>>,
 }
+
+static MISSING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 pub fn thrown<T>(v: Val) -> Res<T> { Err(Err::Throw(v)) }
 
@@ -69,7 +74,7 @@ impl Vm {
     pub fn new_bare() -> Self {
         let mut heap = Heap::default();
         heap.limit = 60_000;
-        Vm { heap, names: Names::new(), stack: Vec::with_capacity(4096), frames: vec![], realms: vec![], realm: 0, jobs: VecDeque::new(), steps: u64::MAX, until: Instant::now() + Duration::from_secs(3600), held: vec![], nest: 0, data: Box::new(()), extra_roots: None, lost: vec![], files: Default::default(), importer: None, tag_cache: Default::default(), empty: Str::latin(b""), raw: false, zone: super::lib::madrid, zone_name: "Europe/Madrid", seed: 0 }
+        Vm { heap, names: Names::new(), stack: Vec::with_capacity(4096), frames: vec![], realms: vec![], realm: 0, jobs: VecDeque::new(), steps: u64::MAX, until: Instant::now() + Duration::from_secs(3600), held: vec![], nest: 0, data: Box::new(()), extra_roots: None, lost: vec![], files: Default::default(), importer: None, tag_cache: Default::default(), empty: Str::latin(b""), raw: false, zone: super::lib::madrid, zone_name: "Europe/Madrid", missing: MISSING.get_or_init(|| std::env::var_os("TOBY_REGISTRO").is_some_and(|v| v == "faltas")).then(Default::default), seed: 0 }
     }
 
     /// Número al azar entre 0 y 1.
@@ -323,6 +328,22 @@ impl Vm {
         if self.nest > 0 { if let Obj(_) = r { self.held.push(r.clone()) } }
         Ok(r)
     }
+    /// Apunta una falta. Solo cuenta lo que es de la página, no sus objetos.
+    fn miss(&mut self, start: Id, key: Key) {
+        if self.missing.is_none() || self.names.is_symbol(key) || key.index().is_some() { return }
+        let Some(kind) = self.host_kind(start) else { return };
+        let t = format!("{kind}.{}", self.names.text(key));
+        if let Some(m) = &mut self.missing { if t.len() < 60 && m.len() < 3000 && m.insert(t.clone()) { eprintln!("  [falta] {t}") } }
+    }
+    fn host_kind(&self, i: Id) -> Option<String> {
+        if self.realms.iter().any(|r| r.global == i) { return Some("window".into()) }
+        let o = self.r(i);
+        let host = matches!(o.class, Class::Host(..));
+        let tag = k::constructor;
+        let mut at = o.proto;
+        while let Some(p) = at { let q = self.r(p); if let Some(Obj(c)) = q.props.get(tag).map(|p| &p.val) { let n = match &self.r(*c).class { Class::Closure(c) => self.names.text(c.code.name), _ => String::new() }; return (host || matches!(n.as_str(), "Navigator" | "Performance" | "Screen" | "Location" | "History" | "Crypto")).then_some(n) } at = q.proto }
+        None
+    }
     pub fn key_text(&self, k: Key) -> String { if self.names.is_symbol(k) { format!("Symbol({})", self.names.text(k)) } else { self.names.text(k) } }
     pub fn get_from(&mut self, start: Id, key: Key, this: &Val) -> Res {
         let mut at = start;
@@ -339,7 +360,7 @@ impl Vm {
                 if let (Class::Typed(..), Some(_)) = (&o.class, key.index()) { return Ok(self.own_plain(at, key).map_or(Undef, |p| p.val)) }
                 if let Some(p) = self.own_plain(at, key) { return self.read(p.val, this) }
             } else if let Some(p) = o.props.get(key) { let v = p.val.clone(); return self.read(v, this) }
-            match self.heap.objs[at as usize].proto { Some(p) => at = p, None => return Ok(Undef) }
+            match self.heap.objs[at as usize].proto { Some(p) => at = p, None => { if self.missing.is_some() { self.miss(start, key) } return Ok(Undef) } }
         }
     }
     #[inline]
@@ -360,7 +381,7 @@ impl Vm {
                 return Ok(self.call(&f, &h, &[t, kv])?.truth());
             }
             if self.own_plain(at, key).is_some() { return Ok(true) }
-            match self.r(at).proto { Some(p) => at = p, None => return Ok(false) }
+            match self.r(at).proto { Some(p) => at = p, None => { if self.missing.is_some() { self.miss(i, key) } return Ok(false) } }
         }
     }
 

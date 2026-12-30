@@ -48,6 +48,8 @@ pub(crate) struct Geometry {
     pub align_self: u8,
     pub order: i32,
     pub z_index: i32,
+    /// Tiene número propio: sus capas de dentro no se mezclan con las de fuera.
+    pub z_set: bool,
     /// dx, dy, blur, color de la primera sombra.
     pub shadow: Option<(f32, f32, f32, u32)>,
     /// translate en px y en % del propio tamaño.
@@ -118,7 +120,7 @@ impl Default for Geometry {
             inset: [None; 4], inset_pct: [None; 4], opacity: 1.,
             hidden: false, overflow_hidden: false, scrolls: false, untouchable: false, pointer: false, max_height: None,
             flex_grow: 0., flex_shrink: 1., align_self: 0, order: 0,
-            z_index: 0, shadow: None, translate: (0., 0.),
+            z_index: 0, z_set: false, shadow: None, translate: (0., 0.),
             translate_pct: (0., 0.), rotate: 0., origin: (0.5, 0.5), wrap: false, min_pct: None, bg_image: String::new(),
             text_transform: 0,
             mono: false, list_style: 1, list_item: false, contents: false, moves: false,
@@ -930,7 +932,7 @@ impl Style {
             "align-self" => self.layout.align_self = placement(v),
             "justify-items" => self.layout.justify_items = placement(v),
             "order" => self.layout.order = v.parse().unwrap_or(0),
-            "z-index" => self.layout.z_index = v.parse().unwrap_or(0),
+            "z-index" => { let n = v.parse::<f64>().ok().map(|n| n.clamp(-2147483648., 2147483647.) as i32); (self.layout.z_index, self.layout.z_set) = (n.unwrap_or(0), n.is_some()) }
             "box-shadow" => {
                 if v != "none" {
                     let nums: Vec<f32> = words().filter_map(|w| positive(w).or_else(|| px(w))).collect();
