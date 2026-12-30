@@ -51,7 +51,8 @@ En ASTEROID, con el motor nuevo en una copia de prueba: la app Toby nav y un Web
 3. ~~Sacar la vista a una pieza común.~~ Hecho: `desktop/view.rs`. Falta usarla en `android.webkit.WebView`, con toques, teclado y desplazamiento.
 4. Completar lo que usan las apps al iniciar sesión: `CookieManager`, `addJavascriptInterface`, `evaluateJavascript`, `shouldOverrideUrlLoading` y ventanas nuevas.
 5. Recordar la sesión entre arranques, cifrada con el almacén de claves de Windows, macOS y Linux.
-   Captcha: Raúl lo completa pero Google no lo valida. Comprobado que el justificante se envía; falta saber qué mensaje sale.
+   Captcha: Raúl lo completa y Google contesta que hay «más tráfico de lo habitual en la red». Eso lo decide Google por la conexión y por cómo ve el navegador. Comprobado en local que el justificante se envía y que el permiso que devuelve se guarda y se usa.
+   **No hacer pruebas automáticas contra Google** (buscador, acceso, Play ni captcha): suman tráfico a la red de Raúl y empeoran justo esto. Usar páginas locales; las de verdad las prueba él.
 6. Raúl prueba a entrar con una cuenta secundaria, primero en el navegador y después en el WebView.
 7. Estudiar microG y decidir cómo se llega a Play Store.
 8. Probar en Windows y macOS de verdad.

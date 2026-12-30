@@ -21,7 +21,7 @@ Sustituir el WebView de Android en ASTEROID por este motor. Antes tiene que most
     ./run.sh --prueba              # todas las pruebas
     ./run.sh --foto a.png URL      # captura sin ventana
 
-Páginas para comparar antes y después, a 1000 y a 412 de ancho: Google, Wikipedia, Hacker News, rust-lang.org, un repositorio de GitHub, la búsqueda HTML de DuckDuckGo, BBC Mundo y example.com.
+Páginas para comparar antes y después, a 1000 y a 412 de ancho (Google no, ver `agent.md`): Wikipedia, Hacker News, rust-lang.org, un repositorio de GitHub, la búsqueda HTML de DuckDuckGo, BBC Mundo y example.com.
 
 Los archivos `vm/web.rs`, `vm/ecma/`, `vm/js.rs`, `vm/css_*.rs` y `vm/svg.rs` están también en `asteroid-rust/crates/vm/src`. Lo que cambie aquí hay que llevarlo allí.
 

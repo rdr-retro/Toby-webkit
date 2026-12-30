@@ -684,7 +684,18 @@ pub fn transfer(
         let k = cache::get(url, || carry(url, None, None, true, false, referer).map(|(raw, status, target, mime, rule)| cache::kept(status.parse().unwrap_or(0), mime, target, raw, &rule)))?;
         return Ok((k.body.to_vec(), k.status.to_string(), k.url, k.mime));
     }
-    carry(url, jar, body, image, save, referer).map(|(a, b, c, d, _)| (a, b, c, d))
+    let Some(sent) = body else { return carry(url, jar, None, image, save, referer).map(|(a, b, c, d, _)| (a, b, c, d)) };
+    // Tras enviar un formulario se sigue a mano: lo siguiente suele ser una
+    // petición normal, sin el contenido ni sus cabeceras.
+    let mut at = url.to_owned();
+    for _ in 0..8 {
+        let (raw, status, next, mime, _) = carry(&at, jar, Some(sent), image, save, referer.clone())?;
+        if next.is_empty() || !status.starts_with('3') { return Ok((raw, status, at, mime)) }
+        if !valid(&next) || at.starts_with("https:") && !next.starts_with("https:") { return Err("Redirección no válida".into()) }
+        if !matches!(status.as_str(), "307" | "308") { return carry(&next, jar, None, image, save, referer).map(|(a, b, c, d, _)| (a, b, c, d)) }
+        at = next;
+    }
+    Err("Demasiadas redirecciones".into())
 }
 
 type Carried = (Vec<u8>, String, String, String, String);
@@ -692,7 +703,7 @@ fn carry(url: &str, jar: Option<&Path>, body: Option<&(String, Vec<u8>)>, image:
     let mut cmd = Command::new("curl");
     cmd.args([
         "-q",
-        "-gsSL",
+        if body.is_some() { "-gsS" } else { "-gsSL" },
         "--proto",
         "=https,http",
         "--max-redirs",
@@ -725,7 +736,8 @@ fn carry(url: &str, jar: Option<&Path>, body: Option<&(String, Vec<u8>)>, image:
             cmd.arg("-c").arg(j);
         }
     }
-    cmd.args(["-w", "\n%{http_code}\n%{url_effective}\n%{content_type}\n%header{cache-control}"]);
+    // Con un envío se da a dónde manda ir; sin él, dónde se ha acabado.
+    cmd.args(["-w", if body.is_some() { "\n%{http_code}\n%{redirect_url}\n%{content_type}\n%header{cache-control}" } else { "\n%{http_code}\n%{url_effective}\n%{content_type}\n%header{cache-control}" }]);
     if let Some((kind, _)) = body {
         cmd.args(["-H", &format!("Content-Type: {kind}"), "--data-binary", "@-"]);
         // Quien recibe un formulario puede comprobar de qué sitio sale.
@@ -765,7 +777,7 @@ fn carry(url: &str, jar: Option<&Path>, body: Option<&(String, Vec<u8>)>, image:
         .trim()
         .to_owned();
     let raw = parts.next().unwrap_or_default().to_vec();
-    if !valid(&target) {
+    if body.is_none() && !valid(&target) {
         return Err("Destino no valido".into());
     }
     Ok((raw, status, target, mime, rule))
@@ -1337,6 +1349,36 @@ mod tests {
         if cfg!(target_os = "linux") { assert!(!old.exists()) }
         assert!(live.exists());
         let _ = (fs::remove_file(&old), fs::remove_file(&live));
+    }
+
+    /// Un sitio que para a quien no conoce, le da un permiso al enviar un
+    /// formulario y lo devuelve a donde iba.
+    #[test]
+    fn a_permission_given_on_the_way_is_kept() {
+        use std::io::{BufRead, BufReader, Read};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let home = format!("http://{}", server.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || for c in server.incoming().flatten() {
+            let mut r = BufReader::new(c);
+            let (mut top, mut line, mut size) = (String::new(), String::new(), 0);
+            while r.read_line(&mut line).is_ok_and(|n| n > 2) { if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") { size = n.trim().parse().unwrap() } top += &line; line.clear() }
+            let mut body = vec![0; size];
+            let _ = r.read_exact(&mut body);
+            let ok = top.contains("permiso=si");
+            log.lock().unwrap().push(format!("{} origin={} permiso={ok} {}", top.lines().next().unwrap_or(""), top.contains("Origin:"), String::from_utf8_lossy(&body)));
+            let reply = if top.starts_with("POST") { "HTTP/1.1 302 x\r\nLocation: /busca?q=1\r\nSet-Cookie: permiso=si; path=/; HttpOnly; expires=Thu, 31-Dec-2099 23:00:00 GMT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned() } else { format!("HTTP/1.1 200 x\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", if ok { "si" } else { "no" }) };
+            let _ = r.get_mut().write_all(reply.as_bytes());
+        });
+        let jar = private_dir().join("permiso.txt");
+        fs::write(&jar, "# Netscape HTTP Cookie File\n").unwrap();
+        let (raw, status, end, _) = transfer(&format!("{home}/paso"), Some(&jar), Some(&("application/x-www-form-urlencoded".into(), b"a=1".to_vec())), false, true, Some(format!("{home}/paso"))).unwrap();
+        assert_eq!((raw.as_slice(), status.as_str(), end), (b"si".as_slice(), "200", format!("{home}/busca?q=1")));
+        assert_eq!(*seen.lock().unwrap(), ["POST /paso HTTP/1.1 origin=true permiso=false a=1", "GET /busca?q=1 HTTP/1.1 origin=false permiso=true "]);
+        // Y vale para la siguiente visita.
+        assert_eq!(transfer(&format!("{home}/busca"), Some(&jar), None, false, true, None).unwrap().0, b"si");
+        let _ = fs::remove_file(&jar);
     }
 
     #[test]
