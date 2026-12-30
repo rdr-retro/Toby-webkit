@@ -140,27 +140,27 @@ impl<'a> Flow<'a> {
     fn edges(&self, n: usize, room: f32) -> Edges {
         let e = &self.elems[n];
         let g = &e.style.layout;
-        let pick = |px: [f32; 4], pct: [Option<f32>; 4]| std::array::from_fn(|i| fin(pct[i].map_or(px[i], |p| room * p / 100.0)));
+        let pick = |px: [f32; 4], pct: [Option<f32>; 4], off: [f32; 4]| std::array::from_fn(|i| fin(pct[i].map_or(px[i], |p| room * p / 100.0 + off[i])));
         let cell = matches!(e.style.display, Display::Cell | Display::Row);
-        Edges { m: if cell { [0.0; 4] } else { pick(e.style.margin, g.margin_pct) }, p: pick(e.style.padding, g.pad_pct), b: e.bws() }
+        Edges { m: if cell { [0.0; 4] } else { pick(e.style.margin, g.margin_pct, g.off.margin) }, p: pick(e.style.padding, g.pad_pct, g.off.pad), b: e.bws() }
     }
 
     /// Ancho pedido para el contenido.
     fn asked_width(&self, n: usize, room: Option<f32>, e: &Edges) -> Option<f32> {
         let s = &self.elems[n].style;
-        let w = match s.layout.width_pct { Some(p) => room? * p / 100.0, None => s.width? };
+        let w = match s.layout.width_pct { Some(p) => room? * p / 100.0 + s.layout.off.width, None => s.width? };
         Some((w - if s.layout.border_box { e.across() } else { 0.0 }).max(0.0))
     }
     fn asked_height(&self, n: usize, room: Option<f32>, e: &Edges) -> Option<f32> {
         let s = &self.elems[n].style;
-        let h = match s.layout.height_pct { Some(p) => room? * p / 100.0, None => s.height? };
+        let h = match s.layout.height_pct { Some(p) => room? * p / 100.0 + s.layout.off.height, None => s.height? };
         Some((h - if s.layout.border_box { e.down() } else { 0.0 }).max(0.0))
     }
     fn hold_width(&self, n: usize, room: f32, e: &Edges, w: f32) -> f32 {
         let g = &self.elems[n].style.layout;
         let inner = |v: f32| (v - if g.border_box { e.across() } else { 0.0 }).max(0.0);
-        let most = g.max_pct.map(|p| room * p / 100.0).or(g.max_width).map_or(f32::MAX, inner);
-        let least = inner(g.min_pct.map_or(g.min_width, |p| room * p / 100.0));
+        let most = g.max_pct.map(|p| room * p / 100.0 + g.off.max).or(g.max_width).map_or(f32::MAX, inner);
+        let least = inner(g.min_pct.map_or(g.min_width, |p| room * p / 100.0 + g.off.min));
         w.min(most).max(least).max(0.0)
     }
     fn hold_height(&self, n: usize, e: &Edges, h: f32) -> f32 {
@@ -183,7 +183,8 @@ impl<'a> Flow<'a> {
                 None if e.label.is_empty() => (0.0, 0.0),
                 None => (self.fonts.measure(f, &e.label), line),
             },
-            "svg" => (e.view[2].max(0.0), e.view[3].max(0.0)),
+            "svg" if e.view[2] <= 0.0 => (300.0, 150.0),
+            "svg" => (e.view[2], e.view[3].max(0.0)),
             "canvas" => (e.view[2], e.view[3]),
             "iframe" => (300.0, 150.0),
             "select" => (e.choices.iter().map(|c| self.fonts.measure(f, &c.0)).fold(0.0, f32::max) + 28.0, line.max(18.0)),
@@ -201,7 +202,7 @@ impl<'a> Flow<'a> {
     /// Contenido de una caja con medida propia: guarda la proporción.
     fn natural_box(&self, n: usize, w: Option<f32>, h: Option<f32>) -> (f32, f32) {
         let (iw, ih) = self.natural(n);
-        let picture = matches!(self.elems[n].tag.as_str(), "img" | "svg" | "video" | "canvas");
+        let picture = matches!(self.elems[n].tag.as_str(), "img" | "svg" | "video" | "canvas") && !(self.elems[n].tag == "svg" && self.elems[n].view[2] <= 0.0);
         let ratio = self.elems[n].style.layout.ratio.or((picture && iw > 0.0 && ih > 0.0).then(|| iw / ih.max(0.01)));
         match (w, h, ratio) {
             (Some(w), Some(h), _) => (w, h),
@@ -1106,5 +1107,13 @@ mod tests {
     fn a_text_area_measures_its_rows() {
         let all = boxes("<textarea rows=1 style='border:0;padding:0;line-height:22px;display:block;z-index:1'></textarea><textarea style='border:0;padding:0;line-height:22px;display:block;z-index:2'></textarea>", 400.0);
         assert_eq!((all["1"].3, all["2"].3), (22.0, 44.0));
+    }
+
+    #[test]
+    fn a_calc_can_mix_a_share_and_points() {
+        let all = boxes("<div style='display:flex;column-gap:10px'><i style='z-index:1;display:block;width:calc(25% - ((10px * 2)/3));height:9px'></i><i style='z-index:2;display:block;width:calc(50% + 6px);height:9px'></i></div><p style='z-index:3;margin-left:calc(100% - 50px);padding:0 calc(5% + 1px);height:9px'></p>", 400.0);
+        at(&all, 1, (0.0, 0.0, 93.33, 9.0));
+        at(&all, 2, (103.33, 0.0, 206.0, 9.0));
+        at(&all, 3, (350.0, 9.0, 50.0, 9.0));
     }
 }

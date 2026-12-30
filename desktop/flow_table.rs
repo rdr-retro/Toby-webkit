@@ -195,7 +195,7 @@ impl<'a> Flow<'a> {
         let elems = self.elems;
         let g = &elems[n].style.layout;
         let (x, y, w, h) = if g.position == 3 { (0.0, 0.0, self.viewport.0, self.viewport.1) } else { inside };
-        let side = |i: usize| g.inset[i].or(g.inset_pct[i].map(|p| if i % 2 == 0 { h } else { w } * p / 100.0));
+        let side = |i: usize| g.inset[i].or(g.inset_pct[i].map(|p| if i % 2 == 0 { h } else { w } * p / 100.0 + g.off.inset[i]));
         let (top, right, bottom, left) = (side(0), side(1), side(2), side(3));
         let e = self.edges(n, w);
         let margins = (e.m[1] + e.m[3], e.m[0] + e.m[2]);

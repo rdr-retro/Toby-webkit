@@ -27,6 +27,8 @@ pub struct ElementData {
     pub style: std::sync::Arc<Style>,
     pub url: String,
     pub label: String,
+    /// Cómo se escribe `label` en un campo vacío.
+    pub hint: Option<std::sync::Arc<Style>>,
     pub kind: String,
     pub value: String,
     pub view: [f32; 4],
@@ -120,6 +122,7 @@ impl Tree {
             style: root_style.into(),
             url: String::new(),
             label: String::new(),
+            hint: None,
             kind: String::new(),
             value: String::new(),
             view: [0.0; 4],
@@ -162,6 +165,7 @@ impl Tree {
                     style,
                     url,
                     label,
+                    hint,
                     kind,
                     value,
                     view,
@@ -203,6 +207,7 @@ impl Tree {
                         style: style.clone(),
                         url: url.clone(),
                         label: label.clone(),
+                        hint: hint.clone(),
                         kind: kind.clone(),
                         value: value.clone(),
                         view: *view,
@@ -412,7 +417,7 @@ fn drift(e: &ElementData, b: &Fragment, around: (f32, f32)) -> (f32, f32) {
     let g = &e.style.layout;
     let (mut x, mut y) = (g.translate.0 + b.w * g.translate_pct.0 / 100.0, g.translate.1 + b.h * g.translate_pct.1 / 100.0);
     if g.position == 1 {
-        let side = |i: usize, all: f32| g.inset[i].or(g.inset_pct[i].map(|p| all * p / 100.0));
+        let side = |i: usize, all: f32| g.inset[i].or(g.inset_pct[i].map(|p| all * p / 100.0 + g.off.inset[i]));
         x += side(3, around.0).unwrap_or_else(|| -side(1, around.0).unwrap_or(0.0));
         y += side(0, around.1).unwrap_or_else(|| -side(2, around.1).unwrap_or(0.0));
     }
@@ -593,7 +598,7 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
         paint_static_control(e, key, fonts, &mut self.canvas, left, top, w, h, bws, b.children.len(), s.color);
     } else if e.tag == "svg" {
         if self.canvas.intersects(cx, cy, b.cw, b.ch) {
-            let (vx, vy, vw, vh) = (e.view[0], e.view[1], e.view[2], e.view[3]);
+            let (vx, vy, vw, vh) = if e.view[2] > 0.0 { (e.view[0], e.view[1], e.view[2], e.view[3]) } else { (0.0, 0.0, b.cw, b.ch) };
             let scale = (b.cw / vw.max(0.001)).min(b.ch / vh.max(0.001));
             let tx = cx + (b.cw - vw * scale) * 0.5 - vx * scale;
             let ty = cy + (b.ch - vh * scale) * 0.5 - vy * scale;
@@ -834,7 +839,11 @@ fn paint_static_control(
     let (sx, sy) = e.edit.as_ref().map_or((0.0, 0.0), |f| offset(e, fonts, key, &shown, &lines, spot(e, f.caret, &e.value), &t));
     canvas.push_clip(t.x - 1.0, t.y, t.w + 2.0, t.h, 0.0);
     if shown.is_empty() && !e.label.is_empty() {
-        canvas.draw_text(fonts, key, 0xff75_7575, &e.label, t.x, t.y, t.line);
+        let (key, color) = match &e.hint {
+            Some(h) => { let g = &h.layout; let a = ((h.color >> 24) as f32 * g.opacity.clamp(0.0, 1.0)) as u32; (FontKey::new(h.size, h.bold, g.italic, g.mono).of(g.family).tuned(g.weight, g.letter), h.color & 0xff_ffff | a << 24) }
+            None => (key, 0xff75_7575),
+        };
+        canvas.draw_text(fonts, key, color, &e.label, t.x, t.y, t.line);
     }
     let marked = e.edit.as_ref().and_then(|f| f.selection()).map(|(a, b)| (spot(e, a, &e.value), spot(e, b, &e.value)));
     let caret = e.edit.as_ref().filter(|f| f.caret_shown()).map(|f| spot(e, f.caret, &e.value));

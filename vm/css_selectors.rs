@@ -317,6 +317,8 @@ pub(super) struct Part {
     sides: Vec<Part>,
     /// A algún selector le importa quién va al lado.
     ordered: bool,
+    /// Alguna regla dice con qué se pinta un dibujo.
+    inks: bool,
     /// Número único: la dirección de una hoja que se va la puede tener otra.
     id: u64,
 }
@@ -325,13 +327,15 @@ impl Part {
     /// `rules`, ya en orden de prioridad.
     pub(super) fn new(rules: Vec<Rule>) -> Part {
         let ordered = rules.iter().any(|r| r.code.ordered());
+        let inks = rules.iter().any(|r| r.declarations.iter().any(|d| matches!(d.0.as_str(), "fill" | "stroke" | "stroke-width" | "fill-opacity" | "stroke-opacity")));
         let (own, rest): (Vec<Rule>, Vec<Rule>) = rules.into_iter().partition(|r| r.side == 0);
-        let (before, after): (Vec<Rule>, Vec<Rule>) = rest.into_iter().partition(|r| r.side == 1);
-        Part { sides: vec![Part::indexed(before), Part::indexed(after)], ordered, ..Part::indexed(own) }
+        let mut sides: [Vec<Rule>; 3] = Default::default();
+        for r in rest { sides[r.side as usize - 1].push(r) }
+        Part { sides: sides.into_iter().map(Part::indexed).collect(), ordered, inks, ..Part::indexed(own) }
     }
     fn indexed(mut rules: Vec<Rule>) -> Part {
         for r in &mut rules { r.id = number() }
-        let mut part = Part { rules: Vec::new(), by: Default::default(), any: Vec::new(), sides: Vec::new(), ordered: false, id: number() };
+        let mut part = Part { rules: Vec::new(), by: Default::default(), any: Vec::new(), sides: Vec::new(), ordered: false, inks: false, id: number() };
         for (i, rule) in rules.iter().enumerate() {
             match rule.selector.last().and_then(|part| key(part)) {
                 Some(k) => part.by.entry(k).or_default().push(i as u32),
@@ -385,8 +389,9 @@ impl Sheet {
         let of = |k: &str| el.attr(k).and_then(|s| self.scopes.get(s)).map_or(0, |p| p.id);
         of(super::SCOPE).wrapping_mul(31).wrapping_add(of(super::SCOPE_HOST))
     }
+    pub(super) fn inks(&self) -> bool { self.page.inks || self.scopes.values().any(|p| p.inks) }
     pub(super) fn matching(&self, path: &[&Element]) -> Vec<&Rule> { self.all(path, 0) }
-    /// 1: `::before`, 2: `::after`.
+    /// 1: `::before`, 2: `::after`, 3: `::placeholder`.
     pub(super) fn beside(&self, path: &[&Element], side: usize) -> Vec<&Rule> { self.all(path, side) }
     fn all(&self, path: &[&Element], side: usize) -> Vec<&Rule> {
         let mut out = Vec::new();
@@ -586,7 +591,7 @@ fn rules(mut rest: &str, vp: Viewport, depth: u8, out: &mut Vec<Rule>, budget: &
             // Lo que se pinta antes o después de un elemento no es el elemento.
             let mut part = part.trim();
             let mut side = 0;
-            for (end, n) in [("::before", 1), (":before", 1), ("::after", 2), (":after", 2)] { if let Some(p) = part.strip_suffix(end) { (part, side) = (p, n); break } }
+            for (end, n) in [("::before", 1), (":before", 1), ("::after", 2), (":after", 2), ("::placeholder", 3), ("::-webkit-input-placeholder", 3)] { if let Some(p) = part.strip_suffix(end) { (part, side) = (p, n); break } }
             // `slot::slotted(a)`: un hijo del `<slot>`, aunque venga de fuera.
             let inside;
             if let Some((slot, given)) = part.split_once("::slotted(") {

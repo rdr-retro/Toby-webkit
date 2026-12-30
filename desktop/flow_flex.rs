@@ -111,9 +111,9 @@ impl<'a> Flow<'a> {
             let extra = e.across() + e.m[1] + e.m[3];
             let outer = |w: f32| if cg.border_box { w.max(e.across()) + e.m[1] + e.m[3] } else { w + extra };
             let asked = self.asked_width(c, Some(width), &e).map(|w| w + extra);
-            let base = cg.basis_pct.map(|p| outer(width * p / 100.0)).or(cg.basis.map(outer)).or(asked).unwrap_or(hi);
-            let most = cg.max_pct.map(|p| outer(width * p / 100.0)).or(cg.max_width.map(outer)).unwrap_or(f32::MAX);
-            let floor = cg.min_pct.map(|p| width * p / 100.0).or((cg.min_width > 0.0).then_some(cg.min_width)).map(outer);
+            let base = cg.basis_pct.map(|p| outer(width * p / 100.0 + cg.off.basis)).or(cg.basis.map(outer)).or(asked).unwrap_or(hi);
+            let most = cg.max_pct.map(|p| outer(width * p / 100.0 + cg.off.max)).or(cg.max_width.map(outer)).unwrap_or(f32::MAX);
+            let floor = cg.min_pct.map(|p| width * p / 100.0 + cg.off.min).or((cg.min_width > 0.0).then_some(cg.min_width)).map(outer);
             // Sin mínimo escrito, nadie encoge por debajo de su contenido.
             let least = floor.unwrap_or(if cg.overflow_hidden || cg.min_set { extra } else { lo.min(asked.unwrap_or(f32::MAX)) }).min(most);
             parts.push(Part { item, base, least, most, size: base.min(most).max(least), grow: cg.flex_grow.max(0.0), shrink: cg.flex_shrink.max(0.0) });
@@ -232,7 +232,7 @@ impl<'a> Flow<'a> {
             let auto = own.is_some_and(|s| s.layout.auto_margin[1] || s.layout.auto_margin[3]);
             let wide = align == 0 && !auto;
             let e = i.node.map(|c| self.edges(c, width));
-            let base = own.and_then(|s| s.layout.basis_pct.and_then(|p| Some(height? * p / 100.0)).or(s.layout.basis.filter(|b| *b > 0.0)));
+            let base = own.and_then(|s| s.layout.basis_pct.and_then(|p| Some(height? * p / 100.0 + s.layout.off.basis)).or(s.layout.basis.filter(|b| *b > 0.0)));
             let base = base.map(|b| b + e.as_ref().map_or(0.0, |e| e.m[0] + e.m[2]));
             frags.push(self.item(n, *i, width, height, i.node.is_none().then_some(width).filter(|_| wide), base, !wide));
         }
@@ -398,7 +398,7 @@ impl<'a> Flow<'a> {
             let auto = own.is_some_and(|s| s.width.is_some() || s.layout.width_pct.is_some() || s.layout.auto_margin[1] || s.layout.auto_margin[3]) || i.node.is_some_and(|c| self.replaced(c));
             let full = js == 0 && !auto;
             // El máximo escrito también vale para una caja estirada.
-            let most = own.and_then(|s| s.layout.max_pct.map(|p| room * p / 100.0).or(s.layout.max_width)).is_none_or(|m| m >= room);
+            let most = own.and_then(|s| s.layout.max_pct.map(|p| room * p / 100.0 + s.layout.off.max).or(s.layout.max_width)).is_none_or(|m| m >= room);
             let f = self.item(n, *i, room, None, (full && most).then_some(room), None, !(full && !most));
             need.push((c[2], c[3], self.frags[f].h, self.frags[f].h));
             frags.push(f);

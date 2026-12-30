@@ -812,6 +812,9 @@ fn compute_style(path: &[&Element], parent: &Style, rules: &css_selectors::Sheet
     key.word(1);
     let own = |key: &mut Twin, e: &Element| for (k, v) in &e.attrs { if !matches!(k.as_str(), "class" | "id" | "href" | "src" | "alt" | "title" | "name" | "value" | "for" | "role" | "tabindex" | "placeholder" | "d" | "transform") && !k.starts_with("data-") && !k.starts_with("aria-") && !k.starts_with('\0') { key.text(k); key.text(v) } };
     own(&mut key, el);
+    key.word(el.attr("href").is_some() as u64);
+    // Una lista dentro de otra no lleva márgenes.
+    if matches!(el.tag.as_str(), "ul" | "ol") { key.word(path[..path.len() - 1].iter().any(|e| matches!(e.tag.as_str(), "ul" | "ol")) as u64) }
     // Una celda mira también lo que dice su tabla.
     if matches!(el.tag.as_str(), "td" | "th") { if let Some(t) = path.iter().rev().find(|e| e.tag == "table") { key.word(2); own(&mut key, t) } }
     let key = key.done();
@@ -843,19 +846,12 @@ fn fresh_style(path: &[&Element], parent: &Style, matching: &[&Rule], density: f
     // text-decoration. Non-inherited (border, margin, padding, background,
     // display, width, height) reset to defaults.
     let mut style = inherit(parent);
-    let is_heading = (1..=6).any(|n| tag == format!("h{n}"));
-    if is_heading {
+    // Tamaño y margen de cada título, según la letra de alrededor.
+    let title = match tag { "h1" => Some((2., 0.67)), "h2" => Some((1.5, 0.83)), "h3" => Some((1.17, 1.)), "h4" => Some((1., 1.33)), "h5" => Some((0.83, 1.67)), "h6" => Some((0.67, 2.33)), _ => None };
+    if let Some((k, _)) = title {
         (style.bold, style.layout.weight) = (true, 0);
         style.display = Display::Block;
-        style.size = match tag {
-            "h1" => 32.0,
-            "h2" => 24.0,
-            "h3" => 20.0,
-            "h4" => 18.0,
-            "h5" => 16.0,
-            "h6" => 14.0,
-            _ => style.size,
-        } * density;
+        style.size = parent.size * k;
     }
     if matches!(tag, "b" | "strong") {
         (style.bold, style.layout.weight) = (true, 0);
@@ -863,8 +859,8 @@ fn fresh_style(path: &[&Element], parent: &Style, matching: &[&Rule], density: f
     if tag == "u" {
         style.underline = true;
     }
-    if tag == "a" {
-        style.color = 0xff0000ff;
+    if tag == "a" && el.attr("href").is_some() {
+        style.color = 0xff0000ee;
         style.underline = true;
     }
     if is_block(tag) || tag == "center" {
@@ -895,6 +891,13 @@ fn fresh_style(path: &[&Element], parent: &Style, matching: &[&Rule], density: f
             for d in list.iter().filter(|d| d.2 == priority && first(&d.0)) { apply_decls(&mut style, std::slice::from_ref(d), density, parent, priority) }
         }
     }
+    // Los márgenes de serie van con la letra que ha quedado.
+    let em = match tag {
+        "p" | "pre" | "blockquote" | "dl" | "figure" => Some(1.),
+        "ul" | "ol" => Some(if path[..path.len() - 1].iter().any(|e| matches!(e.tag.as_str(), "ul" | "ol")) { 0. } else { 1. }),
+        _ => title.map(|t| t.1),
+    };
+    if let Some(k) = em { (style.margin[0], style.margin[2]) = (style.size * k, style.size * k) }
     for priority in [false, true] {
         for rule in matching {
             apply_decls(
@@ -909,10 +912,6 @@ fn fresh_style(path: &[&Element], parent: &Style, matching: &[&Rule], density: f
     }
     if tag == "html" {
         style.root = style.size / density.max(0.01);
-    }
-    if tag == "p" && style.margin[0] == parent.size && style.margin[2] == parent.size {
-        style.margin[0] = style.size;
-        style.margin[2] = style.size;
     }
     style
 }
@@ -1003,6 +1002,8 @@ pub(crate) enum Visual {
         /// an honest blocked reason (data-blocked) and `kind` the
         /// space-separated controls/autoplay/muted/loop flags.
         media: String,
+        /// Cómo se escribe el texto de ayuda de un campo: `::placeholder`.
+        hint: Option<std::sync::Arc<Style>>,
     },
 }
 
@@ -1118,6 +1119,36 @@ pub(crate) fn picture(text: &str) -> Option<((f32, f32), [f32; 4], Shapes)> {
     shades(el, &mut tones);
     paths(el, Ink { fill: Some(0xff00_0000), stroke: None, wide: 1., alpha: 1., text: 0xff00_0000, m: [1., 0., 0., 1., 0., 0.] }, &tones, &mut out);
     Some((size, view, out))
+}
+
+/// Un dibujo con lo que las hojas de estilo dicen de sus partes, escrito en
+/// ellas; nada si no dicen nada.
+fn dress<'a>(el: &'a Element, path: &mut Vec<&'a Element>, vars: &Vars, rules: &css_selectors::Sheet, depth: usize) -> Option<Element> {
+    if depth > 24 { return None }
+    let mut out: Option<Element> = None;
+    for (i, c) in el.children.iter().enumerate() {
+        let Node::Element(c) = c else { continue };
+        path.push(c);
+        let mut own = String::new();
+        // La última escrita manda, y lo escrito en el elemento, más.
+        for r in rules.matching(path).iter().rev() { for (k, v, _) in r.declarations.iter().rev() {
+            if matches!(k.as_str(), "fill" | "stroke" | "stroke-width" | "opacity" | "display" | "fill-opacity" | "stroke-opacity") {
+                let v = if v.contains("var(") { resolve_with(v, &|n| vars.get(n).map(String::as_str)) } else { v.clone() };
+                if !v.trim().is_empty() { own += &format!("{k}:{};", v.trim()) }
+            }
+        } }
+        let inner = dress(c, path, vars, rules, depth + 1);
+        path.pop();
+        if own.is_empty() && inner.is_none() { continue }
+        let mut new = inner.unwrap_or_else(|| (**c).clone());
+        if !own.is_empty() {
+            let old = new.attr("style").unwrap_or("").to_owned();
+            new.attrs.retain(|a| !a.0.eq_ignore_ascii_case("style"));
+            new.attrs.insert(0, ("style".into(), format!("{old};{own}")));
+        }
+        out.get_or_insert_with(|| el.clone()).children[i] = Node::el(new);
+    }
+    out
 }
 
 /// Formas de un SVG, cada una con su color. Un trazo sale como polígonos.
@@ -1268,6 +1299,8 @@ impl Visual {
                     .filter_map(|s| s.parse::<f32>().ok().filter(|n| n.is_finite()))
                     .take(4)
                     .collect::<Vec<_>>();
+                // Sin `viewBox`, un punto del dibujo es un punto de la página.
+                view = [0.; 4];
                 if coords.len() == 4 && coords[2] > 0. && coords[3] > 0. {
                     view.copy_from_slice(&coords);
                 }
@@ -1300,6 +1333,7 @@ impl Visual {
             view,
             polygons,
             media,
+            hint: None,
         }
     }
 }
@@ -1610,14 +1644,27 @@ fn render_fresh<'a>(
                 return;
             }
             if matches!(el.tag.as_str(), "input" | "textarea" | "select" | "button" | "label") { builder.controls.push((builder.visuals.len() as u32, &**el)) }
-            builder.visuals.push(Visual::element(
-                el,
+            // El texto de ayuda: su color de serie, y lo que digan sus reglas.
+            let hint = if matches!(el.tag.as_str(), "input" | "textarea") && el.attr("placeholder").is_some() {
+                let found = rules.beside(path, 3);
+                (!found.is_empty()).then(|| {
+                    let mut s = inherit(&style);
+                    s.color = 0xff757575;
+                    for priority in [false, true] { for r in &found { apply_decls(&mut s, &r.declarations, density, &style, priority) } }
+                    std::sync::Arc::new(s)
+                })
+            } else { None };
+            let dressed = if el.tag == "svg" && rules.inks() { dress(el, path, &style.vars, rules, 0) } else { None };
+            let mut made = Visual::element(
+                dressed.as_ref().unwrap_or(el),
                 path.len() - 1 - builder.boxless,
                 &style,
                 base,
                 builder.current,
                 builder.owner.get(&(&**el as *const Element)).copied(),
-            ).into());
+            );
+            if let (Some(h), Visual::Box { hint, .. }) = (hint, &mut made) { *hint = Some(h) }
+            builder.visuals.push(made.into());
             beside(el, path, builder, &style, rules, base, density, 1);
             builder.center |= el.tag == "center" || el.attr("align") == Some("center");
             match el.tag.as_str() {
@@ -5001,6 +5048,13 @@ mod tests {
         let (p, b) = (of("p"), of("b"));
         assert_eq!(p.layout.bg_image, "data:image/svg+xml,<svg a='b)'></svg>");
         assert_eq!((p.layout.bg_at_pct, p.layout.letter, p.layout.weight, b.layout.weight, b.bold, b.layout.letter), ((Some(0.), Some(50.)), 0.2, 500, 0, true, 0.2));
+    }
+    #[test]
+    fn style_sheets_paint_the_inside_of_a_drawing() {
+        let page = render_with_scripts("<!doctype html><style>a{--t:#010203}.x path{fill:var(--t)}.x path:last-child{fill:none;stroke:red}</style><a class=x><svg viewBox='0 0 9 9'><g><path d='M0 0h9v9z'/><path d='M0 0h9'/></g></svg></a>", "https://e.org/", 1., false);
+        let list = page.visuals.iter().find_map(|v| match &**v { Visual::Box { tag, polygons, .. } if tag == "svg" => Some(polygons.iter().map(|p| p.0).collect::<Vec<_>>()), _ => None }).unwrap();
+        assert_eq!((list[0], list[1]), (0xff010203, 0xffff0000));
+        assert_eq!(resolve_url("https://e.org/a/b.html#/x/y", "./c.css"), "https://e.org/a/c.css");
     }
     #[test]
     fn blanks_do_not_count_as_text() {

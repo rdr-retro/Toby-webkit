@@ -304,7 +304,7 @@ fn paint(page: web::Page) {
                 hex(&value),
                 selected as u8
             ),
-            web::Visual::Box {
+            web::Visual::Box { hint: _,
                 depth,
                 tag,
                 style: s,

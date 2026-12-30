@@ -38,8 +38,13 @@ pub(crate) fn family(list: &str) -> u16 {
 pub(crate) fn family_name(n: &str) -> String { n.trim().trim_matches(['"', '\'']).split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase() }
 pub(crate) fn families(id: u16) -> std::sync::Arc<[String]> { FAMILIES.lock().ok().and_then(|f| f.get((id as usize).wrapping_sub(1)).cloned()).unwrap_or_else(|| Vec::new().into()) }
 
+/// Lo que `calc(50% - 16px)` suma en puntos a cada medida en tanto por ciento.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Offsets { pub width: f32, pub height: f32, pub max: f32, pub min: f32, pub basis: f32, pub inset: [f32; 4], pub margin: [f32; 4], pub pad: [f32; 4] }
+
 #[derive(Clone, Debug)]
 pub(crate) struct Geometry {
+    pub off: Offsets,
     pub width_pct: Option<f32>,
     pub height_pct: Option<f32>,
     pub min_width: f32,
@@ -166,7 +171,7 @@ impl Default for Geometry {
             translate_pct: (0., 0.), weight: 0, letter: 0., rotate: 0., scale: (1., 1.), shadows: Vec::new(), origin: (0.5, 0.5), wrap: false, min_pct: None, bg_image: String::new(),
             text_transform: 0,
             family: 0, mono: false, list_style: 1, list_item: false, contents: false, moves: false,
-            pad_pct: [None; 4], margin_pct: [None; 4], row_gap: 0., reverse: false,
+            off: Offsets::default(), pad_pct: [None; 4], margin_pct: [None; 4], row_gap: 0., reverse: false,
             basis: None, basis_pct: None, align_content: 0, justify_items: 0, justify_self: 0,
             clear: 0, break_word: false, columns: Tracks::default(), rows: Tracks::default(),
             auto_columns: Tracks::default(), auto_rows: Tracks::default(), flow_column: false,
@@ -373,6 +378,15 @@ impl Style {
         length(v, em / d, self.root, relative / d, self.viewport)
             .map(|p| (p * d).clamp(-100000., 100000.))
     }
+    /// Un tanto por ciento, solo o con puntos en un `calc`: cuánto de cada.
+    fn share(&self, v: &str, d: f32) -> Option<(f32, f32)> {
+        if let Some(p) = pct_signed(v) { return Some((p, 0.)) }
+        if !v.contains('%') || !v.contains('(') { return None }
+        let at = |r: f32| self.px(v, self.size, d, r);
+        let (a, b, c) = (at(0.)?, at(1000.)?, at(2000.)?);
+        // Con `min` o `max` no es una recta: se deja a quien lo mide entero.
+        ((c - 2. * b + a).abs() < 0.05 && (b - a).abs() > 0.001).then_some(((b - a) / 10., a))
+    }
     fn background_repeat(&mut self, v: &str) {
         for w in v.split_whitespace() {
             self.layout.bg_repeat = match w {
@@ -463,8 +477,8 @@ impl Style {
             }
             "background-image" => g.bg_image = f.bg_image.clone(),
             "display" => (self.display, self.display_none) = (from.display, from.display_none),
-            "width" => (self.width, g.width_pct) = (from.width, f.width_pct),
-            "height" => (self.height, g.height_pct) = (from.height, f.height_pct),
+            "width" => (self.width, g.width_pct, g.off.width) = (from.width, f.width_pct, f.off.width),
+            "height" => (self.height, g.height_pct, g.off.height) = (from.height, f.height_pct, f.off.height),
             "max-width" => (g.max_width, g.max_pct) = (f.max_width, f.max_pct),
             "max-height" => g.max_height = f.max_height,
             "min-width" => (g.min_width, g.min_pct, g.min_set) = (f.min_width, f.min_pct, f.min_set),
@@ -575,7 +589,8 @@ impl Style {
                 self.layout.break_word = matches!(v, "break-word" | "anywhere" | "break-all")
             }
             "flex-basis" => {
-                let (rel, fixed) = (pct(v), positive(v));
+                let ((rel, off), fixed) = (self.share(v, d).map_or((None, 0.), |s| (Some(s.0), s.1)), positive(v));
+                self.layout.off.basis = off;
                 self.layout.basis = if rel.is_some() { None } else { fixed };
                 self.layout.basis_pct = rel;
             }
@@ -802,9 +817,10 @@ impl Style {
                     _ => 3,
                 });
                 let mut sizes = [0.; 4];
+                let shares: [Option<(f32, f32)>; 4] = std::array::from_fn(|i| self.share(values[i], d));
                 for (i, p) in values.iter().enumerate() {
                     // El porcentaje es del ancho de quien la contiene: lo sabe quien mide.
-                    if margin && *p == "auto" || pct_signed(p).is_some() {
+                    if margin && *p == "auto" || shares[i].is_some() {
                         continue;
                     }
                     let Some(n) = px(p).filter(|n| margin || *n >= 0.) else {
@@ -819,10 +835,10 @@ impl Style {
                     if margin {
                         self.margin[i] = sizes[i];
                         self.layout.auto_margin[i] = values[i] == "auto";
-                        self.layout.margin_pct[i] = pct_signed(values[i]);
+                        (self.layout.margin_pct[i], self.layout.off.margin[i]) = shares[i].map_or((None, 0.), |s| (Some(s.0), s.1));
                     } else {
                         self.padding[i] = sizes[i];
-                        self.layout.pad_pct[i] = pct(values[i]);
+                        (self.layout.pad_pct[i], self.layout.off.pad[i]) = shares[i].map_or((None, 0.), |s| (Some(s.0), s.1));
                     }
                 }
             }
@@ -922,7 +938,8 @@ impl Style {
                 if let Some(values) = quad_v {
                     for &i in sides {
                         let rel = if i % 2 == 0 { self.viewport.1 * d } else { self.viewport.0 * d };
-                        self.layout.inset_pct[i] = pct_signed(values[i]);
+                        let s = self.share(values[i], d);
+                        (self.layout.inset_pct[i], self.layout.off.inset[i]) = (s.map(|s| s.0), s.map_or(0., |s| s.1));
                         // Percentages resolve against the containing
                         // block in the painters; storing them also as
                         // viewport px placed overlays off-box.
@@ -961,12 +978,15 @@ impl Style {
                 let parts: Vec<&str> = words().collect();
                 // Con un número delante, la base es 0 si no se dice otra.
                 let base = parts.iter().rfind(|p| p.parse::<f32>().is_err() || parts.len() == 3 && **p == parts[2]);
+                let mut off = 0.;
                 let (fixed, rel) = match base {
                     Some(b) if matches!(*b, "auto" | "none" | "initial" | "content") => (None, None),
-                    Some(b) => (positive(b).filter(|_| pct(b).is_none()), pct(b)),
+                    Some(b) => { let s = self.share(b, d); off = s.map_or(0., |s| s.1); (positive(b).filter(|_| s.is_none()), s.map(|s| s.0)) }
                     None => (Some(0.), None),
                 };
-                (self.layout.basis, self.layout.basis_pct) = (fixed, rel);
+                let sizes: Vec<String> = parts.iter().map(|p| p.to_string()).collect();
+                let parts: Vec<&str> = sizes.iter().map(String::as_str).collect();
+                (self.layout.basis, self.layout.basis_pct, self.layout.off.basis) = (fixed, rel, off);
                 match parts.as_slice() {
                     ["initial"] => { self.layout.flex_grow = 0.; self.layout.flex_shrink = 1.; }
                     ["none"] => { self.layout.flex_grow = 0.; self.layout.flex_shrink = 0.; }
@@ -1091,7 +1111,7 @@ impl Style {
                 } else {
                     positive(v)
                 };
-                let rel = pct(v);
+                let (rel, off) = self.share(v, d).filter(|s| v.contains('(') || s.0 >= 0.).map_or((None, 0.), |s| (Some(s.0), s.1));
                 if n.is_none()
                     && rel.is_none()
                     && !matches!(v, "auto" | "none" | "fit-content" | "max-content")
@@ -1102,31 +1122,31 @@ impl Style {
                 match k {
                     "width" => {
                         self.width = fixed;
-                        self.layout.width_pct = rel;
+                        (self.layout.width_pct, self.layout.off.width) = (rel, off);
                     }
                     "height" => {
                         self.height = fixed;
-                        self.layout.height_pct = rel;
+                        (self.layout.height_pct, self.layout.off.height) = (rel, off);
                     }
                     "max-width" => {
                         self.layout.max_width = fixed;
-                        self.layout.max_pct = rel;
+                        (self.layout.max_pct, self.layout.off.max) = (rel, off);
                     }
                     "min-width" => {
                         self.layout.min_width = n.unwrap_or(0.);
                         self.layout.min_set = v != "auto";
-                        self.layout.min_pct = rel;
+                        (self.layout.min_pct, self.layout.off.min) = (rel, off);
                     }
                     "max-height" => {
                         self.layout.max_height = if let Some(p) = rel {
-                            Some(self.viewport.1 * d * p / 100.)
+                            Some(self.viewport.1 * d * p / 100. + off)
                         } else {
                             n
                         }
                     }
                     _ => {
                         self.layout.min_height = if let Some(p) = rel {
-                            self.viewport.1 * d * p / 100.
+                            self.viewport.1 * d * p / 100. + off
                         } else {
                             n.unwrap_or(0.)
                         }
