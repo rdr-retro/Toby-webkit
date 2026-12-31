@@ -3147,6 +3147,24 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn acceso_vuelve_al_servicio_desde_el_primer_script() {
+        let service = site(|path, cookies, _| match path {
+            "/vuelta" => ("303 See Other", "Location: /correo\r\nSet-Cookie: correo=si; HttpOnly; Path=/correo; SameSite=Lax\r\n".into(), String::new()),
+            "/correo" if cookies.contains("correo=si") => ("200 OK", String::new(), "<!doctype html><p id=o></p><script>o.textContent='Bandeja desde '+document.referrer</script>".into()),
+            _ => ("403 No", String::new(), "Sin sesión".into()),
+        });
+        let to = service.clone();
+        let accounts = site(move |_, _, _| ("200 OK", String::new(), format!("<!doctype html><script>location.replace('{to}/vuelta')</script>")));
+        let mut p = Person::new();
+        p.go(&format!("{accounts}/fin?paso=2"), &format!("Bandeja desde {accounts}/"));
+        assert_eq!(p.b.current_url, format!("{service}/correo"));
+        assert!(!p.text().contains("paso=2"));
+        p.b.reload(None);
+        p.sees("Bandeja desde");
+    }
+
+    #[test]
+    #[ignore]
     fn acceso_con_ventana_de_otro_sitio() {
         let other = site(|path, _, body| match path.split('?').next().unwrap() {
             "/auth" => ("200 OK", String::new(), format!("<!doctype html><p id=q></p><form method=post action='/ok'><input type=hidden name=para value='{}'><input id=c name=clave type=password><button id=e>Permitir</button></form><script>q.textContent='nombre '+name+(opener?' abierta':' suelta');try{{opener.location.href;q.textContent+=' espia'}}catch(e){{q.textContent+=' '+e.name}}</script>", path.split("para=").nth(1).unwrap_or(""))),

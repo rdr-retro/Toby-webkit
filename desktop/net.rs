@@ -703,6 +703,13 @@ pub fn referer(from: &str, to: &str) -> Option<String> {
 /// Página abierta, su dirección y, si tiene scripts, lo que la mantiene viva.
 pub type Loaded = (web::Page, String, Option<web::OpenPage>);
 
+/// Al terminar un acceso, la primera instrucción de la página puede devolver
+/// la pestaña a otro origen. Las capturas estáticas no salen del origen.
+fn follow_script(from: &str, to: &str, live: bool) -> bool {
+    if to.starts_with("data:") { return true }
+    valid(from) && can_redirect(from, to) && (live || origin_of(from) == origin_of(to))
+}
+
 pub fn load_from(
     ask: &Ask,
     jar: &Path,
@@ -721,17 +728,17 @@ pub fn load_with(
 ) -> Result<Loaded, String> {
     use_jar(jar);
     NARROW.store(viewport.0 <= 600.0, std::sync::atomic::Ordering::Relaxed);
-    let render = |html: &str, url: &str| match live {
-        true => web::open_live(html.to_owned(), url.to_owned(), viewport, web::live::Seat { from: ask.from.clone(), ..ask.seat.clone() }).ok_or("la página no se ha podido abrir".to_owned()),
+    let render = |html: &str, url: &str, from: &str| match live {
+        true => web::open_live(html.to_owned(), url.to_owned(), viewport, web::live::Seat { from: from.to_owned(), ..ask.seat.clone() }).ok_or("la página no se ha podido abrir".to_owned()),
         false => Ok((web::render_viewport(html, url, 1.0, true, viewport), None)),
     };
     let url = &ask.url;
-    if url == "about:blank" { let (page, open) = render("<!doctype html><title></title><body></body>", url)?; return Ok((page, url.to_owned(), open)) }
+    if url == "about:blank" { let (page, open) = render("<!doctype html><title></title><body></body>", url, &ask.from)?; return Ok((page, url.to_owned(), open)) }
     if let Some(html) = crate::chrome::local_about_html(url) {
         let final_url = url.to_owned();
         let early = web::render_viewport(&html, &final_url, 1.0, false, viewport);
         early_stage(&early, &final_url);
-        let (page, open) = render(&html, &final_url)?;
+        let (page, open) = render(&html, &final_url, &ask.from)?;
         return Ok((page, final_url, open));
     }
     let mut current = url.to_owned();
@@ -748,7 +755,7 @@ pub fn load_with(
         // Standard <meta http-equiv="refresh"> redirect (e.g. Google -> ?gbv=1).
         if let Some(target) = meta_refresh_url(&html) {
             let resolved = web::resolve_url(&final_url, &target);
-            if valid(&resolved) && resolved != final_url {
+            if can_redirect(&final_url, &resolved) && resolved != final_url {
                 from = final_url;
                 current = resolved;
                 continue;
@@ -756,7 +763,7 @@ pub fn load_with(
         }
         let early = web::render_viewport(&without_noscript(&html), &final_url, 1.0, false, viewport);
         early_stage(&early, &final_url);
-        let (page, open) = render(&html, &final_url)?;
+        let (page, open) = render(&html, &final_url, &from)?;
         if std::env::var_os("TOBY_REGISTRO").is_some() {
             eprintln!("{final_url}: {} de {} scripts, navega a {:?}, {} cookies", page.scripts.0, page.scripts.1, page.effects.navigation, page.effects.cookies.len());
             for line in page.script_log.iter().take(40) { eprintln!("  {}", line.chars().take(300).collect::<String>()); }
@@ -775,9 +782,7 @@ pub fn load_with(
             } else {
                 web::resolve_url(&final_url, dest)
             };
-            let same_origin = resolved.starts_with("data:")
-                || (valid(&resolved) && origin_of(&resolved) == origin_of(&final_url));
-            if same_origin {
+            if follow_script(&final_url, &resolved, live) {
                 from = final_url;
                 current = resolved;
                 continue;
@@ -803,10 +808,10 @@ pub fn load_with(
 pub fn transfer(
     url: &str,
     jar: Option<&Path>,
-    body: Option<&(String, Vec<u8>)>,
+    mut body: Option<&(String, Vec<u8>)>,
     image: bool,
     save: bool,
-    referer: Option<String>,
+    mut source: Option<String>,
     from: &str,
 ) -> Result<(Vec<u8>, String, String, String), String> {
     if !image && url.starts_with("data:") {
@@ -817,25 +822,32 @@ pub fn transfer(
     }
     // Una imagen o una fuente sin cookies puede estar ya aquí.
     if image && jar.is_none() && body.is_none() {
-        let k = cache::get(url, || carry(url, None, None, true, false, referer, "").map(|(raw, status, target, mime, rule)| cache::kept(status.parse().unwrap_or(0), mime, target, raw, &rule)))?;
+        let k = cache::get(url, || carry(url, None, None, true, false, source.as_deref(), "").map(|r| cache::kept(r.status.parse().unwrap_or(0), r.mime, r.url, r.raw, &r.rule)))?;
         return Ok((k.body.to_vec(), k.status.to_string(), k.url, k.mime));
     }
-    let Some(sent) = body else { return carry(url, jar, None, image, save, referer, from).map(|(a, b, c, d, _)| (a, b, c, d)) };
-    // Tras enviar un formulario se sigue a mano: lo siguiente suele ser una
-    // petición normal, sin el contenido ni sus cabeceras.
+    // En cada salto se vuelve a limitar Referer. Una vez recortado al origen,
+    // no se recuperan el camino ni los parámetros, ni siquiera al volver.
     let mut at = url.to_owned();
-    for _ in 0..8 {
-        let (raw, status, next, mime, _) = carry(&at, jar, Some(sent), image, save, referer.clone(), from)?;
-        if next.is_empty() || !status.starts_with('3') { return Ok((raw, status, at, mime)) }
-        if !valid(&next) || at.starts_with("https:") && !next.starts_with("https:") { return Err("Redirección no válida".into()) }
-        if !matches!(status.as_str(), "307" | "308") { return carry(&next, jar, None, image, save, referer, from).map(|(a, b, c, d, _)| (a, b, c, d)) }
-        at = next;
+    for _ in 0..=8 {
+        let r = carry(&at, jar, body, image, save, source.as_deref(), from)?;
+        if image && body.is_none() || r.next.is_empty() || !matches!(r.status.as_str(), "301" | "302" | "303" | "307" | "308") {
+            return Ok((r.raw, r.status, r.url, r.mime));
+        }
+        if !can_redirect(&r.url, &r.next) { return Err("Redirección no válida".into()) }
+        if !matches!(r.status.as_str(), "307" | "308") { body = None }
+        source = source.as_deref().and_then(|u| referer(u, &r.next));
+        at = r.next;
     }
     Err("Demasiadas redirecciones".into())
 }
 
-type Carried = (Vec<u8>, String, String, String, String);
-fn carry(url: &str, jar: Option<&Path>, body: Option<&(String, Vec<u8>)>, image: bool, save: bool, referer: Option<String>, from: &str) -> Result<Carried, String> {
+fn can_redirect(current: &str, next: &str) -> bool {
+    let https = |u: &str| u.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("https:"));
+    valid(next) && (!https(current) || https(next))
+}
+
+struct Carried { raw: Vec<u8>, status: String, url: String, mime: String, rule: String, next: String }
+fn carry(url: &str, jar: Option<&Path>, body: Option<&(String, Vec<u8>)>, image: bool, save: bool, referer: Option<&str>, from: &str) -> Result<Carried, String> {
     let asker = Asker { from, top: true, post: body.is_some() };
     let n = unique();
     let (mine, heads) = (private_dir().join(format!("{n}-ida")), private_dir().join(format!("{n}-vuelta")));
@@ -849,11 +861,11 @@ fn carry(url: &str, jar: Option<&Path>, body: Option<&(String, Vec<u8>)>, image:
     out
 }
 /// `jar`: las cookies que van, dónde ponerlas y dónde dejar las cabeceras.
-fn carry_with(url: &str, jar: Option<(&str, &Path, &Path)>, body: Option<&(String, Vec<u8>)>, image: bool, save: bool, referer: Option<String>) -> Result<Carried, String> {
+fn carry_with(url: &str, jar: Option<(&str, &Path, &Path)>, body: Option<&(String, Vec<u8>)>, image: bool, save: bool, referer: Option<&str>) -> Result<Carried, String> {
     let mut cmd = Command::new("curl");
     cmd.args([
         "-q",
-        if body.is_some() { "-gsS" } else { "-gsSL" },
+        if image && body.is_none() { "-gsSL" } else { "-gsS" },
         "--proto",
         "=https,http",
         "--max-redirs",
@@ -887,16 +899,16 @@ fn carry_with(url: &str, jar: Option<(&str, &Path, &Path)>, body: Option<&(Strin
             cmd.arg("-c").arg(mine);
         }
     }
-    // Con un envío se da a dónde manda ir; sin él, dónde se ha acabado.
-    cmd.args(["-w", if body.is_some() { "\n%{http_code}\n%{redirect_url}\n%{content_type}\n%header{cache-control}" } else { "\n%{http_code}\n%{url_effective}\n%{content_type}\n%header{cache-control}" }]);
+    // La URL efectiva incluye los cambios de HSTS. La siguiente aún no se ha pedido.
+    cmd.args(["-w", "\n%{http_code}\n%{url_effective}\n%{redirect_url}\n%{content_type}\n%header{cache-control}"]);
     if let Some((kind, _)) = body {
         cmd.args(["-H", &format!("Content-Type: {kind}"), "--data-binary", "@-"]);
         // Quien recibe un formulario puede comprobar de qué sitio sale.
-        let from = referer.as_deref().and_then(crate::web::ecma::net::origin);
+        let from = referer.and_then(crate::web::ecma::net::origin);
         cmd.args(["-H", &format!("Origin: {}", from.as_deref().unwrap_or("null"))]);
     }
     if !image { cmd.args(["-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"]); }
-    if !image { for h in [format!("Sec-Fetch-Site: {}", relation(referer.as_deref(), url)), "Sec-Fetch-Mode: navigate".into(), "Sec-Fetch-Dest: document".into()] { cmd.arg("-H").arg(h); } }
+    if !image { for h in [format!("Sec-Fetch-Site: {}", relation(referer, url)), "Sec-Fetch-Mode: navigate".into(), "Sec-Fetch-Dest: document".into()] { cmd.arg("-H").arg(h); } }
     if let Some(r) = referer {
         cmd.arg("-e").arg(r);
     }
@@ -917,11 +929,12 @@ fn carry_with(url: &str, jar: Option<(&str, &Path, &Path)>, body: Option<&(Strin
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).chars().take(200).collect());
     }
-    let mut parts = out.stdout.rsplitn(5, |b| *b == b'\n');
+    let mut parts = out.stdout.rsplitn(6, |b| *b == b'\n');
     let rule = String::from_utf8_lossy(parts.next().unwrap_or_default()).trim().to_owned();
     let mime = String::from_utf8_lossy(parts.next().unwrap_or_default())
         .trim_end_matches('\r')
         .to_owned();
+    let next = String::from_utf8_lossy(parts.next().unwrap_or_default()).trim_end_matches('\r').to_owned();
     let target = String::from_utf8_lossy(parts.next().unwrap_or_default())
         .trim_end_matches('\r')
         .to_owned();
@@ -929,10 +942,10 @@ fn carry_with(url: &str, jar: Option<(&str, &Path, &Path)>, body: Option<&(Strin
         .trim()
         .to_owned();
     let raw = parts.next().unwrap_or_default().to_vec();
-    if body.is_none() && !valid(&target) {
+    if !valid(&target) {
         return Err("Destino no valido".into());
     }
-    Ok((raw, status, target, mime, rule))
+    Ok(Carried { raw, status, url: target, mime, rule, next })
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -1648,6 +1661,74 @@ mod tests {
         assert_eq!(referer("https://a.org/x?y", "https://b.org/").as_deref(), Some("https://a.org/"));
         assert_eq!(referer("https://a.org/x", "http://a.org/"), None);
         assert_eq!(referer("about:inicio", "https://a.org/"), None);
+    }
+
+    #[test]
+    fn a_script_can_return_the_tab_to_a_secure_service() {
+        let at = "https://cuentas.example/entrar";
+        assert!(follow_script(at, "https://correo.example/", true));
+        assert!(!follow_script(at, "https://correo.example/", false));
+        assert!(follow_script(at, "https://cuentas.example/otro", false));
+        for bad in ["http://correo.example/", "file:///tmp/x", "about:cerrar-sesiones", "https://a@b.example/"] {
+            assert!(!follow_script(at, bad, true), "{bad}");
+        }
+    }
+
+    #[test]
+    fn document_redirects_never_downgrade_https() {
+        assert!(can_redirect("http://a.example/", "https://b.example/"));
+        assert!(can_redirect("https://a.example/", "HTTPS://b.example/"));
+        for u in ["http://a.example/", "HTTP://b.example/", "file:///x", "https://user@b.example/"] {
+            assert!(!can_redirect("HTTPS://a.example/", u), "{u}");
+        }
+    }
+
+    #[test]
+    fn document_redirects_trim_the_referer_on_the_first_change_of_origin() {
+        use std::io::{BufRead, BufReader, Read};
+        use std::net::TcpListener;
+        fn reply(server: &TcpListener, status: u16, to: &str) -> (String, String) {
+            let mut r = BufReader::new(server.accept().unwrap().0);
+            let (mut head, mut line, mut size) = (String::new(), String::new(), 0);
+            while r.read_line(&mut line).unwrap() > 2 {
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") { size = n.trim().parse().unwrap() }
+                head += &line;
+                line.clear();
+            }
+            let mut body = vec![0; size];
+            r.read_exact(&mut body).unwrap();
+            let location = if to.is_empty() { String::new() } else { format!("Location: {to}\r\n") };
+            write!(r.get_mut(), "HTTP/1.1 {status} X\r\n{location}Content-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+            (head, String::from_utf8(body).unwrap())
+        }
+        for (post, status) in [(false, 301), (false, 302), (true, 302), (true, 303), (true, 307), (true, 308)] {
+            let a = TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = TcpListener::bind("127.0.0.1:0").unwrap();
+            let home = format!("http://{}", a.local_addr().unwrap());
+            let other = format!("http://{}", b.local_addr().unwrap());
+            let end = format!("{home}/fin");
+            let back = end.clone();
+            let seen = std::thread::spawn(move || {
+                reply(&a, 307, "/paso");
+                let same = reply(&a, status, &format!("{other}/fuera"));
+                let away = reply(&b, 303, &back);
+                let last = reply(&a, 200, "");
+                (same, away, last)
+            });
+            let from = format!("{home}/form?x=1#y");
+            let start = format!("{home}/inicio");
+            let body = post.then(|| ("application/x-www-form-urlencoded".into(), b"a=1".to_vec()));
+            let (raw, code, url, _) = transfer(&start, None, body.as_ref(), false, false, referer(&from, &start), &from).unwrap();
+            assert_eq!((code.as_str(), url, raw.as_slice()), ("200", end, b"ok".as_slice()));
+            let (same, away, last) = seen.join().unwrap();
+            assert!(same.0.contains(&format!("Referer: {home}/form?x=1\r\n")));
+            assert_eq!(same.1, if post { "a=1" } else { "" });
+            for h in [&away.0, &last.0] { assert!(h.contains(&format!("Referer: {home}/\r\n")) && !h.contains("/form"), "{h}") }
+            let keep = post && matches!(status, 307 | 308);
+            assert!(away.0.starts_with(if keep { "POST /fuera " } else { "GET /fuera " }));
+            assert_eq!(away.1, if keep { "a=1" } else { "" });
+            assert!(last.0.starts_with("GET /fin ") && last.1.is_empty());
+        }
     }
 
     #[test]
