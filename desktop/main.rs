@@ -2015,7 +2015,7 @@ mod tests {
         b.req_tx = tx;
         b.navigate("https://e.org/dir/", true, None);
         let _ = rx.try_recv();
-        let (page, open) = web::open_live(html.to_owned(), "https://e.org/dir/".to_owned(), (1000.0, 620.0), Default::default()).unwrap();
+        let (page, open) = web::open_live(html.to_owned(), "https://e.org/dir/".to_owned(), (1000.0, 620.0), b.tabs[0].seat.clone()).unwrap();
         b.open = open;
         assert!(b.open.is_some());
         b.apply_page(&page, "https://e.org/dir/");
@@ -2043,6 +2043,26 @@ mod tests {
     }
     fn says(b: &Browser, text: &str) -> bool {
         b.view.as_ref().unwrap().tree.elems.iter().any(|e| e.children.iter().any(|c| matches!(c, layout::Child::Text(t) if t.contains(text))))
+    }
+
+    #[test]
+    fn a_login_popup_uses_one_real_gesture() {
+        let (mut b, rx) = alive(r#"<!doctype html><button id=p>Acceder</button><p id=o></p>
+            <script>
+            const a = navigator.userActivation;
+            function estado(){ return [a.hasBeenActive, a.isActive].join('/'); }
+            p.onclick = () => { o.textContent += ' clic ' + estado(); };
+            p.click();
+            p.onmousedown = () => { o.textContent = estado(); open('about:blank'); };
+            p.onclick = () => { o.textContent += ' ' + estado() + ' ' + (open('about:blank') === null); };
+            </script>"#);
+        assert!(says(&b, "clic false/false"), "el clic de un script no da permiso");
+        press(&mut b, "p");
+        until(&mut b, "abrir una ventana", |b| b.tabs.len() >= 2);
+        assert_eq!(rx.try_recv().unwrap().1.url, "about:blank");
+        b.close_tab_from_bar(1, None);
+        until(&mut b, "consumir el permiso", |b| says(b, "true/true true/false true"));
+        assert_eq!(b.tabs.len(), 1);
     }
 
     #[test]

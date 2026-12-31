@@ -133,6 +133,10 @@ struct World {
     cookies: String, size: (f32, f32), quirks: bool,
     /// Su marco ya muestra otra cosa.
     dead: bool,
+    /// Una interacción puede abrir una ventana durante unos segundos. Una vez
+    /// consumida, el documento sigue sabiendo que hubo interacción.
+    activated: bool,
+    touched: Option<Instant>,
     /// Es un `Worker`: quién lo ha creado.
     owner: Option<u16>,
     /// Dónde está cada cosa, desde el principio del documento, y para qué
@@ -178,8 +182,6 @@ pub struct Page {
     ports: HashMap<u64, (u16, u16)>,
     /// Se está atendiendo a algo que ha hecho la persona.
     gesture: bool,
-    /// La última vez que la persona hizo algo: solo por eso se abre una ventana.
-    touched: Option<Instant>,
     seat: Seat,
     updates: Option<Sender<Update>>,
     shared: HashMap<String, Val>,
@@ -274,13 +276,16 @@ fn host(vm: &mut Vm, h: Id) {
     on!("referrer", 0, |vm, _| { let r = if vm.realm == 0 { let u = world(vm).url.clone(); let from = page(vm).seat.from.clone(); crate::android::referer(&from, &u).unwrap_or_default() } else { String::new() }; Ok(js(&r)) });
     // Quién abrió esta ventana y cómo se llama.
     on!("seat", 0, |vm, _| { let s = if vm.realm == 0 { page(vm).seat.clone() } else { Seat::default() }; let a = s.opener.as_ref().map_or(Num(0.0), |o| Num(o.0.number())); let u = js(s.opener.as_ref().map_or("", |o| &o.1)); Ok(vm.array(vec![a, u, js(&s.name)])) });
+    on!("activated", 0, |vm, _| Ok(Bool(world(vm).activated)));
+    on!("active", 0, |vm, _| Ok(Bool(active(world(vm)))));
     on!("popup", 3, |vm, c| {
         let (url, name) = (vm.text(&c.a(vm, 0))?, vm.text(&c.a(vm, 1))?);
         let linked = c.a(vm, 2).truth();
         let from = Spot { window: page(vm).seat.window, realm: vm.realm };
         // Una ventana por cada cosa que hace la persona, y ninguna sin eso.
-        let fine = page(vm).live && from.window != 0 && page(vm).touched.take().is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        let fine = page(vm).live && from.window != 0 && active(world(vm));
         if !fine { note(vm, format!("ventana sin abrir: nadie ha pulsado nada ({})", url.chars().take(100).collect::<String>())); return Ok(Num(0.0)) }
+        for w in &mut page(vm).worlds { w.touched = None }
         let to = new_window();
         let base = world(vm).url.clone();
         page(vm).wishes.push(Wish::Window(Word::Open { to, url, name, from: linked.then_some(from), base }));
@@ -1388,6 +1393,28 @@ pub fn run(root: &mut Tree, title: &mut String, log: &mut Vec<String>, base: &st
 }
 fn title_of(vm: &mut Vm, doc: N) -> Option<String> { let d = dom(vm); let mut at = Some(doc); while let Some(i) = at { if &*d.n(i).name == "title" && !d.n(i).svg { return Some(d.content(i).text().split_whitespace().collect::<Vec<_>>().join(" ")) } at = d.after(i, doc) } None }
 
+fn active(w: &World) -> bool { w.touched.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) }
+
+/// El gesto cuenta en la ventana, sus antecesoras y los marcos que contiene
+/// de su mismo origen. Un marco ajeno no hereda el permiso de abrir ventanas.
+fn activate(vm: &mut Vm, r: u16) {
+    let now = Instant::now();
+    let mark = |w: &mut World| { w.activated = true; w.touched = Some(now) };
+    let mut at = r;
+    loop {
+        mark(&mut page(vm).worlds[at as usize]);
+        if at == 0 { break }
+        at = window_parent(vm, at);
+    }
+    for i in 1..page(vm).worlds.len() {
+        let worlds = &page(vm).worlds;
+        if worlds[i].dead || worlds[i].owner.is_some() || worlds[i].origin != worlds[r as usize].origin { continue }
+        let mut at = i as u16;
+        while at != 0 && at != r { at = window_parent(vm, at) }
+        if at == r { mark(&mut page(vm).worlds[i]) }
+    }
+}
+
 /// Cada suceso va al mundo del elemento donde ocurre, con sus coordenadas.
 fn act(vm: &mut Vm, mut a: Act) -> Res<bool> {
     let on = match &a { Act::Click { target, .. } | Act::Down { target, .. } | Act::Up { target, .. } | Act::Enter { target, .. } | Act::Type { target, .. } | Act::Choose { target, .. } | Act::Hover { target, .. } | Act::Focus(target) | Act::Key { target: Some(target), .. } => dom::from_handle(target), Act::Blur | Act::Key { target: None, .. } => data(vm).focus, _ => None };
@@ -1420,7 +1447,9 @@ fn act(vm: &mut Vm, mut a: Act) -> Res<bool> {
         _ => {}
     }
     page(vm).gesture = matches!(a, Act::Click { .. } | Act::Down { .. } | Act::Enter { .. } | Act::Type { .. } | Act::Choose { .. } | Act::Key { .. });
-    if page(vm).gesture { page(vm).touched = Some(Instant::now()) }
+    // El clic al soltar no vuelve a conceder lo consumido en mousedown.
+    if page(vm).gesture && !matches!(&a, Act::Click { held: true, .. } | Act::Choose { .. })
+        && !matches!(&a, Act::Key { key, .. } if key == "Escape") { activate(vm, r) }
     if matches!(a, Act::Click { .. } | Act::Down { .. } | Act::Hover { .. }) { cross(vm, r) }
     match &a { Act::Hover { .. } => page(vm).over = on, Act::Down { .. } => (page(vm).over, page(vm).press) = (on, on), Act::Up { .. } | Act::Click { .. } => page(vm).press = None, _ => {} }
     let out = with(vm, r, |vm| act_in(vm, r, a));
