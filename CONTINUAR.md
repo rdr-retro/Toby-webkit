@@ -51,7 +51,7 @@ Pendiente: un módulo no ve las funciones de otro que lo pide a él hasta que es
 
 ### `eval`
 
-Lo que declara un `eval` con `var` o `function` se queda en la función que lo llama (`Kind::Grows` y `home` en `compile.rs`): un objeto que se mira como el de un `with`. Solo lo llevan las funciones que lo usan. Falta: cuerpo y parámetros con ámbitos separados. Ladybird contó en enero de 2025 que Google les daba «este navegador no es seguro» porque su script no acababa, por un fallo con `eval`. En Toby ese script sí acababa: que esto lo arregle está por comprobar.
+Lo que declara un `eval` con `var` o `function` se queda en la función que lo llama (`Kind::Grows` y `home` en `compile.rs`): un objeto que se mira como el de un `with`. Solo lo llevan las funciones que lo usan. Falta: cuerpo y parámetros con ámbitos separados. Ladybird contó en enero de 2025 que Google les daba «este navegador no es seguro» porque su script no acababa, por un fallo con `eval`. En Toby ese script ya acababa, y con `eval` arreglado Google sigue respondiendo que el navegador puede no ser seguro (31 de diciembre de 2026, con el nombre compatible): 23 de 23 scripts, ningún fallo y todas las peticiones con 200. Lo decide su servidor. Queda probar a mano con «Presentarse solo como TobyNav».
 
 ### Pruebas oficiales
 

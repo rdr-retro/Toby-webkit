@@ -268,6 +268,7 @@ fn host(vm: &mut Vm, h: Id) {
     on!("url", 1, |vm, c| { let n = need(vm, c, 0)?; let u = page(vm).worlds.iter().find(|w| w.doc == n).map(|w| w.url.clone()); Ok(js(&u.unwrap_or("about:blank".into()))) });
     on!("setUrl", 2, |vm, c| { let u = vm.text(&c.a(vm, 0))?; world(vm).url = u.clone(); if vm.realm == 0 && c.n > 1 { let how = c.a(vm, 1); let step = match &how { Num(n) => Step::Go(*n as i32), v => if vm.text(v)? == "nueva" { Step::New } else { Step::Same } }; page(vm).wishes.push(Wish::Moved(u, step)) } Ok(Undef) });
     on!("origin", 0, |vm, _| { let w = world(vm); Ok(js(if w.opaque { "null" } else { &w.origin })) });
+    on!("secure", 0, |vm, _| { let r = vm.realm; Ok(Bool(secure(vm, r))) });
     on!("phase", 0, |vm, _| Ok(js(world(vm).phase)));
     on!("quirks", 0, |vm, _| Ok(Bool(world(vm).quirks)));
     on!("referrer", 0, |vm, _| { let r = if vm.realm == 0 { let u = world(vm).url.clone(); let from = page(vm).seat.from.clone(); crate::android::referer(&from, &u).unwrap_or_default() } else { String::new() }; Ok(js(&r)) });
@@ -621,6 +622,22 @@ fn lay_out(vm: &mut Vm, r: u16) {
 fn box_of(vm: &mut Vm, n: N) -> Option<[f32; 4]> { let d = dom(vm).n(n); let doc = if d.kind == DOCUMENT { n } else { d.doc }; let r = doc_realm(vm, doc); lay_out(vm, r); page(vm).worlds[r as usize].rects.get(&n).copied() }
 /// ¿Es del mismo sitio que el mundo actual?
 fn same(vm: &mut Vm, other: u16) -> bool { let me = vm.realm; let w = &page(vm).worlds; let (a, b) = (&w[me as usize], &w[other as usize]); me == other || a.origin == b.origin }
+/// Si la página y todas las que la contienen han llegado sin que nadie las haya
+/// podido cambiar por el camino: cifradas, o de este mismo equipo.
+fn secure(vm: &mut Vm, mut r: u16) -> bool {
+    loop {
+        let w = &page(vm).worlds[r as usize];
+        if !trusted(&w.url) { return false }
+        match (w.owner, w.host) { (Some(o), _) => r = o, (None, Some(_)) => r = window_parent(vm, r), _ => return true }
+    }
+}
+fn trusted(url: &str) -> bool {
+    let Some(u) = Url::parse(url, None) else { return false };
+    let host = u.host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(&*u.host, |(h, _)| h);
+    let here = host == "localhost" || host.ends_with(".localhost") || host == "[::1]" || host.starts_with("127.") && host.parse::<std::net::Ipv4Addr>().is_ok();
+    // Lo que nace dentro de la página (`about:`, `blob:`) vale lo que quien lo crea.
+    matches!(&*u.scheme.to_ascii_lowercase(), "https:" | "https" | "wss:" | "wss" | "file:" | "file" | "about:" | "about" | "blob:" | "blob" | "data:" | "data") || here
+}
 fn window_id(vm: &mut Vm, r: u16) -> N { page(vm).worlds[r as usize].host.unwrap_or(TOP) }
 fn window_realm(vm: &mut Vm, n: N) -> Option<u16> { if n == TOP { Some(0) } else { page(vm).frames.get(&n).copied() } }
 fn doc_realm(vm: &mut Vm, doc: N) -> u16 { page(vm).worlds.iter().position(|w| w.doc == doc).unwrap_or(0) as u16 }
@@ -1818,6 +1835,14 @@ mod tests {
         let page = crate::web::render_with_scripts(&format!("<!doctype html><title>x</title><body><div id=zona></div><script>{code}\ndocument.title=total+'/'+malas</script>"), "https://e.org/dir/p?q=1#h", 1., true);
         let bad: Vec<&String> = page.script_log.iter().filter(|l| !l.ends_with("completed") && !l.contains("todo bien")).collect();
         assert!(bad.is_empty() && page.title.ends_with("/0") && page.script_log.iter().any(|l| l.contains("todo bien")), "{} {bad:#?}", page.title);
+    }
+    #[test]
+    fn only_what_cannot_be_changed_on_the_way_is_secure() {
+        for (u, yes) in [("https://a.org/x", true), ("http://a.org/", false), ("http://localhost:8000/", true), ("http://127.0.0.1:81/", true), ("http://[::1]:3/", true), ("http://127.a.org/", false), ("http://localhost.a.org/", false), ("about:blank", true), ("ftp://a.org/", false)] { assert_eq!(trusted(u), yes, "{u}") }
+        for (u, want) in [("https://e.org/", "true"), ("http://e.org/", "false")] {
+            let p = crate::web::render_with_scripts("<!doctype html><title>x</title><body><script>document.title=isSecureContext+''</script>", u, 1., true);
+            assert_eq!(p.title, want, "{u}");
+        }
     }
     #[test]
     fn the_diary_keeps_secrets() {
