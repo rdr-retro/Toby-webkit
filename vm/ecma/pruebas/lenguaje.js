@@ -114,6 +114,17 @@ t('eval que choca', "let x=1;try{eval('var x=2')}catch(e){return e.name+x}", 'Sy
 t('eval en los parámetros', "function f(a=eval('var z=1'),b=z){return b}var r;try{(function(a=eval('var arguments')){})()}catch(e){r=e.name}return f()+r", '1SyntaxError');
 t('eval sin this', "eval('var h=function(){return this}');return h()===globalThis", 'true');
 t('new.target en eval', "try{eval('new.target')}catch(e){return e.name}", 'undefined');
+t('arguments y parámetros', "function f(a,b){arguments[0]=5;b=7;a++;return [a,arguments[0],arguments[1],arguments.length].join()}return f(1,2)+'|'+f(1)", '6,6,7,2|6,6,,1');
+t('arguments estricto', "function f(a){'use strict';arguments[0]=5;a++;return a+','+arguments[0]}return f(1)", '2,5');
+t('arguments separado', "function f(a){delete arguments[0];arguments[0]=5;return a}return f(1)", 1);
+t('eval con lista', "var x='fuera';function f(){var x='dentro';return eval(...['x'])}return f()", 'dentro');
+t('lo que vale un eval', "return [eval('1;if(0){}'),eval('2;var a'),eval('3;for(var i=0;0;);'),eval('do{4}while(0)')].join()", ',2,,4');
+t('super dos veces', "class A{}class B extends A{constructor(){super();this.f=()=>super()}}try{new B().f()}catch(e){return e.name}", 'ReferenceError');
+t('parámetro antes de tiempo', "try{(function(a=b,b=1){})()}catch(e){return e.name}", 'ReferenceError');
+t('Map cierra lo que recorre', "var n=0,it={[Symbol.iterator]:()=>({next:()=>({value:1,done:false}),return(){n++;return {}}})};try{new Map(it)}catch(e){return e.name+n}", 'TypeError1');
+t('nombre entre paréntesis', "var f=(function(){}),g=(0,function(){});return f.name+'|'+g.name", 'f|');
+t('base64 y hex', "var u=new Uint8Array([251,255,1]);return [u.toBase64(),u.toBase64({alphabet:'base64url'}),u.toHex(),Uint8Array.fromBase64('-_8B',{alphabet:'base64url'}),Uint8Array.fromHex('00ff')].join()", '+/8B,-_8B,fbff01,251,255,1,0,255');
+t('novedades', "return [Error.isError(new TypeError),Error.isError({}),Math.f16round(1.0005),[].map.length,Function.prototype.length].join()", 'true,false,1.0009765625,1,0');
 t('eval let', "let a=1;return eval('let a=2;a')+a+eval('(()=>a)()')", 4);
 t('with', "var o={a:1,f(){return this.a}};var r;with(o){a=5;r=f()+a;var fn=()=>a}return r+o.a+fn()", 20);
 t('this', "return (function(){return typeof this})()+(function(){'use strict';return typeof this})()+(function(){return typeof this}).call(5)+(function(){'use strict';return typeof this}).call(5)", 'objectundefinedobjectnumber');

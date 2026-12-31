@@ -344,6 +344,7 @@ impl<'a> Parser<'a> {
         match e {
             Expr::Fn(f) if f.name == k::empty => if let Some(f) = Rc::get_mut(f) { f.name = n },
             Expr::Class(c) if c.name.is_none() => c.name = Some(n),
+            Expr::Paren(e) => self.named(e, n),
             _ => {}
         }
     }

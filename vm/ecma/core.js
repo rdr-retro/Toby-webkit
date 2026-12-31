@@ -44,7 +44,7 @@
   Object.defineProperty(Array.prototype, Symbol.unscopables, { configurable: true, value: Object.assign(Object.create(null), { at: true, copyWithin: true, entries: true, fill: true, find: true, findIndex: true, findLast: true, findLastIndex: true, flat: true, flatMap: true, includes: true, keys: true, toReversed: true, toSorted: true, toSpliced: true, values: true }) });
   var each = Array.prototype.forEach;
   add = function(to, from){ each.call(Reflect.ownKeys(from), function(k){ var d = Object.getOwnPropertyDescriptor(from, k); d.enumerable = false; Object.defineProperty(to, k, d); }); };
-  function self(c){ Object.defineProperty(c, Symbol.species, { configurable: true, get: function(){ return this; } }); }
+  function self(c){ var g = { get [Symbol.species](){ return this; } }; Object.defineProperty(c, Symbol.species, { configurable: true, get: Object.defineProperty(Object.getOwnPropertyDescriptor(g, Symbol.species).get, 'name', { configurable: true, value: 'get [Symbol.species]' }) }); }
   each.call([Array, Map, Set, Promise, RegExp, ArrayBuffer, H.TypedArray.constructor], self);
 
   add(Array, {
@@ -149,7 +149,8 @@
     return (function*(){ for (;;) { var m = r.exec(s); if (m === null) return; yield m; if (!all) return; if (m[0] === '') r.lastIndex += u && s.codePointAt(r.lastIndex) > 0xffff ? 2 : 1; } })();
   } }[Symbol.matchAll] });
   each.call([['anchor', 'a', 'name'], ['big', 'big'], ['bold', 'b'], ['fixed', 'tt'], ['fontcolor', 'font', 'color'], ['fontsize', 'font', 'size'], ['italics', 'i'], ['link', 'a', 'href'], ['small', 'small'], ['strike', 'strike'], ['sub', 'sub'], ['sup', 'sup']], function(x){
-    var o = {}; o[x[0]] = function(v){ return '<' + x[1] + (x[2] ? ' ' + x[2] + '="' + String(v).replace(/"/g, '&quot;') + '"' : '') + '>' + this + '</' + x[1] + '>'; }; add(String.prototype, o); });
+    var o = {}; o[x[0]] = function(v){ return '<' + x[1] + (x[2] ? ' ' + x[2] + '="' + String(v).replace(/"/g, '&quot;') + '"' : '') + '>' + this + '</' + x[1] + '>'; }; Object.defineProperty(o[x[0]], 'name', { configurable: true, value: x[0] }); if (!x[2]) Object.defineProperty(o[x[0]], 'length', { configurable: true, value: 0 }); add(String.prototype, o); });
+  add(String.prototype, { trimLeft: String.prototype.trimStart, trimRight: String.prototype.trimEnd });
   add(RegExp, { escape(s){ return String(s).replace(/[\\^$.*+?()[\]{}|\/]/g, '\\$&').replace(/^[0-9a-zA-Z]/, function(c){ return '\\x' + c.charCodeAt(0).toString(16); }); } });
 
   function FinalizationRegistry(){ if (!new.target) throw new TypeError("Constructor FinalizationRegistry requires 'new'"); }
@@ -226,4 +227,65 @@
   Object.defineProperty(globalThis, 'Intl', { configurable: true, writable: true, value: Intl });
   add(Number.prototype, { toLocaleString(l, o){ return number(Number(this), pick(l), o); } });
   add(Date.prototype, { toLocaleDateString(l, o){ return date(this, pick(l), o, 'date'); }, toLocaleTimeString(l, o){ return date(this, pick(l), o, 'time'); }, toLocaleString(l, o){ return date(this, pick(l), o, 'all'); } });
+
+  // Cuántos parámetros dice tener cada una: los opcionales no cuentan.
+  each.call([[Array.prototype, 'every filter find findIndex findLast findLastIndex flatMap forEach map reduce reduceRight some', 1], [Array.prototype, 'copyWithin toSpliced', 2], [H.TypedArray, 'every filter find findIndex findLast findLastIndex forEach map reduce reduceRight some', 1], [H.TypedArray, 'copyWithin', 2], [Array, 'from fromAsync', 1], [Map.prototype, 'forEach', 1], [Set.prototype, 'forEach', 1], [Date.prototype, 'toLocaleString toLocaleDateString toLocaleTimeString', 0], [Number.prototype, 'toLocaleString', 0]], function(x){
+    each.call(x[1].split(' '), function(n){ var f = Object.prototype.hasOwnProperty.call(x[0], n) && x[0][n]; if (f) Object.defineProperty(f, 'length', { configurable: true, value: x[2] }); }); });
+
+  add(Error, { isError(v){ return H.class(v) === 'Error'; } });
+  add(Math, { f16round(x){
+    x = +x; var a = Math.abs(x); if (!(a > 0) || a === Infinity) return x; if (a >= 65520) return x < 0 ? -Infinity : Infinity;
+    // El paso entre dos números de 16 bits de ese tamaño; a medias, al par.
+    var step = 2 ** -24; while (a >= step * 2048) step *= 2;
+    var n = a / step, f = Math.floor(n), d = n - f; if (d > .5 || d === .5 && f % 2) f++;
+    return x < 0 ? -f * step : f * step;
+  } });
+
+  // --- Uint8Array en base64 y en hexadecimal ---
+  var ABC = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', HEX = '0123456789abcdef';
+  function octets(v){ if (H.class(v) !== 'Uint8Array') throw new TypeError('this is not a Uint8Array'); return v; }
+  function option(o, k, l){ if (o === undefined) return l[0]; if (o === null || typeof o !== 'object' && typeof o !== 'function') throw new TypeError('options is not an object'); var v = o[k]; if (v === undefined) return l[0]; if (typeof v !== 'string' || !l.includes(v)) throw new TypeError(k + ' is not valid'); return v; }
+  function plainText(s){ if (typeof s !== 'string') throw new TypeError('expected a string'); return s; }
+  // Lee lo que quepa. Devuelve lo leído, los octetos y si algo estaba mal.
+  function decode64(s, url, last, room){
+    var out = [], used = 0, i = 0, q = [], bad = false;
+    function put(n){ var v = 0; for (var j = 0; j < 4; j++) v = v * 64 + (q[j] || 0); for (j = 0; j < n; j++) out.push(v >> 16 - 8 * j & 255); q = []; }
+    function skip(){ while (i < s.length && ' \t\n\f\r'.includes(s[i])) i++; }
+    if (room === 0) return [0, out, false];
+    for (;;) {
+      skip();
+      if (i === s.length) {
+        if (q.length) { if (last === 'stop-before-partial') break; if (last === 'strict' || q.length === 1) { bad = true; break; } put(q.length - 1); }
+        used = s.length; break;
+      }
+      var c = s[i++];
+      if (c === '=') {
+        if (q.length < 2) { bad = true; break; }
+        skip();
+        if (q.length === 2) { if (i === s.length) { bad = last !== 'stop-before-partial'; break; } if (s[i] === '=') { i++; skip(); } else { bad = true; break; } }
+        if (i < s.length) { bad = true; break; }
+        if (last === 'strict' && (q.length === 2 ? q[1] & 15 : q[2] & 3)) { bad = true; break; }
+        put(q.length - 1); used = s.length; break;
+      }
+      if (url) { if (c === '+' || c === '/') { bad = true; break; } if (c === '-') c = '+'; else if (c === '_') c = '/'; }
+      var n = ABC.indexOf(c); if (n < 0) { bad = true; break; }
+      if (room - out.length === 1 && q.length === 2 || room - out.length === 2 && q.length === 3) break;
+      q.push(n); if (q.length === 4) { put(3); used = i; if (out.length === room) break; }
+    }
+    return [used, out, bad];
+  }
+  function decode16(s, room){ var out = [], i = 0; if (s.length % 2) return [0, out, true]; for (; i < s.length && out.length < room; i += 2) { var a = HEX.indexOf(s[i].toLowerCase()), b = HEX.indexOf(s[i + 1].toLowerCase()); if (a < 0 || b < 0) return [i, out, true]; out.push(a * 16 + b); } return [i, out, false]; }
+  function done(r, what){ if (r[2]) throw new SyntaxError('The string is not valid ' + what); return r; }
+  function fill(to, r, what){ to.set(r[1]); done(r, what); return { read: r[0], written: r[1].length }; }
+  var CHUNK = ['loose', 'strict', 'stop-before-partial'], KIND = ['base64', 'base64url'];
+  add(Uint8Array, {
+    fromBase64(s){ plainText(s); var o = arguments[1], url = option(o, 'alphabet', KIND) !== 'base64', l = option(o, 'lastChunkHandling', CHUNK); return new Uint8Array(done(decode64(s, url, l, Infinity), 'base64')[1]); },
+    fromHex(s){ return new Uint8Array(done(decode16(plainText(s), Infinity), 'hex')[1]); }
+  });
+  add(Uint8Array.prototype, {
+    setFromBase64(s){ octets(this); plainText(s); var o = arguments[1], url = option(o, 'alphabet', KIND) !== 'base64', l = option(o, 'lastChunkHandling', CHUNK); return fill(this, decode64(s, url, l, this.length), 'base64'); },
+    setFromHex(s){ octets(this); return fill(this, decode16(plainText(s), this.length), 'hex'); },
+    toBase64(){ octets(this); var o = arguments[0], url = option(o, 'alphabet', KIND) !== 'base64', bare = o !== undefined && !!o.omitPadding, r = ''; for (var i = 0; i < this.length; i += 3) { var n = this.length - i, v = this[i] << 16 | (n > 1 ? this[i + 1] << 8 : 0) | (n > 2 ? this[i + 2] : 0); r += ABC[v >> 18] + ABC[v >> 12 & 63] + (n > 1 ? ABC[v >> 6 & 63] : bare ? '' : '=') + (n > 2 ? ABC[v & 63] : bare ? '' : '='); } return url ? r.replace(/\+/g, '-').replace(/\//g, '_') : r; },
+    toHex(){ octets(this); var r = ''; for (var i = 0; i < this.length; i++) r += HEX[this[i] >> 4] + HEX[this[i] & 15]; return r; }
+  });
 })

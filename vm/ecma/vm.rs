@@ -652,6 +652,36 @@ impl Vm {
             out.push(v);
         }
     }
+    /// Como `iterate`, pero atiende a cada uno según sale. Si algo falla, avisa a
+    /// la lista de que no se va a seguir.
+    pub fn each(&mut self, v: &Val, f: &mut dyn FnMut(&mut Vm, Val) -> Res<()>) -> Res<()> {
+        if let Obj(i) = v { if matches!(self.r(*i).class, Class::Array(_)) && self.easy(*i)? { for x in self.iterate(v)? { f(self, x)? } return Ok(()) } }
+        let how = self.get(v, k::iterator)?;
+        if !self.callable(&how) { let t = self.quick_text(v); return self.type_error(&format!("{t} is not iterable")) }
+        let it = self.call(&how, v, &[])?;
+        if !matches!(it, Obj(_)) { return self.type_error("Result of the Symbol.iterator method is not an object") }
+        let next = self.get(&it, k::next)?;
+        let deep = self.held.len();
+        self.held.extend([it.clone(), next.clone()]);
+        loop {
+            let r = self.call(&next, &it, &[])?;
+            if !matches!(r, Obj(_)) { return self.type_error("Iterator result is not an object") }
+            if self.get(&r, k::done)?.truth() { self.held.truncate(deep); return Ok(()) }
+            let x = self.get(&r, k::value)?;
+            self.held.push(x.clone());
+            if let Err(e) = f(self, x) {
+                if let Err::Throw(why) = &e {
+                    self.held.push(why.clone());
+                    // Lo que falle al cerrar no tapa el primer fallo.
+                    let end = self.names.of("return");
+                    if let Ok(end) = self.get(&it, end) { if self.callable(&end) { if let Err(Err::Stop(s)) = self.call(&end, &it, &[]) { return Err(Err::Stop(s)) } } }
+                }
+                self.held.truncate(deep);
+                return Err(e);
+            }
+            self.held.truncate(deep + 2);
+        }
+    }
     /// Una lista a la que nadie ha cambiado la forma de recorrerse.
     pub fn easy(&mut self, i: Id) -> Res<bool> {
         let r = &self.realms[self.realm as usize];
@@ -1690,6 +1720,26 @@ impl Vm {
                             self.stack.truncate(at);
                             push!(r);
                         } else { call!(n, None) }
+                    }
+                    Op::EvalArr(v) => {
+                        let at = self.stack.len() - 3;
+                        if matches!(self.stack[at], Obj(i) if i == self.realms[self.realm as usize].eval) {
+                            save!();
+                            let list = self.stack[at + 2].clone();
+                            let src = ok!(self.at(&list, 0));
+                            let r = ok!(self.direct_eval(&src, code.views[*v as usize].clone()));
+                            self.stack.truncate(at);
+                            push!(r);
+                        } else { let v = pop!(); let n = self.spill(v); call!(n, None) }
+                    }
+                    Op::OnlyOnce => { let v = pop!(); if !matches!(v, Empty) { save!(); let e = self.error(p::ReferenceError, "Super constructor may only be called once"); fail!(Err::Throw(e)) } }
+                    Op::Early(n) => { save!(); let e = self.early(*n); fail!(e) }
+                    Op::ArgPut(m, i) => {
+                        let v = pop!();
+                        if let Obj(o) = self.stack[base + *m as usize] { if let Some(at) = self.r(o).props.find(Key::at(*i as u32)) { let p = self.o(o).props.at_mut(at); if p.flags & W != 0 && !matches!(p.val, Pair(_)) { p.val = v } } }
+                    }
+                    Op::ArgGet(m, i) => {
+                        if let Obj(o) = self.stack[base + *m as usize] { if let Some(v) = self.r(o).props.get(Key::at(*i as u32)).filter(|p| !matches!(p.val, Pair(_))).map(|p| p.val.clone()) { let _ = pop!(); push!(v) } }
                     }
                     Op::Concat(n) => { let at = self.stack.len() - *n as usize; let parts = self.stack.split_off(at); let mut s = self.empty.clone(); for p in parts { if let Str(p) = p { s = s.concat(&p) } } push!(Str(s)) }
                     Op::TagObj(i) => { let v = self.tag_object(&self.frames[self.frames.len() - 1].code.shared(), *i); push!(v) }

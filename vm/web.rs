@@ -29,7 +29,7 @@ use std::collections::HashMap;
 /// Con qué nombre se presenta Toby: el suyo, `TobyNav`, detrás del de Chrome, que
 /// es el que miran los sitios para dar su página moderna y no la antigua. Lo
 /// mismo hacen otros navegadores con motor propio.
-macro_rules! named { ($system:literal, $kind:literal) => { concat!("Mozilla/5.0 (", $system, ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 ", $kind, "Safari/537.36 TobyNav/2.0") } }
+macro_rules! named { ($system:literal, $kind:literal) => { concat!("Mozilla/5.0 (", $system, ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 ", $kind, "Safari/537.36 TobyNav/2.0") } }
 #[cfg(windows)]
 pub(crate) const UA_DESKTOP: &str = named!("Windows NT 10.0; Win64; x64", "");
 #[cfg(target_os = "macos")]
@@ -5237,7 +5237,7 @@ mod tests {
 
     #[test]
     fn toby_says_its_own_name() {
-        for ua in [UA_DESKTOP, UA_MOBILE] { assert!(ua.starts_with("Mozilla/5.0 (") && ua.contains(" Chrome/143.0.0.0 ") && ua.ends_with("Safari/537.36 TobyNav/2.0"), "{ua}") }
+        for ua in [UA_DESKTOP, UA_MOBILE] { assert!(ua.starts_with("Mozilla/5.0 (") && ua.contains(" Chrome/159.0.0.0 ") && ua.ends_with("Safari/537.36 TobyNav/2.0"), "{ua}") }
         assert!(UA_MOBILE.contains("Mobile Safari") && !UA_MOBILE.contains("SM-"), "sin teléfonos inventados");
         for narrow in [false, true] {
             let ua = name_for(true, narrow);

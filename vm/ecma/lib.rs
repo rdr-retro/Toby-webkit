@@ -206,6 +206,8 @@ pub fn fn_apply(vm: &mut Vm, c: &Cx) -> Res { let l = c.a(vm, 1); let a = vm.lis
 fn functions(vm: &mut Vm, g: Id) {
     let pr = vm.proto(p::Function);
     new_fn(vm, g, "Function", 1, Some(pr), |vm, c| make_fn(vm, c, "function"));
+    vm.o(pr).props.put(k::length, Num(0.0), C);
+    vm.o(pr).props.put(k::name, js(""), C);
     vm.method(pr, "call", 1, fn_call);
     vm.method(pr, "apply", 2, fn_apply);
     vm.method(pr, "bind", 1, |vm, c| {
@@ -607,8 +609,8 @@ fn strings(vm: &mut Vm, g: Id) {
         let fill = Str::units(&u.iter().cycle().take(need).copied().collect::<Vec<_>>());
         Ok(Str(if start { fill.concat(&s) } else { s.concat(&fill) }))
     }
-    vm.method(pr, "padStart", 2, |vm, c| pad(vm, c, true));
-    vm.method(pr, "padEnd", 2, |vm, c| pad(vm, c, false));
+    vm.method(pr, "padStart", 1, |vm, c| pad(vm, c, true));
+    vm.method(pr, "padEnd", 1, |vm, c| pad(vm, c, false));
     vm.method(pr, "repeat", 1, |vm, c| { let s = this_str(vm, c)?; let n = vm.to_int(&c.a(vm, 0))?; if n < 0.0 || n.is_infinite() { return vm.range_error(&format!("Invalid count value: {}", num_text(n))) } if n * s.len() as f64 > (1 << 28) as f64 { return vm.range_error("Invalid string length") } Ok(Str(match s.as_latin() { Some(b) => Str::latin(&b.repeat(n as usize)), None => Str::units(&s.to_units().repeat(n as usize)) })) });
     vm.method(pr, "concat", 1, |vm, c| { let mut s = this_str(vm, c)?; for i in 0..c.n { let x = vm.to_str(&c.a(vm, i))?; s = s.concat(&x) } Ok(Str(s)) });
     vm.method(pr, "localeCompare", 1, |vm, c| {
@@ -794,8 +796,8 @@ fn numbers(vm: &mut Vm, g: Id) {
         let v = if r == 10 { t[..end].parse().unwrap_or(f64::NAN) } else { radix_num(&t[..end], r as u32).unwrap_or(f64::NAN) };
         Ok(Num(if neg { -v } else { v }))
     });
-    vm.put(n, "parseFloat", Obj(f));
-    vm.put(n, "parseInt", Obj(i));
+    { let key = vm.names.of("parseFloat"); vm.o(n).props.put(key, Obj(f), W | C) }
+    { let key = vm.names.of("parseInt"); vm.o(n).props.put(key, Obj(i), W | C) }
     vm.method(pr, "valueOf", 0, |vm, c| Ok(Num(this_num(vm, c)?)));
     vm.method(pr, "toString", 1, |vm, c| { let n = this_num(vm, c)?; let r = c.a(vm, 0); let r = if let Undef = r { 10.0 } else { vm.to_int(&r)? }; if !(2.0..=36.0).contains(&r) { return vm.range_error("toString() radix must be between 2 and 36") } Ok(js(&if r == 10.0 { num_text(n) } else { radix(n, r as u32) })) });
     vm.method(pr, "toFixed", 1, |vm, c| { let n = this_num(vm, c)?; let d = vm.to_int(&c.a(vm, 0))?; if !(0.0..=100.0).contains(&d) { return vm.range_error("toFixed() digits argument must be between 0 and 100") } Ok(js(&if n.abs() >= 1e21 || !n.is_finite() { num_text(n) } else { fixed(n, d as usize) })) });
@@ -1373,10 +1375,12 @@ fn maps(vm: &mut Vm, g: Id) {
         if !from.nullish() {
             let add = vm.prop(&o, if map { "set" } else { "add" })?;
             let easy = matches!(&add, Obj(i) if matches!(vm.r(*i).class, Class::Native(..)));
-            for x in vm.iterate(&from)? {
+            if !vm.callable(&add) { return vm.type_error("The method that adds values is not a function") }
+            vm.each(&from, &mut |vm, x| {
                 let a = if map { if !matches!(x, Obj(_)) { return vm.type_error("Iterator value is not an entry object") } vec![vm.at(&x, 0)?, vm.at(&x, 1)?] } else { vec![x] };
                 if let (true, false, Obj(i)) = (easy, weak, &o) { let (key, v) = (a[0].clone(), a.get(1).cloned().unwrap_or(a[0].clone())); if let Class::Map(t) | Class::Set(t) = &mut vm.o(*i).class { t.set(key, v) } } else { vm.call(&add, &o, &a)?; }
-            }
+                Ok(())
+            })?;
         }
         Ok(o)
     }

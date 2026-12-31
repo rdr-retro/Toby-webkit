@@ -36,7 +36,11 @@ pub enum Op {
     /// Si no es nada, deja `undefined` y salta; `Pop`, lo quita y salta.
     JmpNull(u32), JmpNullPop(u32),
     Loop(u32),
-    Call(u16), CallArr, New(u16), NewArr, SuperCall(u16), SuperCallArr, Eval(u16, u32),
+    Call(u16), CallArr, New(u16), NewArr, SuperCall(u16), SuperCallArr, Eval(u16, u32), EvalArr(u32),
+    /// `super()` solo una vez, y un nombre que aún no se puede usar.
+    OnlyOnce, Early(Key),
+    /// Un parámetro y su sitio en `arguments`, que son lo mismo: [v] → [] y [v] → [v].
+    ArgPut(u16, u16), ArgGet(u16, u16),
     Concat(u16), TagObj(u32), Regex(u32, u32),
     Array(u16), ArrPush, ArrSpread,
     Object, Init(Key), InitIdx, Method(Key), MethodIdx, Getter, Setter, Spread, SetProto, ObjRest(u16),
@@ -122,10 +126,10 @@ enum Place { Loc(u16), Heap(u16) }
 
 struct Var { place: Place, how: How, ready: bool, patch: Option<usize> }
 
-struct Sc { vars: QuickMap<Key, Var>, heap: bool, func: usize, with: bool, switch: bool, order: Vec<(Key, u16, How)>, kind: Kind, /** Se están dando los valores de los parámetros. */ params: bool }
+struct Sc { vars: QuickMap<Key, Var>, heap: bool, func: usize, with: bool, switch: bool, order: Vec<(Key, u16, How)>, kind: Kind, /** Se están dando los valores de los parámetros. */ params: bool, /** Los que aún no lo tienen. */ late: Vec<Key> }
 
 /// Un bloque vacío con el mismo sitio en la cadena que otro.
-fn top_like(s: &Sc) -> Sc { Sc { vars: Default::default(), heap: s.heap, func: s.func, with: false, switch: false, order: vec![], kind: Kind::Block, params: false } }
+fn top_like(s: &Sc) -> Sc { Sc { vars: Default::default(), heap: s.heap, func: s.func, with: false, switch: false, order: vec![], kind: Kind::Block, params: false, late: vec![] } }
 
 enum Ctl<'a> {
     Loop { labels: Vec<Key>, breaks: Vec<usize>, nexts: Vec<usize>, looping: bool },
@@ -136,7 +140,7 @@ enum Ctl<'a> {
     Finally(&'a Stmt, usize),
 }
 
-struct Fc<'a> { ops: Vec<Op>, consts: Vec<Val>, fns: Vec<Rc<Code>>, tags: Vec<Vec<(Option<Str>, Str)>>, views: Vec<Rc<Vec<View>>>, at: Vec<(u32, u32)>, free: u16, most: u16, ctl: Vec<Ctl<'a>>, labels: Vec<Key>, is_async: bool, gen: bool, derived: bool, done: Option<u16>, nums: QuickMap<u64, u32> }
+struct Fc<'a> { ops: Vec<Op>, consts: Vec<Val>, fns: Vec<Rc<Code>>, tags: Vec<Vec<(Option<Str>, Str)>>, views: Vec<Rc<Vec<View>>>, at: Vec<(u32, u32)>, free: u16, most: u16, ctl: Vec<Ctl<'a>>, labels: Vec<Key>, is_async: bool, gen: bool, derived: bool, done: Option<u16>, /** Dónde está su `arguments` y qué parámetro es cada uno. */ mapped: Option<(u16, Vec<Key>)>, nums: QuickMap<u64, u32> }
 
 pub struct Compiler<'a> { names: &'a mut Names, scopes: Vec<Sc>, fcs: Vec<Fc<'a>>, src: Rc<str>, hidden: bool, module: bool }
 
@@ -150,7 +154,7 @@ pub fn compile(p: &super::parse::Program, src: Rc<str>, names: &mut Names, mode:
     if let Mode::Eval(view) = &mode {
         for v in view.iter() {
             let vars = v.names.iter().map(|(n, i, how)| (*n, Var { place: Place::Heap(*i), how: *how, ready: false, patch: None })).collect();
-            c.scopes.push(Sc { vars, heap: true, func: usize::MAX, with: v.with, switch: false, order: vec![], kind: v.kind, params: v.params });
+            c.scopes.push(Sc { vars, heap: true, func: usize::MAX, with: v.with, switch: false, order: vec![], kind: v.kind, params: v.params, late: vec![] });
         }
     }
     c.begin(false, false, false);
@@ -191,7 +195,7 @@ impl View { /// Aquí empieza una función con su propio `new.target`.
 
 impl<'a> Compiler<'a> {
     fn begin(&mut self, is_async: bool, gen: bool, derived: bool) {
-        self.fcs.push(Fc { ops: vec![], consts: vec![], fns: vec![], tags: vec![], views: vec![], at: vec![], free: 0, most: 0, ctl: vec![], labels: vec![], is_async, gen, derived, done: None, nums: Default::default() });
+        self.fcs.push(Fc { ops: vec![], consts: vec![], fns: vec![], tags: vec![], views: vec![], at: vec![], free: 0, most: 0, ctl: vec![], labels: vec![], is_async, gen, derived, done: None, mapped: None, nums: Default::default() });
     }
     fn finish(&mut self) -> Code {
         let mut f = self.fcs.pop().expect("función abierta");
@@ -226,7 +230,7 @@ impl<'a> Compiler<'a> {
         let func = self.fcs.len();
         let heap = s.decls.iter().filter(|d| d.caught).count();
         if heap > 0 { self.op(Op::PushScope(heap as u16)) }
-        let mut sc = Sc { vars: Default::default(), heap: heap > 0, func, with: false, switch: false, order: vec![], kind: Kind::Block, params: false };
+        let mut sc = Sc { vars: Default::default(), heap: heap > 0, func, with: false, switch: false, order: vec![], kind: Kind::Block, params: false, late: vec![] };
         let mut next = 0;
         for d in &s.decls {
             let ready = matches!(d.how, How::Var | How::Fn | How::Param | How::Catch | How::Hidden);
@@ -280,6 +284,7 @@ impl<'a> Compiler<'a> {
         match found {
             None if n == k::undefined => self.op(Op::Undef),
             None => if kind == 1 { self.op(Op::TypeGlob(n)) } else { self.op_at(Op::GetGlob(n, Cell::new(0)), at) },
+            Some((i, _)) if self.scopes[i].func == self.fcs.len() && self.scopes[i].late.contains(&n) => { self.op_at(Op::Early(n), at); self.op(Op::Undef) }
             Some((i, hops)) => {
                 let func = self.fcs.len();
                 let v = &self.scopes[i].vars[&n];
@@ -329,11 +334,45 @@ impl<'a> Compiler<'a> {
                 // El nombre propio de una función no se puede cambiar, pero no avisa.
                 else if !init && how == How::Hidden && n != k::arguments && n != k::this { self.op(Op::Pop) }
                 else { match place { Place::Loc(l) => self.op(Op::SetLoc(l)), Place::Heap(x) => self.op(Op::SetVar(hops, x)) } }
-                if init { self.ready(n) }
+                if init { self.ready(n) } else if self.scopes[i].kind == Kind::Func && self.scopes[i].func == func { self.arg_put(n) }
             }
         }
         for e in ends { self.land(e) }
     }
+
+    // --- `arguments` y los parámetros --------------------------------------
+
+    /// Dónde está un parámetro de esta función, aunque otro nombre lo tape.
+    fn param(&self, n: Key) -> Option<(Place, u16)> {
+        let mut hops = 0;
+        for s in self.scopes.iter().rev() {
+            if s.func != self.fcs.len() { return None }
+            if s.kind == Kind::Func { return s.vars.get(&n).map(|v| (v.place, hops)) }
+            if s.heap { hops += 1 }
+        }
+        None
+    }
+    fn load(&mut self, at: (Place, u16)) { match at.0 { Place::Loc(l) => self.op(Op::GetLoc(l)), Place::Heap(x) => self.op(Op::GetVar(at.1, x)) } }
+    /// Tras cambiar un parámetro, cambia también en `arguments`.
+    fn arg_put(&mut self, n: Key) {
+        let Some((m, i)) = self.fc().mapped.as_ref().and_then(|(m, l)| l.iter().rposition(|k| *k == n).map(|i| (*m, i as u16))) else { return };
+        let Some(at) = self.param(n) else { return };
+        self.load(at);
+        self.op(Op::ArgPut(m, i));
+    }
+    /// Y al revés, tras escribir en `arguments[…]`.
+    fn arg_back(&mut self, o: &Expr) {
+        if !matches!(o, Expr::Name(k::arguments, _)) { return }
+        let Some((m, l)) = self.fc().mapped.clone() else { return };
+        for (i, n) in l.iter().enumerate().filter(|(i, n)| l.iter().rposition(|k| k == *n) == Some(*i)) {
+            let Some(at) = self.param(*n) else { return };
+            self.load(at);
+            self.op(Op::ArgGet(m, i as u16));
+            match at.0 { Place::Loc(l) => self.op(Op::SetLoc(l)), Place::Heap(x) => self.op(Op::SetVar(at.1, x)) }
+        }
+    }
+    /// Lo que valdrá el programa si esta sentencia no da nada.
+    fn fresh(&mut self) { if let Some(d) = self.fc().done { self.op(Op::Undef); self.op(Op::SetLoc(d)) } }
 
     // --- Lo que declara un `eval` -----------------------------------------
 
@@ -408,12 +447,12 @@ impl<'a> Compiler<'a> {
                 self.op(Op::SetVar(0, 1));
                 vars.insert(f.name, Var { place: Place::Heap(1), how: How::Hidden, ready: true, patch: None });
             }
-            self.scopes.push(Sc { vars, heap: true, func: self.fcs.len(), with: true, switch: false, order: vec![], kind: Kind::Grows, params: false });
+            self.scopes.push(Sc { vars, heap: true, func: self.fcs.len(), with: true, switch: false, order: vec![], kind: Kind::Grows, params: false, late: vec![] });
         }
         let aside = |d: &Decl| f.scope.grows && f.own_name && d.how == How::Hidden && d.name == f.name;
         let heap = f.scope.decls.iter().filter(|d| d.caught && !aside(d)).count();
         if heap > 0 { self.op(Op::PushScope(heap as u16)); self.fc().ctl.push(Ctl::Scope) }
-        let mut sc = Sc { vars: Default::default(), heap: heap > 0, func: self.fcs.len(), with: false, switch: false, order: vec![], kind: if f.arrow { Kind::Arrow } else { Kind::Func }, params: f.params.iter().any(|(p, d)| d.is_some() || !matches!(p, Pat::To(_))) || matches!(f.rest, Some(Pat::Array(..) | Pat::Object(..))) };
+        let mut sc = Sc { vars: Default::default(), heap: heap > 0, func: self.fcs.len(), with: false, switch: false, order: vec![], kind: if f.arrow { Kind::Arrow } else { Kind::Func }, params: f.params.iter().any(|(p, d)| d.is_some() || !matches!(p, Pat::To(_))) || matches!(f.rest, Some(Pat::Array(..) | Pat::Object(..))), late: vec![] };
         let mut next = 0u16;
         let mut plain: QuickMap<Key, u16> = Default::default();
         for (i, (p, _)) in f.params.iter().enumerate() { if let Pat::To(Expr::Name(n, _)) = p { plain.insert(*n, i as u16); } }
@@ -431,8 +470,22 @@ impl<'a> Compiler<'a> {
         }
         for o in late { self.op(Op::Undef); self.op(o) }
         self.scopes.push(sc);
-        if f.uses_args && f.scope.decls.iter().any(|d| d.name == k::arguments && d.how == How::Hidden) { self.op(Op::Arguments); self.put(k::arguments, 0, true) }
+        if f.uses_args && f.scope.decls.iter().any(|d| d.name == k::arguments && d.how == How::Hidden) {
+            self.op(Op::Arguments);
+            // Fuera del código estricto, `arguments[0]` y el primer parámetro son lo mismo.
+            if !f.strict && f.rest.is_none() && !f.params.is_empty() && f.params.iter().all(|(p, d)| d.is_none() && matches!(p, Pat::To(_))) {
+                let m = self.slot();
+                self.op(Op::Dup);
+                self.op(Op::SetLoc(m));
+                self.fc().mapped = Some((m, f.params.iter().map(|(p, _)| if let Pat::To(Expr::Name(n, _)) = p { *n } else { k::empty }).collect()));
+            }
+            self.put(k::arguments, 0, true)
+        }
         if f.own_name && !f.scope.grows { self.op(Op::Callee); self.put(f.name, 0, true) }
+        if f.params.iter().any(|(_, d)| d.is_some()) {
+            let late = f.params.iter().filter_map(|(p, _)| if let Pat::To(Expr::Name(n, _)) = p { Some(*n) } else { None }).collect();
+            if let Some(s) = self.scopes.last_mut() { s.late = late }
+        }
         for (i, (p, d)) in f.params.iter().enumerate() {
             let i = i as u16;
             if let Some(d) = d {
@@ -450,6 +503,7 @@ impl<'a> Compiler<'a> {
                 }
                 p => { self.op(Op::GetLoc(i)); self.store(p, true) }
             }
+            if let (Pat::To(Expr::Name(n, _)), Some(s)) = (p, self.scopes.last_mut()) { s.late.retain(|k| k != n) }
         }
         if let Some(r) = &f.rest { self.op(Op::Rest(n)); self.store(r, true) }
         if let Some(s) = self.scopes.last_mut() { s.params = false }
@@ -498,6 +552,7 @@ impl<'a> Compiler<'a> {
     }
     fn stmt(&mut self, s: &'a Stmt) {
         let labels = if matches!(s, Stmt::Label(..)) { vec![] } else { std::mem::take(&mut self.fc().labels) };
+        if matches!(s, Stmt::If(..) | Stmt::While(..) | Stmt::Do(..) | Stmt::ForIn { .. } | Stmt::ForOf { .. } | Stmt::Switch(..) | Stmt::Try(..) | Stmt::With(..)) { self.fresh() }
         match s {
             Stmt::Empty => {}
             Stmt::Expr(e) => {
@@ -562,6 +617,7 @@ impl<'a> Compiler<'a> {
             Stmt::For { init, test, step, body, scope } => {
                 self.enter(scope, false);
                 if let Some(i) = init { self.stmt(i) }
+                self.fresh();
                 let copies = self.scopes.last().is_some_and(|s| s.heap) && scope.decls.iter().any(|d| d.how == How::Let && d.caught);
                 if copies { self.op(Op::CopyScope) }
                 let top = self.here();
@@ -787,7 +843,7 @@ impl<'a> Compiler<'a> {
                 if let Expr::Name(n, _) = &**to {
                     if let (Some((i, _)), true) = { let f = self.find(*n); (f.0, f.1.is_empty()) } {
                         let v = &self.scopes[i].vars[n];
-                        if let (Place::Loc(l), true, false) = (v.place, v.ready && self.scopes[i].func == self.fcs.len(), matches!(v.how, How::Const | How::Hidden)) { return self.op(Op::AddLoc(l, if *inc { 1 } else { -1 })) }
+                        if let (Place::Loc(l), true, false) = (v.place, v.ready && self.scopes[i].func == self.fcs.len(), matches!(v.how, How::Const | How::Hidden) || self.fcs.last().is_some_and(|f| f.mapped.is_some())) { return self.op(Op::AddLoc(l, if *inc { 1 } else { -1 })) }
                     }
                 }
                 self.update(*inc, true, to);
@@ -880,7 +936,7 @@ impl<'a> Compiler<'a> {
                     self.expr(o);
                     match &**key {
                         Prop::Key(n) => { self.expr(v); self.op_at(Op::SetProp(*n, Cell::new(0)), *at) }
-                        Prop::Computed(x) => { self.expr(x); self.expr(v); self.op_at(Op::SetIdx, *at) }
+                        Prop::Computed(x) => { self.expr(x); self.expr(v); self.op_at(Op::SetIdx, *at); self.arg_back(o) }
                         Prop::Private(n) => { self.get(*n, *at, 0); self.expr(v); self.op_at(Op::SetPriv, *at) }
                     }
                 }
@@ -923,6 +979,8 @@ impl<'a> Compiler<'a> {
                 self.op(Op::HomeCtor);
                 if self.arguments(args) { self.op_at(Op::SuperCallArr, *at) } else { self.op_at(Op::SuperCall(args.len() as u16), *at) }
                 // El objeto ya existe: se estrena `this` y se ponen sus campos.
+                self.this_raw();
+                self.op_at(Op::OnlyOnce, *at);
                 self.op(Op::Dup);
                 self.put(k::this, *at, true);
                 self.get(k::fields, 0, 0);
@@ -1027,7 +1085,14 @@ impl<'a> Compiler<'a> {
                     self.land(ok);
                     self.op(Op::Swap);
                 }
-                if self.arguments(args) { return self.op_at(Op::CallArr, *at) }
+                if self.arguments(args) {
+                    if !matches!(&**f, Expr::Name(k::eval, _)) { return self.op_at(Op::CallArr, *at) }
+                    let views = self.view();
+                    let f = self.fc();
+                    f.views.push(views);
+                    let i = f.views.len() as u32 - 1;
+                    return self.op_at(Op::EvalArr(i), *at);
+                }
                 let n = args.len() as u16;
                 if matches!(&**f, Expr::Name(k::eval, _)) {
                     let views = self.view();
@@ -1049,6 +1114,8 @@ impl<'a> Compiler<'a> {
             Expr::Get(o, p, _, at) => {
                 self.expr(o);
                 match &**p { Prop::Key(n) => self.op_at(Op::DelProp(*n), *at), Prop::Computed(e) => { self.expr(e); self.op_at(Op::DelIdx, *at) } Prop::Private(_) => self.op(Op::Pop) }
+                // Quien borra algo de `arguments` lo separa de los parámetros.
+                if let (Expr::Name(k::arguments, _), Some((m, _))) = (&**o, self.fc().mapped.clone()) { self.op(Op::Undef); self.op(Op::SetLoc(m)) }
             }
             Expr::Chain(c) => {
                 let Expr::Get(o, p, opt, _) = &**c else { self.effect(e); return self.op(Op::True) };
@@ -1096,7 +1163,7 @@ impl<'a> Compiler<'a> {
     /// Guarda en el sitio y deja el valor.
     fn save_ref(&mut self, e: &'a Expr, at: u32) {
         match e {
-            Expr::Get(_, p, _, _) => match &**p { Prop::Key(n) => self.op_at(Op::SetProp(*n, Cell::new(0)), at), Prop::Computed(_) => self.op_at(Op::SetIdx, at), Prop::Private(_) => self.op_at(Op::SetPriv, at) },
+            Expr::Get(o, p, _, _) => match &**p { Prop::Key(n) => self.op_at(Op::SetProp(*n, Cell::new(0)), at), Prop::Computed(_) => { self.op_at(Op::SetIdx, at); self.arg_back(o) } Prop::Private(_) => self.op_at(Op::SetPriv, at) },
             Expr::SuperGet(..) => self.op_at(Op::SetSuper, at),
             Expr::Name(n, _) => { self.op(Op::Dup); self.put(*n, at, false) }
             _ => {}
@@ -1187,7 +1254,7 @@ impl<'a> Compiler<'a> {
             Member::Proto(e) => { self.expr(e); self.op(Op::SetProto) }
         }
     }
-    fn nameless(e: &Expr) -> bool { matches!(e, Expr::Fn(f) if f.name == k::empty) || matches!(e, Expr::Class(c) if c.name.is_none()) }
+    fn nameless(e: &Expr) -> bool { if let Expr::Paren(e) = e { return Self::nameless(e) } matches!(e, Expr::Fn(f) if f.name == k::empty) || matches!(e, Expr::Class(c) if c.name.is_none()) }
 
     fn class(&mut self, c: &'a Class) {
         self.enter(&c.scope, false);

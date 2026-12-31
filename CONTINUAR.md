@@ -55,7 +55,7 @@ Lo que declara un `eval` con `var` o `function` se queda en la función que lo l
 
 ### Pruebas oficiales
 
-`test/oficiales/` pasa test262 (licencia BSD, no se sube: se descarga en `/dev/shm/t262`). 31 de diciembre de 2026: 67.926 de 78.502 (86,5 %); un tercio de los fallos son errores de sintaxis que Toby no avisa. Siempre con tope de memoria: sin él, una sola prueba se comió 4 GB y cerró la sesión.
+`test/oficiales/` pasa test262 (licencia BSD, no se sube: se descarga en `/dev/shm/t262`). 31 de diciembre de 2026: 68.836 de 78.502 (87,7 %); un tercio de los fallos son errores de sintaxis que Toby no avisa. Siempre con tope de memoria: sin él, una sola prueba se comió 4 GB y cerró la sesión.
 
     cd test/oficiales && CARGO_TARGET_DIR=/dev/shm/toby-oficiales cargo build --release
     systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 python3 mide.py eval-code
@@ -124,7 +124,7 @@ Lo que pide Google a un navegador (guía de 2020): JavaScript, no ir incrustado 
 
 ## Con qué nombre se presenta
 
-`UA_DESKTOP` y `UA_MOBILE` (`vm/web.rs`): la cadena de Chrome por compatibilidad y `TobyNav/2.0` al final. Lo decidió Raúl. Falta comprobar a mano que Google y los inicios de sesión siguen igual.
+`UA_DESKTOP` y `UA_MOBILE` (`vm/web.rs`): la cadena de Chrome por compatibilidad y `TobyNav/2.0` al final. Lo decidió Raúl. La versión de Chrome hay que ponerla al día (159 el 31 de diciembre de 2026): estuvo un año en la 143, y Google cuenta las versiones viejas entre los motivos para no dejar entrar. Falta comprobar a mano que Google y los inicios de sesión siguen igual.
 
 `popover` (`dom.js`, `Geometry.top`): va en la capa de encima, como los diálogos, y se coloca desde la página. Los `<link>` que añade un script avisan con `load` o `error` (`Task::Link`): sin eso GitHub se quedaba a medias.
 
