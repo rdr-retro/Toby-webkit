@@ -2493,6 +2493,8 @@ pub(crate) struct ScriptEffects {
     pub navigation: Option<String>,
     /// Formulario que un script ha mandado enviar.
     pub submit: Option<String>,
+    /// Y el botón con el que lo envía.
+    pub submitter: Option<String>,
     pub cookies: Vec<String>,
     /// MediaSource segments appended by page JS: (mime, bytes) in
     /// append order. The host muxes/plays them with its decoder;

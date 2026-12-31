@@ -35,7 +35,8 @@ pub enum After {
     Nothing,
     Follow(String),
     Press(usize, Option<(f32, f32, f32, f32)>),
-    Send(web::forms::Request),
+    /// Enviar un formulario con un botón. Lo último, por si la página no contesta.
+    Send(Option<String>, Option<String>, web::forms::Request),
 }
 
 pub struct PageView {
@@ -384,6 +385,11 @@ impl View {
         }
         let after = match after {
             After::Press(i, _) if !self.fields.controls[i].submits() && self.fields.controls[i].kind != "reset" => After::Nothing,
+            After::Press(i, area) if form.is_some() => {
+                let base = self.current_url.clone();
+                let c = &self.fields.controls[i];
+                match self.fields.submit(c.form, Some(i), &base) { Outcome::Send(r) => After::Send(form.clone(), Some(c.handle.clone()), r), _ => After::Press(i, area) }
+            }
             a => a,
         };
         // Un clic empieza y acaba en el mismo sitio, aunque la página haya cambiado
@@ -423,7 +429,15 @@ impl View {
                 let done = self.fields.activate(i, area, &base);
                 self.settle(done);
             }
-            After::Send(r) => self.settle(Outcome::Send(r)),
+            After::Send(form, button, was) => {
+                // La página ha podido rellenar algo mientras tanto: vale lo de ahora.
+                let base = self.current_url.clone();
+                let out = match form {
+                    Some(h) => self.fields.form_at(&h).map_or(Outcome::Done, |f| self.fields.submit(Some(f), button.and_then(|b| self.fields.control_at(&b)), &base)),
+                    None => Outcome::Send(was),
+                };
+                self.settle(out)
+            }
         }
     }
 
@@ -527,7 +541,8 @@ impl View {
                 let base = self.current_url.clone();
                 if let Some(f) = self.fields.form_at(&h) {
                     self.waiting = None;
-                    let out = self.fields.submit(Some(f), None, &base);
+                    let by = u.effects.submitter.and_then(|b| self.fields.control_at(&b));
+                    let out = self.fields.submit(Some(f), by, &base);
                     self.settle(out);
                     return;
                 }
@@ -542,7 +557,9 @@ impl View {
         }
         // Una página que no contesta no puede dejar muerto un enlace.
         if let Some((_, since, after)) = self.waiting.clone() {
-            if since.elapsed() > Duration::from_secs(3) {
+            // Un envío espera más: sin lo que está preparando la página no vale.
+            let most = if matches!(after, After::Send(..)) { 20 } else { 3 };
+            if since.elapsed() > Duration::from_secs(most) {
                 self.waiting = None;
                 self.finish(after);
             }
@@ -597,8 +614,9 @@ impl View {
                 let c = &self.fields.controls[i];
                 let form = c.form.and_then(|f| self.fields.form_handle(f));
                 let button = c.form.and_then(|f| web::forms::default_button(&self.fields.controls, f)).map(|b| self.fields.controls[b].handle.clone());
-                let act = if c.writable() { web::live::Act::Enter { target, button, form } } else { web::live::Act::Click { target, at: (0.0, 0.0), form, held: false } };
-                self.tell(act, After::Send(r));
+                let act = if c.writable() { web::live::Act::Enter { target, button: button.clone(), form: form.clone() } } else { web::live::Act::Click { target, at: (0.0, 0.0), form: form.clone(), held: false } };
+                let button = if c.writable() { button } else { Some(c.handle.clone()) };
+                self.tell(act, After::Send(form, button, r));
             }
             (Outcome::Done, Some(target), Some((i, old))) => {
                 let c = &self.fields.controls[i];

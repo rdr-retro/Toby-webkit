@@ -775,7 +775,10 @@ pub fn load_with(
         }
         // Un formulario que se envía solo, como el de muchos inicios de sesión.
         let sent = page.effects.submit.as_ref().and_then(|h| page.sending.iter().position(|f| &f.handle == h))
-            .and_then(|f| web::forms::request(&page.sending, &page.controls, f, None, &final_url));
+            .and_then(|f| {
+                let by = page.effects.submitter.as_ref().and_then(|b| page.controls.iter().position(|c| &c.handle == b));
+                web::forms::request(&page.sending, &page.controls, f, by, &final_url)
+            });
         if let Some(r) = sent {
             from = final_url;
             (current, body) = (r.url, r.body);

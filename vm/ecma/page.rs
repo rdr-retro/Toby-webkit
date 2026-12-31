@@ -370,7 +370,7 @@ fn host(vm: &mut Vm, h: Id) {
     on!("farPost", 4, |vm, c| { let n = vm.to_num(&c.a(vm, 0))? as N; let v = c.a(vm, 1); let l = vm.list(&c.a(vm, 2))?; let t = vm.text(&c.a(vm, 3))?; far_post(vm, n, &v, l, &t)?; Ok(Undef) });
     // `ventana.postMessage(…)`: quien lo manda es quien llama, no la ventana.
     on!("post", 3, |vm, c| { let me = window_id(vm, vm.realm); let from = caller(vm); let a = [Num(me as f64), c.a(vm, 0), c.a(vm, 1), c.a(vm, 2)]; with(vm, from, |vm| { let f = helper(vm, from, "sendOut")?; vm.call(&f, &Undef, &a) }) });
-    on!("submit", 2, |vm, c| { let n = need(vm, c, 0)?; if vm.realm == 0 { page(vm).effects.submit = Some(dom::handle(n)) } Ok(Undef) });
+    on!("submit", 2, |vm, c| { let n = need(vm, c, 0)?; if vm.realm == 0 { let b = c.a(vm, 1); let b = node(vm, &b).map(dom::handle); let e = &mut page(vm).effects; (e.submit, e.submitter) = (Some(dom::handle(n)), b) } Ok(Undef) });
     on!("copy", 1, |vm, c| { let s = vm.text(&c.a(vm, 0))?; page(vm).wishes.push(Wish::Copy(s)); Ok(Undef) });
     on!("focused", 1, |vm, c| { let v = c.a(vm, 0); let n = node(vm, &v).map(dom::handle); page(vm).wishes.push(Wish::Focus(n)); Ok(Undef) });
     on!("reveal", 1, |vm, c| { let n = need(vm, c, 0)?; page(vm).wishes.push(Wish::Reveal(dom::handle(n))); Ok(Undef) });

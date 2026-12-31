@@ -2078,6 +2078,30 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap().1.url, "https://e.org/s?q=ABCd&c=on&r=2");
     }
 
+    /// Lo que rellena la página justo antes de enviar tiene que ir en el envío.
+    #[test]
+    fn what_the_page_fills_in_before_sending_is_sent() {
+        let form = |code: &str| format!("<!doctype html><body><form id=f action=/s><input id=q name=q><input type=hidden id=h name=h value=no><button id=va name=va value=1>Va</button></form><script>var f=document.getElementById('f'),h=document.getElementById('h'),va=document.getElementById('va');{code}</script>");
+        let slow = "var t=Date.now();while(Date.now()-t<3600);";
+        for (what, code, want) in [
+            ("al enviar", "f.addEventListener('submit',function(){h.value='si'})".to_owned(), "q=a&h=si&va=1"),
+            ("al pulsar el botón", "va.addEventListener('click',function(){h.value='si'})".to_owned(), "q=a&h=si&va=1"),
+            ("más tarde", "f.addEventListener('submit',function(e){e.preventDefault();setTimeout(function(){h.value='si';f.submit()},50)})".to_owned(), "q=a&h=si"),
+            ("más tarde y con botón", "var ya;f.addEventListener('submit',function(e){if(ya)return;e.preventDefault();ya=1;Promise.resolve().then(function(){h.value='si';f.requestSubmit(va)})})".to_owned(), "q=a&h=si&va=1"),
+            ("un campo nuevo", "f.addEventListener('submit',function(){var i=document.createElement('input');i.type='hidden';i.name='n';i.value='2';f.prepend(i)})".to_owned(), "n=2&q=a&h=no&va=1"),
+            ("calculando un rato", format!("f.addEventListener('submit',function(){{{slow}h.value='si'}})"), "q=a&h=si&va=1"),
+        ] {
+            for enter in [true, false] {
+                let (mut b, rx) = alive(&form(&code));
+                press(&mut b, "q");
+                typing(&mut b, "a");
+                if enter { b.field_key(Key::Return, false, false, false, None); } else { press(&mut b, "va") }
+                until(&mut b, what, |b| b.current_url.contains("/s?"));
+                assert_eq!(rx.try_recv().unwrap().1.url, format!("https://e.org/s?{want}"), "{what}, intro: {enter}");
+            }
+        }
+    }
+
     #[test]
     fn covered_things_are_not_clicked_and_boxes_scroll_inside() {
         let (mut b, rx) = opened("<!doctype html><body style='margin:0'><a href=/debajo style='display:block;height:300px'>Debajo</a><div id=z style='position:fixed;top:0;left:0;width:400px;height:200px;overflow:auto;background:#fff'><p style='height:900px;margin:0'>Alto</p><button id=fin>Fin</button></div>");

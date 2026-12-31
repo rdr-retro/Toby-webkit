@@ -97,6 +97,9 @@ impl Fields {
     pub fn form_at(&self, handle: &str) -> Option<usize> {
         self.forms.iter().position(|f| f.handle == handle)
     }
+    pub fn control_at(&self, handle: &str) -> Option<usize> {
+        self.controls.iter().position(|c| !handle.is_empty() && c.handle == handle)
+    }
     /// La página ya sabe todo lo escrito: a partir de ahora manda ella.
     pub fn untouch(&mut self) { self.touched.clear() }
 
