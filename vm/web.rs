@@ -38,8 +38,24 @@ pub(crate) const UA_DESKTOP: &str = named!("Macintosh; Intel Mac OS X 10_15_7", 
 pub(crate) const UA_DESKTOP: &str = named!("X11; Linux x86_64", "");
 /// La forma corta de siempre en los teléfonos: no dice modelo ni versión.
 pub(crate) const UA_MOBILE: &str = named!("Linux; Android 10; K", "Mobile ");
-pub(crate) fn user_agent(viewport: (f32, f32)) -> &'static str {
-    if viewport.0 <= 600. { UA_MOBILE } else { UA_DESKTOP }
+/// Solo su nombre, sin el de nadie más: para sitios que piden que cada navegador
+/// diga quién es y no se haga pasar por otro.
+#[cfg(windows)]
+const OWN_DESKTOP: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) TobyNav/2.0";
+#[cfg(target_os = "macos")]
+const OWN_DESKTOP: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) TobyNav/2.0";
+#[cfg(not(any(windows, target_os = "macos")))]
+const OWN_DESKTOP: &str = "Mozilla/5.0 (X11; Linux x86_64) TobyNav/2.0";
+const OWN_MOBILE: &str = "Mozilla/5.0 (Linux; Android 10; K) Mobile TobyNav/2.0";
+/// Lo elige la persona en Ajustes, para todos los sitios por igual.
+static OWN_NAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[allow(dead_code)]
+pub(crate) fn own_name() -> bool { OWN_NAME.load(std::sync::atomic::Ordering::Relaxed) }
+#[allow(dead_code)]
+pub(crate) fn use_own_name(on: bool) { OWN_NAME.store(on, std::sync::atomic::Ordering::Relaxed) }
+pub(crate) fn user_agent(viewport: (f32, f32)) -> &'static str { name_for(own_name(), viewport.0 <= 600.) }
+fn name_for(own: bool, narrow: bool) -> &'static str {
+    match (own, narrow) { (true, true) => OWN_MOBILE, (true, false) => OWN_DESKTOP, (false, true) => UA_MOBILE, (false, false) => UA_DESKTOP }
 }
 
 #[derive(Debug, Clone)]
@@ -5153,6 +5169,10 @@ mod tests {
     fn toby_says_its_own_name() {
         for ua in [UA_DESKTOP, UA_MOBILE] { assert!(ua.starts_with("Mozilla/5.0 (") && ua.contains(" Chrome/143.0.0.0 ") && ua.ends_with("Safari/537.36 TobyNav/2.0"), "{ua}") }
         assert!(UA_MOBILE.contains("Mobile Safari") && !UA_MOBILE.contains("SM-"), "sin teléfonos inventados");
+        for narrow in [false, true] {
+            let ua = name_for(true, narrow);
+            assert!(ua.ends_with("TobyNav/2.0") && !["Chrome", "Safari", "AppleWebKit", "Gecko"].iter().any(|n| ua.contains(n)), "{ua}");
+        }
     }
 
     #[test]

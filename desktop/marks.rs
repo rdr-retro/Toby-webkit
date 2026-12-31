@@ -18,6 +18,16 @@ fn place() -> Option<PathBuf> {
     Some(base?.join("toby-nav").join("marcadores.txt"))
 }
 
+/// El nombre elegido en Ajustes: si existe el fichero, solo el propio.
+fn name_file() -> Option<PathBuf> { Some(place()?.with_file_name("nombre-propio")) }
+pub fn own_name_kept() -> bool { name_file().is_some_and(|f| f.exists()) }
+pub fn keep_own_name(on: bool) {
+    let Some(f) = name_file() else { return };
+    if !on { let _ = std::fs::remove_file(f); return }
+    if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+    let _ = std::fs::write(f, "si\n");
+}
+
 fn read(text: &str) -> Vec<(String, String)> {
     text.lines().filter_map(|l| l.split_once('\t')).map(|(u, n)| (u.to_owned(), n.to_owned())).collect()
 }

@@ -720,6 +720,13 @@ impl Browser {
         }
 
         // Solo desde los ajustes: una página no puede cerrar las sesiones de otras.
+        if resolved == chrome::NAME_URL {
+            if ask.from == chrome::SETTINGS_URL {
+                web::use_own_name(!web::own_name());
+                marks::keep_own_name(web::own_name());
+            }
+            return self.navigate(chrome::SETTINGS_URL, push_history, win);
+        }
         if resolved == chrome::FORGET_URL {
             if ask.from != chrome::SETTINGS_URL { return self.navigate(chrome::SETTINGS_URL, push_history, win) }
             vault::forget();
@@ -1509,6 +1516,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
         actual_size,
     );
     browser.marks = marks::Marks::load();
+    web::use_own_name(marks::own_name_kept());
     android::use_jar(&jar);
     vault::start();
     browser.navigate(&start_url, true, Some(&win));
@@ -1743,6 +1751,7 @@ fn start() -> i32 {
             return 2;
         }
     };
+    web::use_own_name(marks::own_name_kept());
     // Sin nadie delante, las páginas tienen que saberlo.
     web::live::driven(cli.screenshot.is_some() || cli.bench);
     if cli.self_test {
@@ -2251,6 +2260,15 @@ mod tests {
         let top = b.hit(100.0, chrome::TOP_PAD + 28.0).unwrap();
         assert_eq!(b.view.as_ref().unwrap().tree.elems[top].id, "l");
         b.render_frame();
+    }
+
+    #[test]
+    fn only_the_settings_page_changes_the_name() {
+        let mut b = test_browser();
+        assert!(chrome::local_about_html(chrome::SETTINGS_URL).unwrap().contains("Presentarse solo como TobyNav"));
+        b.open(android::Ask { url: chrome::NAME_URL.into(), from: "https://e.org/".into(), ..Default::default() }, true, None);
+        assert!(!web::own_name(), "una página no puede cambiarlo");
+        assert_eq!(b.current_url, chrome::SETTINGS_URL);
     }
 
     #[test]
