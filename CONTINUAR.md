@@ -34,7 +34,7 @@ Páginas para comparar antes y después, a 1000 y a 412 de ancho (Google no, ver
 
 ## Formularios
 
-`vm/forms.rs` reúne los controles y prepara la petición (GET, POST y multipart); `desktop/fields.rs` lleva lo escrito, el cursor y las listas. Se prueba sin ventana con `--escribe TEXTO`, que escribe en el primer campo y pulsa Intro. `TOBY_REGISTRO=1` enseña qué scripts fallan y `TOBY_REGISTRO=cajas`, además, las cajas colocadas.
+`vm/forms.rs` reúne los controles y prepara la petición (GET, POST y multipart); `desktop/fields.rs` lleva lo escrito, el cursor y las listas. Se prueba sin ventana con `--escribe TEXTO` (solo con `--features pruebas`), que escribe en el primer campo y pulsa Intro. `TOBY_REGISTRO=1` enseña qué scripts fallan y `TOBY_REGISTRO=cajas`, además, las cajas colocadas.
 
 Google: el formulario se envía bien y su script se ejecuta entero, pero responde con su página de «tráfico inusual» (captcha). No se disfraza el navegador para esquivarla. DuckDuckGo y Wikipedia sí dan resultados.
 
@@ -53,7 +53,7 @@ Pendiente: un módulo no ve las funciones de otro que lo pide a él hasta que es
 
 `web::open_live` abre la página en su hilo y devuelve una `OpenPage`: se le mandan sucesos (`live::Act`) y responde con la página cambiada (`live::Update`), con si deja hacer lo de siempre (seguir el enlace, enviar) y con lo que pide ella (`live::Wish`: foco, desplazarse, copiar). La ventana le cuenta dónde ha quedado cada elemento, el desplazamiento y el paso del ratón. Lo de otros sitios solo se lee con su permiso (CORS). Al salir de la página su hilo se para.
 
-`--pulsa TEXTO` (repetible) pulsa lo que tenga ese texto usando la ventana sin abrirla, y `--banco` mide los milisegundos por imagen. GitHub necesita `--wait 6000` para acabar de llenarse.
+Con `--features pruebas`, `--pulsa TEXTO` (repetible) pulsa lo que tenga ese texto usando la ventana sin abrirla, y `--banco` mide los milisegundos por imagen. GitHub necesita `--wait 6000` para acabar de llenarse.
 
 ## Marcos y trabajadores
 
@@ -100,6 +100,12 @@ Lo invisible (`visibility: hidden`, `opacity: 0`) ocupa su sitio y se mide; solo
 `embed/` hace de Toby una pieza de Rust (`toby-nav`, función `embed`): el mismo código, con `desktop/phone.rs` de ventana. ASTEROID la toma de este repositorio por su commit (`crates/vm/Cargo.toml`) y sus puertas están allí, en `crates/vm/src/toby.rs`. Al subir algo aquí que deba llegar a ASTEROID, hay que cambiar allí el `rev`. Ya no hay que llevar copias de `vm/`.
 
 El teclado de la pantalla solo sale si la persona ha tocado (`tapped`), y al salir se enseña el campo donde se escribe (`reveal_focus`).
+
+## Que un sitio se fíe
+
+Lo que pide Google a un navegador (guía de 2020): JavaScript, no ir incrustado en otra app, no automatizar, decir quién es y no tocar la conexión. Por eso pulsar y escribir desde la línea de órdenes solo existe con `--features pruebas`, y `navigator.webdriver` dice la verdad cuando no hay nadie delante. Falta: `SameSite`, HSTS, CSP entera, llaves de acceso, y ver qué echa en falta su página de acceso. Eso lo apunta `TOBY_ACCESO=1` como `[falta]`, `[atrapado]` y `[fallo]`, sin nada de lo que se escribe. Si rechazan a Toby, no se disfraza: se les escribe.
+
+31 de diciembre de 2026, primer intento de Raúl: el campo no recibía el clic (en una caja flexible, `z-index` vale aunque no haya posición: `Geometry.lifted`). Con eso se pulsa «Siguiente», su script acaba y responde «No se ha podido iniciar sesión». Su página comprueba si el navegador es el que dice (`window.chrome`, `userAgentData`, `Navigator.gpu`, `BluetoothRemoteGATTService`, `StorageBucket`…) y si lo maneja un programa. Que diga Chrome sin serlo puede ser la causa, pero no está demostrado. No se fingen esas piezas. Las que sí tiene sentido hacer de verdad: `PublicKeyCredential`, `CompressionStream`, `cookieStore`, `Permissions`, `Animation`, `SVGUseElement`.
 
 ## Con qué nombre se presenta
 

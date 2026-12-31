@@ -214,6 +214,9 @@ pub fn helper(vm: &mut Vm, realm: u16, name: &str) -> Res { let h = vm.realms[re
 fn with<T>(vm: &mut Vm, realm: u16, f: impl FnOnce(&mut Vm) -> T) -> T { let old = std::mem::replace(&mut vm.realm, realm); let r = f(vm); vm.realm = old; r }
 
 fn clock(vm: &mut Vm) -> f64 { let p = page(vm); p.start.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0) + p.skip }
+/// Lo maneja un programa y no una persona: `navigator.webdriver`.
+static DRIVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn driven(on: bool) { DRIVEN.store(on, std::sync::atomic::Ordering::Relaxed) }
 /// `TOBY_ACCESO=1`: qué ocurre al iniciar sesión, sin nada de lo que se escribe.
 /// No apunta teclas, campos, cuerpos de peticiones ni cookies, y de las
 /// direcciones quita todo lo que pueda ser una clave.
@@ -311,6 +314,7 @@ fn host(vm: &mut Vm, h: Id) {
         Ok(said.map_or(Null, |s| js(&s)))
     });
     on!("current", 0, |vm, _| { let n = world(vm).current; Ok(n.map_or(Null, |n| wrap(vm, n))) });
+    on!("driven", 0, |_, _| Ok(Bool(DRIVEN.load(std::sync::atomic::Ordering::Relaxed))));
     on!("agent", 0, |vm, _| { let v = page(vm).view; Ok(js(crate::android::agent(v))) });
     on!("cores", 0, |_, _| Ok(Num(std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) as f64)));
     on!("view", 0, |vm, _| { let v = room(vm); Ok(vm.array(vec![Num(v.0 as f64), Num(v.1 as f64)])) });
@@ -683,7 +687,7 @@ fn run_script(vm: &mut Vm, i: N, code: &str, file: &str) -> bool {
 fn finish(vm: &mut Vm, r: Res<()>) -> bool {
     match r {
         Ok(()) => true,
-        Err(Err::Throw(e)) => { if vm.missing.is_some() { let t = vm.describe(&e); eprintln!("  [fallo] {t}") } vm.nest += 1; let held = vm.held.len(); vm.held.push(e.clone()); let f = helper(vm, vm.realm, "report"); if let Ok(f) = f { let _ = vm.call(&f, &Undef, &[e]); } vm.held.truncate(held); vm.nest -= 1; false }
+        Err(Err::Throw(e)) => { if vm.missing.is_some() { let t = vm.describe(&e); vm.remark("fallo", &t) } vm.nest += 1; let held = vm.held.len(); vm.held.push(e.clone()); let f = helper(vm, vm.realm, "report"); if let Ok(f) = f { let _ = vm.call(&f, &Undef, &[e]); } vm.held.truncate(held); vm.nest -= 1; false }
         Err(Err::Stop(m)) => { note(vm, m.to_owned()); vm.jobs.clear(); page(vm).failed = true; false }
         Err(_) => false,
     }

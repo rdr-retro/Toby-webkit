@@ -332,6 +332,20 @@ impl View {
         field_at(&self.seen, x, y).filter(|r| r.control < self.fields.controls.len() && owner == Some(r.control))
     }
 
+    /// Para el registro de inicio de sesión: qué hay donde se ha pulsado, de
+    /// arriba abajo. Etiquetas y estilo, nunca lo que dicen.
+    fn note_click(&self, x: f32, y: f32) {
+        let Some(v) = &self.view else { return };
+        let ready = self.fields_page == self.page_id;
+        web::live::diary("clic", &format!("página lista: {ready}, abierta: {}, esperando: {}", self.open.is_some(), self.waiting.is_some()));
+        for (r, n) in self.hits.iter().rev().filter(|(r, _)| x >= r.0 && x <= r.2 && y >= r.1 && y <= r.3).take(9) {
+            let e = &v.tree.elems[*n];
+            let g = &e.style.layout;
+            let field = e.control.map(|c| { let c = &self.fields.controls[c]; format!(" campo {} apagado {} solo-lectura {}", c.kind, c.disabled, c.readonly) }).unwrap_or_default();
+            web::live::diary("clic", &format!("  {} n{} mide {:.0} por {:.0} pos {} z {} opacidad {} encima {}{field}", e.tag, e.handle.len(), r.2 - r.0, r.3 - r.1, g.position, g.z_index, g.opacity, g.top));
+        }
+    }
+
     /// Elemento que se ve en ese sitio.
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
         if self.fields_page != self.page_id { return None }
@@ -350,6 +364,7 @@ impl View {
         // Arrastrar para elegir texto no es pulsar lo que haya debajo.
         let from = self.pressed.1;
         if self.pick.as_ref().is_some_and(|p| p.dragging && !p.is_empty()) && (x - from.0).hypot(y - from.1) > 5.0 { return }
+        if web::live::watching() { self.note_click(x, y) }
         let Some(n) = self.hit(x, y) else { return };
         let Some(link) = self.view.as_ref().map(|v| v.tree.elems[n].link.clone()) else { return };
         let field = self.live_field(x, y).filter(|r| pressed == Some(r.control)).map(|r| (r.control, r.elem.map(|_| r.area)));

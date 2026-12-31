@@ -18,6 +18,8 @@ path = "desktop/main.rs"
 [features]
 # Dentro de otro programa: ver `embed/`.
 embed = []
+# Pulsar y escribir solo, desde la línea de órdenes. Nunca en la versión normal.
+pruebas = []
 
 [dependencies]
 ab_glyph = "0.2.33"

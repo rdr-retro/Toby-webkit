@@ -937,6 +937,7 @@ fn fresh_style(path: &[&Element], parent: &Style, matching: &[&Rule], rules: &cs
     if let (Some(name), true) = (&style.layout.motion.0, style.layout.motion.1) {
         if let Some(end) = rules.end_of(name) { let end = end.to_vec(); for first in [false, true] { apply_decls(&mut style, &end, density, parent, first) } }
     }
+    style.layout.lifted = style.layout.z_set && style.layout.position == 0 && matches!(parent.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
     if let Some(n) = el.attr(MODAL).and_then(|n| n.parse::<i32>().ok()) {
         // Arriba del todo, diga lo que diga su `z-index`.
         let g = &mut style.layout;

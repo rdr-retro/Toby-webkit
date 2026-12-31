@@ -102,6 +102,9 @@ pub(crate) struct Geometry {
     pub z_index: i32,
     /// Tiene número propio: sus capas de dentro no se mezclan con las de fuera.
     pub z_set: bool,
+    /// Hijo de una caja flexible o de una rejilla: su `z-index` vale aunque no
+    /// tenga posición.
+    pub lifted: bool,
     /// dx, dy, blur, color de la primera sombra.
     pub shadow: Option<(f32, f32, f32, u32)>,
     /// Todas las sombras de fuera: dx, dy, borroso, lo que crece y color.
@@ -184,7 +187,7 @@ impl Default for Geometry {
             column: false, gap: 0., justify: 0, items: 0, valign: 0,
             fill: None, italic: false, pre: false, position: 0,
             inset: [None; 4], inset_pct: [None; 4], opacity: 1.,
-            hidden: false, top: false, overflow_hidden: false, scrolls: false, untouchable: false, pointer: false, max_height: None,
+            hidden: false, top: false, lifted: false, overflow_hidden: false, scrolls: false, untouchable: false, pointer: false, max_height: None,
             flex_grow: 0., flex_shrink: 1., align_self: 0, order: 0,
             z_index: 0, z_set: false, shadow: None, translate: (0., 0.),
             translate_pct: (0., 0.), weight: 0, letter: 0., rotate: 0., scale: (1., 1.), shadows: Vec::new(), insets: Vec::new(), letters: 20., origin: (0.5, 0.5), origin_px: (0., 0.), bare: false, shrinks: false, motion: (None, false), no_pick: false, clipped: [false; 2], wrap: false, min_pct: None, 

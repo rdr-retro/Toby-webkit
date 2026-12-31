@@ -1089,8 +1089,11 @@ fn parse_cli() -> Result<Cli, String> {
                 let w = args.next().ok_or("--wait requiere milisegundos")?;
                 cli.wait_ms = w.parse::<u64>().map_err(|_| "--wait invalido")?;
             }
+            #[cfg(feature = "pruebas")]
             "--escribe" => cli.typed = Some(args.next().ok_or("--escribe requiere un texto")?),
+            #[cfg(feature = "pruebas")]
             "--pulsa" => cli.presses.push(args.next().ok_or("--pulsa requiere un texto")?),
+            #[cfg(feature = "pruebas")]
             "--hasta" => std::env::set_var("TOBY_HASTA", args.next().ok_or("--hasta requiere un trozo de dirección")?),
             // La página viva, como en la ventana, y no solo su primera imagen.
             "--viva" => cli.alive = true,
@@ -1098,7 +1101,7 @@ fn parse_cli() -> Result<Cli, String> {
             "--self-test" => cli.self_test = true,
             "-h" | "--help" => {
                 println!(
-                    "asteroid-desktop [URL]\n  --screenshot out.png [--size WxH] [--wait MS] [--escribe TEXTO] [--pulsa TEXTO]... [--viva] [URL]\n  --self-test"
+                    "asteroid-desktop [URL]\n  --screenshot out.png [--size WxH] [--wait MS] [--viva] [URL]\n  --self-test"
                 );
                 std::process::exit(0);
             }
@@ -1139,6 +1142,9 @@ fn run_headless_screenshot(
     let vp = page_room(size, chrome::TOP_PAD);
     let (mut page, mut final_url) = android::load(url, &jar, vp, |_, _| {})?;
     let mut filled = Fields::new(&page.sending, &page.controls);
+    #[cfg(not(feature = "pruebas"))]
+    let _ = typed;
+    #[cfg(feature = "pruebas")]
     if let Some(text) = typed {
         // Como a mano: se escribe en el primer campo que se ve y se pulsa Intro.
         filled.autofocus();
@@ -1282,6 +1288,9 @@ fn run_presses(url: &str, out: &Path, size: (u32, u32), wait_ms: u64, presses: &
         chrome::resize_drawer(w, size.0 as f32);
         pump(&mut b, wait_ms);
     }
+    #[cfg(not(feature = "pruebas"))]
+    let _ = (presses, typed);
+    #[cfg(feature = "pruebas")]
     for text in presses {
         let view = b.view.as_ref().ok_or("sin página")?;
         let has = |n: usize| {
@@ -1311,6 +1320,7 @@ fn run_presses(url: &str, out: &Path, size: (u32, u32), wait_ms: u64, presses: &
         pump(&mut b, wait_ms);
         println!("Pulsado «{text}» en {x:.0},{y:.0}: {}", b.current_url);
     }
+    #[cfg(feature = "pruebas")]
     if let Some(text) = typed {
         if b.fields.focus.as_ref().is_none_or(|f| !b.fields.controls[f.control].writable()) {
             let first = b.seen.iter().find(|r| r.elem.is_some() && b.fields.controls[r.control].writable()).map(|r| r.control);
@@ -1733,6 +1743,8 @@ fn start() -> i32 {
             return 2;
         }
     };
+    // Sin nadie delante, las páginas tienen que saberlo.
+    web::live::driven(cli.screenshot.is_some() || cli.bench);
     if cli.self_test {
         if let Err(e) = run_self_test() {
             eprintln!("Self-test fallo: {e}");
@@ -2213,6 +2225,32 @@ mod tests {
         b.v.reveal_focus();
         b.render_frame();
         assert!((300.0..=366.0).contains(&low(&b)), "{}", low(&b));
+    }
+
+    #[test]
+    fn pages_know_if_nobody_is_there() {
+        // En la ventana hay una persona; en las capturas, un programa.
+        let (mut b, _rx) = alive("<p id=o></p><script>o.textContent='solo: '+navigator.webdriver</script>");
+        until(&mut b, "solo: false", |b| says(b, "solo: false"));
+        web::live::driven(true);
+        let (mut c, _rx) = alive("<p id=o></p><script>o.textContent='solo: '+navigator.webdriver</script>");
+        web::live::driven(false);
+        until(&mut c, "solo: true", |b| says(b, "solo: true"));
+    }
+
+    #[test]
+    fn a_field_in_a_row_rises_with_its_number() {
+        // Como los campos de acceso: el campo va antes, y encima lleva dos capas
+        // que no se ven. Su `z-index` vale por estar en una caja flexible.
+        let (mut b, _rx) = alive("<body style='margin:0'><div style='display:flex;position:relative;width:300px;height:56px'><input id=q style='z-index:1;flex:1;border:0'><div style='position:absolute;inset:0;opacity:0;background:#000'></div><div id=l style='position:absolute;inset:0'></div></div><p id=o></p><script>q.onfocus=function(){o.textContent='con foco'}</script>");
+        b.handle_mouse_down(100.0, chrome::TOP_PAD + 28.0);
+        b.handle_mouse_up(100.0, chrome::TOP_PAD + 28.0, None);
+        until(&mut b, "con foco", |b| says(b, "con foco"));
+        // Sin caja flexible, como siempre: tapa lo que tiene posición.
+        let (mut b, _rx) = alive("<body style='margin:0'><div style='position:relative;width:300px;height:56px'><input id=q style='z-index:1;width:300px;height:56px;border:0'><div id=l style='position:absolute;inset:0'></div></div>");
+        let top = b.hit(100.0, chrome::TOP_PAD + 28.0).unwrap();
+        assert_eq!(b.view.as_ref().unwrap().tree.elems[top].id, "l");
+        b.render_frame();
     }
 
     #[test]

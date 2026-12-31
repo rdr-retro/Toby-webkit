@@ -611,18 +611,18 @@ fn paint(&mut self, idx: usize, base_x: f32, base_y: f32, shift: f32, depth: usi
     }
 
     if !b.anon && !b.holder && (g.clipped[0] && matches!(g.position, 2 | 3) || g.clipped[1]) { return }
-    if !b.anon && !b.holder && depth > 0 && (g.position != 0 && g.z_index >= 0 || g.position == 3 || g.opacity < 1.0 || turned(g) || !g.mask.is_empty()) {
+    if !b.anon && !b.holder && depth > 0 && ((g.position != 0 || g.lifted) && g.z_index >= 0 || g.position == 3 || g.opacity < 1.0 || turned(g) || !g.mask.is_empty()) {
         if g.top {
             let (y, shift) = if g.position == 3 { (base_y + shift, 0.0) } else { (base_y, shift) };
             self.tops.push(Layer { idx, x: base_x, y, shift, z: g.z_index, turn: b.node, clips: self.canvas.clips().outer(), around });
             return;
         }
         let (y, shift, clips) = if g.position == 3 { (base_y + shift, 0.0, self.canvas.clips().outer()) } else { (base_y, shift, self.canvas.clips()) };
-        self.layers.push(Layer { idx, x: base_x, y, shift, z: if g.position == 0 { 0 } else { g.z_index }, turn: b.node, clips, around });
+        self.layers.push(Layer { idx, x: base_x, y, shift, z: if g.position == 0 && !g.lifted { 0 } else { g.z_index }, turn: b.node, clips, around });
         return;
     }
     // Con número propio, fija o transparente, reparte sus capas ella misma.
-    let own = !b.anon && !b.holder && depth == 0 && (g.position != 0 && g.z_set || matches!(g.position, 3 | 4) || g.opacity < 1.0 || turned(g) || !g.mask.is_empty());
+    let own = !b.anon && !b.holder && depth == 0 && (g.position != 0 && g.z_set || g.lifted || matches!(g.position, 3 | 4) || g.opacity < 1.0 || turned(g) || !g.mask.is_empty());
     let first = self.layers.len();
     let mut bx = base_x + b.x;
     let mut by = base_y + b.y;

@@ -98,7 +98,7 @@ impl Vm {
     pub fn new_bare() -> Self {
         let mut heap = Heap::default();
         heap.limit = 60_000;
-        Vm { heap, names: Names::new(), stack: Vec::with_capacity(4096), frames: Vec::with_capacity(1024), realms: vec![], vacant: vec![], kind_names: ["undefined", "object", "boolean", "number", "string", "symbol", "bigint", "function"].map(|k| (k, js(k))).to_vec(), realm: 0, jobs: VecDeque::new(), steps: u64::MAX, until: Instant::now() + Duration::from_secs(3600), held: vec![], nest: 0, last_match: None, data: Box::new(()), extra_roots: None, lost: vec![], files: Default::default(), importer: None, named: None, empty: Str::latin(b""), raw: false, zone: super::lib::madrid, zone_name: "Europe/Madrid", missing: MISSING.get_or_init(|| std::env::var_os("TOBY_REGISTRO").is_some_and(|v| v == "faltas")).then(Default::default), seed: 0 }
+        Vm { heap, names: Names::new(), stack: Vec::with_capacity(4096), frames: Vec::with_capacity(1024), realms: vec![], vacant: vec![], kind_names: ["undefined", "object", "boolean", "number", "string", "symbol", "bigint", "function"].map(|k| (k, js(k))).to_vec(), realm: 0, jobs: VecDeque::new(), steps: u64::MAX, until: Instant::now() + Duration::from_secs(3600), held: vec![], nest: 0, last_match: None, data: Box::new(()), extra_roots: None, lost: vec![], files: Default::default(), importer: None, named: None, empty: Str::latin(b""), raw: false, zone: super::lib::madrid, zone_name: "Europe/Madrid", missing: MISSING.get_or_init(|| std::env::var_os("TOBY_REGISTRO").is_some_and(|v| v == "faltas") || super::page::watching()).then(Default::default), seed: 0 }
     }
 
     /// Número al azar entre 0 y 1.
@@ -171,7 +171,7 @@ impl Vm {
             out += &if name.is_empty() { format!("\n    at {place}") } else { format!("\n    at {name} ({place})") };
         }
         // También los que la página atrapa y se calla.
-        if self.missing.is_some() { eprintln!("  [atrapado] {}", out.replace('\n', " ")) }
+        if self.missing.is_some() { self.remark("atrapado", &out.replace('\n', " | ")) }
         self.hide(i, k::stack, js(&out));
     }
     pub fn type_error<T>(&mut self, m: &str) -> Res<T> { let e = self.error(p::TypeError, m); thrown(e) }
@@ -355,11 +355,24 @@ impl Vm {
         Ok(r)
     }
     /// Apunta una falta. Solo cuenta lo que es de la página, no sus objetos.
+    /// Apunta algo una sola vez. Al iniciar sesión, por el registro que no
+    /// enseña nada de la persona.
+    pub fn remark(&mut self, kind: &str, text: &str) {
+        if !super::page::watching() { return eprintln!("  [{kind}] {text}") }
+        let Some(m) = &mut self.missing else { return };
+        // Un mensaje escrito por la página podría llevar algo de la persona: de
+        // esos solo se dice de qué clase es y dónde.
+        const OURS: [&str; 9] = ["Cannot ", " is not a function", " is not defined", " is not a constructor", " is not iterable", "Failed to ", "before initialization", "Unexpected ", "Maximum call stack"];
+        let own = kind == "falta" || OURS.iter().any(|k| text.split(" | ").next().unwrap_or("").contains(k));
+        let hidden = format!("{} (mensaje de la página) {}", text.split(':').next().unwrap_or("").chars().filter(|c| c.is_ascii_alphabetic()).take(24).collect::<String>(), text.split_once(" | ").map_or("", |t| t.1));
+        let text = if own { text } else { &hidden };
+        if m.len() < 3000 && m.insert(format!("{kind}: {text}")) { super::page::diary(kind, text) }
+    }
     fn miss(&mut self, start: Id, key: Key) {
         if self.missing.is_none() || self.names.is_symbol(key) || key.index().is_some() { return }
         let Some(kind) = self.host_kind(start) else { return };
         let t = format!("{kind}.{}", self.names.text(key));
-        if let Some(m) = &mut self.missing { if t.len() < 60 && m.len() < 3000 && m.insert(t.clone()) { eprintln!("  [falta] {t}") } }
+        if let Some(m) = &mut self.missing { if t.len() < 60 && m.len() < 3000 && m.insert(t.clone()) { self.remark("falta", &t) } }
     }
     fn host_kind(&self, i: Id) -> Option<String> {
         if self.realms.iter().any(|r| r.global == i) { return Some("window".into()) }
