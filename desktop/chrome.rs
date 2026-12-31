@@ -43,7 +43,9 @@ const TOOL_STEP: f32 = 34.0;
 const TOOLS: [MenuAction; 4] = [MenuAction::Back, MenuAction::Forward, MenuAction::Star, MenuAction::Reload];
 /// Bookmark rows of the drawer.
 const MARK_H: f32 = 40.0;
-const MARKS_TOP: f32 = MENU_TOP + 2.0 * ROW_H + 34.0;
+/// Inicio, Ajustes y, donde hay otros navegadores que abrir, el tercero.
+const ROWS: usize = if cfg!(target_os = "android") { 2 } else { 3 };
+const MARKS_TOP: f32 = MENU_TOP + ROWS as f32 * ROW_H + 34.0;
 
 const MENU_TOP: f32 = 22.0 + TAB_BAR_H;
 const MENU_SIDE: f32 = 12.0;
@@ -594,6 +596,8 @@ pub enum MenuAction {
     ResizeDrawer,
     Home,
     Settings,
+    /// La página de ahora, en el navegador del sistema.
+    Outside,
     NewTab,
     ShowTabs,
     CloseTabsView,
@@ -865,6 +869,9 @@ pub fn action_at(
     } else if inside(row_rect(win_w, 1), x, y) {
         return MenuAction::Settings;
     }
+    if ROWS > 2 && inside(row_rect(win_w, 2), x, y) {
+        return MenuAction::Outside;
+    }
 
     let (pill, tb) = footer_rects(win_w, win_h);
     if inside(pill, x, y) {
@@ -1023,10 +1030,11 @@ fn draw_menu_rows(
     canvas: &mut Canvas,
     fonts: &FontBook,
     win_w: f32,
+    web: bool,
     mouse: (f32, f32),
 ) {
     let key = FontKey::new(17.0, false, false, false);
-    for i in 0..2 {
+    for i in 0..ROWS {
         let r = row_rect(win_w, i);
         let pad_r = (r.0 + 8.0, r.1 + 4.0, (r.2 - 16.0).max(1.0), r.3 - 8.0);
         if inside(pad_r, mouse.0, mouse.1) {
@@ -1049,6 +1057,16 @@ fn draw_menu_rows(
                     (r.1, r.3),
                     (r.2 - 16.0 - 24.0 - 18.0 - 16.0).max(1.0),
                 );
+            }
+            2 => {
+                // Una ventana y una flecha que sale de ella. Gris si no hay nada que abrir.
+                let ink = if web { INK } else { 0x4d00_0000 | INK & 0xff_ffff };
+                let mut pb = PathBuilder::new();
+                for line in [&[(11.0, 5.0), (4.0, 5.0), (4.0, 20.0), (19.0, 20.0), (19.0, 13.0)][..], &[(14.0, 4.0), (20.0, 4.0), (20.0, 10.0)], &[(20.0, 4.0), (11.0, 13.0)]] {
+                    for (n, p) in line.iter().enumerate() { let (x, y) = (icon_x + p.0, icon_y + p.1); if n == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) } }
+                }
+                if let Some(p) = pb.finish() { canvas.stroke_path(&p, ink, 1.8) }
+                draw_label(canvas, fonts, key, ink, "Otro navegador", icon_x + 42.0, (r.1, r.3), (r.2 - 74.0).max(1.0));
             }
             _ => {
                 if let Some(p) = settings_icon_path(icon_x, icon_y, 24.0) {
@@ -1212,13 +1230,14 @@ pub fn draw_drawer(
     win_h: f32,
     tabs_view: bool,
     tabs: &[(String, bool)],
+    web: bool,
     mouse: (f32, f32),
 ) {
     canvas.fill_rect(0.0, 0.0, win_w, win_h, 0xffff_ffff);
     if tabs_view {
         draw_tabs_view(canvas, fonts, win_w, win_h, tabs, mouse);
     } else {
-        draw_menu_rows(canvas, fonts, win_w, mouse);
+        draw_menu_rows(canvas, fonts, win_w, web, mouse);
     }
     draw_footer(canvas, fonts, win_w, win_h, tabs_view, mouse);
 }
@@ -1443,7 +1462,7 @@ pub fn compose_frame(
         return out;
     }
 
-    draw_drawer(&mut out, fonts, w as f32, h as f32, tabs_view, tabs, mouse);
+    draw_drawer(&mut out, fonts, w as f32, h as f32, tabs_view, tabs, bar.star.is_some(), mouse);
     if !tabs_view {
         draw_marks(&mut out, fonts, (w as f32, h as f32), &bar.marks, mouse);
     }
@@ -1516,6 +1535,7 @@ mod tests {
             action_at(70.0, MENU_TOP + ROW_H + 29.0, w, h, 1.0, true, false, 1),
             MenuAction::Settings
         );
+        assert_eq!(action_at(70.0, MENU_TOP + 2.0 * ROW_H + 29.0, w, h, 1.0, true, false, 1), MenuAction::Outside);
         // Footer blue pill and tabs circle.
         let (pill, tb) = footer_rects(w, h);
         assert_eq!(

@@ -619,6 +619,13 @@ impl Browser {
                 self.menu.close();
                 self.navigate(chrome::SETTINGS_URL, true, win);
             }
+            MenuAction::Outside => {
+                if let Some(mut c) = outside(&self.v.current_url) {
+                    self.menu.close();
+                    // Aparte: el otro navegador puede tardar en abrirse.
+                    std::thread::spawn(move || if let Err(e) = c.status() { eprintln!("no se ha podido abrir otro navegador: {e}") });
+                }
+            }
             MenuAction::NewTab => self.new_tab(win),
             MenuAction::ShowTabs => self.menu.toggle_tabs_view(),
             MenuAction::CloseTabsView => self.menu.hide_tabs_view(),
@@ -1125,6 +1132,16 @@ fn parse_cli() -> Result<Cli, String> {
         }
     }
     Ok(cli)
+}
+
+/// Lo que abre una página en el navegador del sistema. Solo páginas de la web: ni
+/// ficheros ni otros programas. La dirección va como un argumento, sin intérprete.
+fn outside(url: &str) -> Option<std::process::Command> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.chars().any(|c| c.is_control() || c == ' ' || c == '"') { return None }
+    let (program, before): (&str, &[&str]) = if cfg!(windows) { ("rundll32", &["url.dll,FileProtocolHandler"]) } else if cfg!(target_os = "macos") { ("open", &[]) } else { ("xdg-open", &[]) };
+    let mut c = std::process::Command::new(program);
+    c.args(before).arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    Some(c)
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32), String> {
@@ -2076,6 +2093,13 @@ mod tests {
         press(&mut b, "va");
         until(&mut b, "envío", |b| b.current_url.contains("/s?"));
         assert_eq!(rx.try_recv().unwrap().1.url, "https://e.org/s?q=ABCd&c=on&r=2");
+    }
+
+    #[test]
+    fn only_web_pages_open_in_another_browser() {
+        let c = outside("https://e.org/a?b=1&c=$(x);y").unwrap();
+        assert_eq!(c.get_args().last().unwrap(), "https://e.org/a?b=1&c=$(x);y");
+        for u in ["about:inicio", "file:///etc/passwd", "javascript:alert(1)", "data:text/html,x", "-h", "https://e.org/ x", ""] { assert!(outside(u).is_none(), "{u}") }
     }
 
     /// Lo que rellena la página justo antes de enviar tiene que ir en el envío.
