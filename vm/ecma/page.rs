@@ -130,7 +130,9 @@ struct World {
     origin: String, opaque: bool,
     /// Un marco con `sandbox` puede no dejar que haya scripts.
     mute: bool,
-    cookies: String, size: (f32, f32), quirks: bool,
+    /// Solo para la representación sin red. En vivo manda la sesión compartida.
+    cookies: String,
+    size: (f32, f32), quirks: bool,
     /// Su marco ya muestra otra cosa.
     dead: bool,
     /// Una interacción puede abrir una ventana durante unos segundos. Una vez
@@ -161,6 +163,7 @@ pub struct Page {
     skip: f64,
     depth: u8,
     pub effects: ScriptEffects,
+    cookie_writes: u8,
     pub segments: Vec<(String, Vec<u8>)>,
     pub log: Vec<String>,
     pub wishes: Vec<Wish>,
@@ -328,18 +331,32 @@ fn host(vm: &mut Vm, h: Id) {
     on!("ratio", 0, |vm, _| Ok(Num(if page(vm).view.0 <= 600.0 { 2.0 } else { 1.0 })));
     on!("media", 1, |vm, c| { let q = vm.text(&c.a(vm, 0))?; let v = room(vm); Ok(Bool(crate::web::css_selectors::media(&q, v))) });
     on!("cookie", 1, |vm, c| {
-        if c.n == 0 { let t = world(vm).cookies.clone(); return Ok(js(&t)) }
+        let live = page(vm).live;
+        if c.n == 0 {
+            let w = world(vm);
+            if w.opaque { return Ok(js("")) }
+            if !live { return Ok(js(&w.cookies)) }
+            if net::origin(&w.url).as_ref() != Some(&w.origin) { return Ok(js("")) }
+            return Ok(js(&crate::android::page_cookies(&w.url)))
+        }
         let v = vm.text(&c.a(vm, 0))?;
         if world(vm).opaque { return Ok(Undef) }
-        if v.len() > 4096 || v.chars().any(char::is_control) || page(vm).effects.cookies.len() >= 64 { return Ok(Undef) }
+        if v.len() > 4096 || v.chars().any(char::is_control) || page(vm).cookie_writes >= 64 { return Ok(Undef) }
         let Some((name, _)) = v.split(';').next().unwrap_or("").split_once('=') else { return Ok(Undef) };
+        page(vm).cookie_writes += 1;
+        if live {
+            // Una petición síncrona puede salir antes de acabar este mismo script.
+            let w = world(vm);
+            if net::origin(&w.url).as_ref() == Some(&w.origin) { crate::android::store_cookies(&w.url, &[v]) }
+            return Ok(Undef)
+        }
         let name = name.trim().to_owned();
         let old = v.to_ascii_lowercase().split(';').skip(1).any(|a| { let a = a.trim(); a.strip_prefix("max-age=").is_some_and(|n| n.trim().parse::<i64>().is_ok_and(|n| n <= 0)) || a.strip_prefix("expires=").is_some_and(|d| d.contains("1970") || d.contains("-70 ")) });
         let p = world(vm);
         let mut list: Vec<String> = p.cookies.split("; ").filter(|x| !x.is_empty() && x.split('=').next() != Some(&name)).map(str::to_owned).collect();
         if !old { list.push(v.split(';').next().unwrap_or("").trim().to_owned()) }
         p.cookies = list.join("; ");
-        if vm.realm == 0 { page(vm).effects.cookies.push(v) } else if page(vm).live { let u = world(vm).url.clone(); crate::android::store_cookies(&u, &[v]) }
+        if vm.realm == 0 { page(vm).effects.cookies.push(v) }
         Ok(Undef)
     });
     on!("go", 1, |vm, c| { let u = vm.text(&c.a(vm, 0))?; go(vm, u); Ok(Undef) });
@@ -820,8 +837,7 @@ fn place_of(vm: &mut Vm, url: &str, host: Option<N>) -> World {
         w.size = frame_size(vm, h);
         w.told = w.size;
         if w.opaque && (w.origin.is_empty() || dom(vm).attr(h, "sandbox").is_some()) { w.origin = lonely(vm) }
-        if page(vm).live && !w.opaque { w.cookies = crate::android::page_cookies(url) }
-    } else { w.opaque = own.is_none(); w.origin = match own { Some(o) => o, None => lonely(vm) }; w.size = page(vm).view; if page(vm).live { w.cookies = crate::android::page_cookies(url) } }
+    } else { w.opaque = own.is_none(); w.origin = match own { Some(o) => o, None => lonely(vm) }; w.size = page(vm).view; }
     w
 }
 /// Lo que mide la caja de un marco; antes de colocarla, lo que pide.
@@ -1546,7 +1562,7 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
         let p = page(vm);
         let effects = std::mem::take(&mut p.effects);
         let wishes = std::mem::take(&mut p.wishes);
-        if !effects.cookies.is_empty() { let u = page(vm).worlds[0].url.clone(); crate::android::store_cookies(&u, &effects.cookies) }
+        p.cookie_writes = 0;
         let acts = effects.navigation.is_some() || effects.submit.is_some() || !wishes.is_empty();
         let ver = dom(vm).version;
         let changed = shown != Some(ver);

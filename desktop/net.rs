@@ -329,23 +329,17 @@ impl Asker<'_> {
         let near = split_url(self.from).is_some_and(|(_, _, host)| site_of(&host) == site_of(&r.domain));
         near || match limits().get(&limit_name(r)) { Some(3) => r.secure, Some(2) => false, Some(_) => self.top && !self.post, None => self.top }
     }
-    fn jar(&self, text: &str) -> String { serialize_refs(&parse_jar_text(text).iter().filter(|r| self.may(r)).collect::<Vec<_>>()) }
+    fn jar(&self, rows: &[CookieRow]) -> String { serialize_refs(&rows.iter().filter(|r| self.may(r)).collect::<Vec<_>>()) }
 }
 fn unique() -> u64 { static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
 
+fn page_path(url: &str) -> &str {
+    url.split_once("://").and_then(|(_, rest)| rest.split(['?', '#']).next())
+        .and_then(|r| r.find('/').map(|i| &r[i..])).unwrap_or("/")
+}
+
 fn default_path_of(url: &str) -> String {
-    if let Some(sep) = url.find("://") {
-        let rest = &url[sep + 3..];
-        let after_auth = &rest[rest.find('/').unwrap_or(rest.len())..];
-        let end = after_auth.find(['?', '#']).unwrap_or(after_auth.len());
-        let path = &after_auth[..end];
-        let dir = path.rfind('/').map(|i| &path[..i]).unwrap_or("");
-        if dir.is_empty() {
-            return "/".to_owned();
-        }
-        return dir.to_owned();
-    }
-    "/".to_owned()
+    page_path(url).rsplit_once('/').map(|(dir, _)| dir).filter(|dir| !dir.is_empty()).unwrap_or("/").to_owned()
 }
 
 pub fn valid(url: &str) -> bool {
@@ -430,48 +424,65 @@ fn gone(pid: u32, e: &fs::DirEntry) -> bool {
     e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > Duration::from_secs(2 * 86400)))
 }
 
-/// Fichero de cookies de esta sesión. Se cambia de uno en uno.
-static JAR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// La red y los documentos abiertos ven las mismas cookies. El fichero lo
+/// necesita curl, pero leer document.cookie no debe tocar el disco.
+struct Jar { path: PathBuf, rows: Vec<CookieRow> }
+static JAR: std::sync::Mutex<Option<Jar>> = std::sync::Mutex::new(None);
+
+impl Jar {
+    fn open(path: &Path) -> Self {
+        Self { path: path.to_owned(), rows: parse_jar_text(&fs::read_to_string(path).unwrap_or_default()) }
+    }
+    fn save(&mut self, rows: Vec<CookieRow>) {
+        if self.rows == rows { return }
+        let _ = fs::write(&self.path, serialize_jar(&rows));
+        self.rows = rows;
+    }
+}
 
 pub fn use_jar(path: &Path) {
-    *JAR.lock().unwrap() = Some(path.to_owned());
+    let mut jar = JAR.lock().unwrap();
+    if jar.as_ref().is_none_or(|j| j.path != path) { *jar = Some(Jar::open(path)) }
+}
+
+/// Las imágenes pueden usar una copia aparte de la sesión.
+fn with_jar<T>(path: &Path, f: impl FnOnce(&mut Jar) -> T) -> T {
+    let mut jar = JAR.lock().unwrap();
+    if let Some(j) = jar.as_mut().filter(|j| j.path == path) { return f(j) }
+    f(&mut Jar::open(path))
 }
 
 /// Cookies que puede leer un script de esa página: las de servidor no.
 pub fn page_cookies(url: &str) -> String {
     let jar = JAR.lock().unwrap();
-    let (Some(path), Some((scheme, _, host))) = (jar.as_ref(), split_url(url)) else { return String::new() };
-    let page = url.split("://").nth(1).and_then(|r| r.find('/').map(|i| &r[i..])).unwrap_or("/");
-    let page = page.split(['?', '#']).next().unwrap_or("/");
+    let (Some(jar), Some((scheme, _, host))) = (jar.as_ref(), split_url(url)) else { return String::new() };
+    let page = page_path(url);
     let now = unix_now();
-    parse_jar_text(&fs::read_to_string(path).unwrap_or_default()).iter().filter(|r| {
+    jar.rows.iter().filter(|r| {
         let domain = r.domain.trim_start_matches('.').to_ascii_lowercase();
-        let base = r.path.trim_end_matches('/');
         !r.http_only && (host == domain || r.flag && host.ends_with(&format!(".{domain}")))
-            && (page == base || page.strip_prefix(base).is_some_and(|p| p.starts_with('/')))
+            && page.strip_prefix(&r.path).is_some_and(|p| p.is_empty() || r.path.ends_with('/') || p.starts_with('/'))
             && (!r.secure || scheme == "https") && (r.expires == 0 || r.expires > now)
     }).map(|r| format!("{}={}", r.name, r.value)).collect::<Vec<_>>().join("; ")
 }
 
 pub fn store_cookies(url: &str, cookies: &[String]) {
-    let jar = JAR.lock().unwrap();
-    if let Some(path) = jar.as_ref() { commit_cookies(cookies, url, path) }
+    if let Some(jar) = JAR.lock().unwrap().as_mut() { apply_cookies(jar, cookies, url) }
 }
 
 /// Hace una petición de un script. Varias pueden ir a la vez, así que cada una
 /// escribe sus cookies aparte y luego se juntan.
 pub fn exchange(ask: &NetAsk) -> Result<NetReply, String> {
     if !valid(&ask.url) { return Err("URL no admitida".into()) }
-    let jar = if ask.cookies { JAR.lock().unwrap().clone() } else { None };
     let n = unique();
     let own = |what: &str| private_dir().join(format!("{n}-{what}"));
     let (heads, sent, mine) = (own("cabeceras"), own("cuerpo"), own("cookies"));
     let asker = Asker { from: &ask.from, top: false, post: false };
-    let before = jar.as_ref().map(|p| asker.jar(&fs::read_to_string(p).unwrap_or_default()));
+    let before = if ask.cookies { JAR.lock().unwrap().as_ref().map(|j| (j.path.clone(), asker.jar(&j.rows))) } else { None };
     let mut cmd = Command::new("curl");
     cmd.args(["-q", "-gsS", "-L", "--max-redirs", "8", "--proto", "=https,http", "--proto-redir", if ask.url.starts_with("https:") { "=https" } else { "=https,http" }, "--max-time", "25", "--max-filesize", MOST_BYTES, "-A", agent_now(), "-H", "Accept-Language: es-ES,es;q=0.9", "-H", "@-", "-D"]).arg(&heads);
     squeeze(&mut cmd);
-    if let Some(text) = &before {
+    if let Some((_, text)) = &before {
         fs::write(&mine, text).map_err(|e| e.to_string())?;
         cmd.arg("-b").arg(&mine).arg("-c").arg(&mine);
     }
@@ -514,10 +525,9 @@ pub fn exchange(ask: &NetAsk) -> Result<NetReply, String> {
         Ok(NetReply { status, message, url, headers, body })
     };
     let got = { let mut run = run; run() };
-    if let (Some(before), Ok(_)) = (&before, &got) {
+    if let (Some((path, before)), Ok(_)) = (&before, &got) {
         let after = fs::read_to_string(&mine).unwrap_or_default();
-        note_limits(&String::from_utf8_lossy(&fs::read(&heads).unwrap_or_default()), &parse_jar_text(&after));
-        merge_cookies(before, &after)
+        merge_cookies(path, before, &after, &heads)
     }
     for f in [&heads, &sent, &mine] { let _ = fs::remove_file(f); }
     got
@@ -527,7 +537,7 @@ pub fn exchange(ask: &NetAsk) -> Result<NetReply, String> {
 pub fn lasting_cookies() -> String {
     let jar = JAR.lock().unwrap();
     let now = unix_now();
-    let rows = parse_jar_text(&jar.as_ref().and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default());
+    let rows = jar.as_ref().map(|j| j.rows.as_slice()).unwrap_or_default();
     let mut text = serialize_refs(&rows.iter().filter(|r| r.expires > now).collect::<Vec<_>>());
     // Hasta dónde puede viajar cada una, en líneas que `curl` se salta.
     let all = limits();
@@ -540,33 +550,33 @@ pub fn bring_cookies(text: &str) {
         let f: Vec<&str> = l.split('\t').collect();
         if let ([d, p, n, v], mut all) = (&f[..], limits()) { if let Ok(v @ 1..=3) = v.parse() { all.entry((d.trim_start_matches('.').to_ascii_lowercase(), p.to_string(), n.to_string())).or_insert(v); } }
     }
-    let jar = JAR.lock().unwrap();
-    let Some(path) = jar.as_ref() else { return };
-    let mut rows = parse_jar_text(&fs::read_to_string(path).unwrap_or_default());
+    let mut jar = JAR.lock().unwrap();
+    let Some(jar) = jar.as_mut() else { return };
+    let mut rows = jar.rows.clone();
     let now = unix_now();
     for r in parse_jar_text(text) { if r.expires > now && !rows.iter().any(|o| o.name == r.name && o.domain == r.domain && o.path == r.path) { rows.push(r) } }
-    let _ = fs::write(path, serialize_jar(&rows));
+    jar.save(rows);
 }
-pub fn forget_cookies() { limits().clear(); if let Some(p) = JAR.lock().unwrap().as_ref() { let _ = fs::write(p, serialize_jar(&[])); } }
+pub fn forget_cookies() { let mut jar = JAR.lock().unwrap(); limits().clear(); if let Some(j) = jar.as_mut() { j.save(vec![]) } }
 
 /// Pasa a las cookies de todos lo que ha cambiado en las de una petición.
-fn merge_cookies(before: &str, after: &str) {
-    let jar = JAR.lock().unwrap();
-    let Some(path) = jar.as_ref() else { return };
-    if let Some(text) = merged(&fs::read_to_string(path).unwrap_or_default(), before, after) { let _ = fs::write(path, text); }
-}
-fn merged(now: &str, before: &str, after: &str) -> Option<String> {
+fn merge_cookies(path: &Path, before: &str, after: &str, heads: &Path) {
     let (old, new) = (parse_jar_text(before), parse_jar_text(after));
+    let headers = fs::read(heads).unwrap_or_default();
+    with_jar(path, |jar| {
+        note_limits(&String::from_utf8_lossy(&headers), &new);
+        if let Some(rows) = merged(&jar.rows, &old, &new) { jar.save(rows) }
+    });
+}
+fn merged(now: &[CookieRow], old: &[CookieRow], new: &[CookieRow]) -> Option<Vec<CookieRow>> {
     let same = |a: &CookieRow, b: &CookieRow| a.name == b.name && a.domain == b.domain && a.path == b.path;
     let gone = |r: &CookieRow| old.iter().any(|o| same(o, r)) && !new.iter().any(|n| same(n, r));
-    let fresh: Vec<&CookieRow> = new.iter().filter(|n| !old.iter().any(|o| same(o, n) && o.value == n.value && o.expires == n.expires)).collect();
-    let mut rows = parse_jar_text(now);
-    let count = rows.len();
-    rows.retain(|r| !gone(r) && !fresh.iter().any(|f| same(f, r)));
-    if rows.len() == count && fresh.is_empty() { return None }
-    let mut text = serialize_jar(&rows);
-    text.push_str(serialize_refs(&fresh).split_once("\n\n").map_or("", |t| t.1));
-    Some(text)
+    // También cuenta que la misma cookie haya pasado a ser HttpOnly o Secure.
+    let fresh: Vec<&CookieRow> = new.iter().filter(|n| !old.contains(n)).collect();
+    if fresh.is_empty() && !now.iter().any(gone) { return None }
+    let mut rows: Vec<_> = now.iter().filter(|r| !gone(r) && !fresh.iter().any(|f| same(f, r))).cloned().collect();
+    rows.extend(fresh.into_iter().cloned());
+    Some(rows)
 }
 
 pub fn http_request(
@@ -829,13 +839,11 @@ fn carry(url: &str, jar: Option<&Path>, body: Option<&(String, Vec<u8>)>, image:
     let asker = Asker { from, top: true, post: body.is_some() };
     let n = unique();
     let (mine, heads) = (private_dir().join(format!("{n}-ida")), private_dir().join(format!("{n}-vuelta")));
-    let before = jar.map(|j| asker.jar(&fs::read_to_string(j).unwrap_or_default()));
+    let before = jar.map(|j| with_jar(j, |j| asker.jar(&j.rows)));
     let out = carry_with(url, before.as_deref().map(|b| (b, mine.as_path(), heads.as_path())), body, image, save, referer);
     if let (Some(before), Some(j), true, Ok(_)) = (&before, jar, save, &out) {
         let after = fs::read_to_string(&mine).unwrap_or_default();
-        note_limits(&String::from_utf8_lossy(&fs::read(&heads).unwrap_or_default()), &parse_jar_text(&after));
-        let _one = JAR.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(text) = merged(&fs::read_to_string(j).unwrap_or_default(), before, &after) { let _ = fs::write(j, text); }
+        merge_cookies(j, before, &after, &heads);
     }
     for f in [&mine, &heads] { let _ = fs::remove_file(f); }
     out
@@ -1193,17 +1201,17 @@ fn civil_to_ts(d: &str, mon: &str, y: &str, hms: &str) -> Option<i64> {
 
 /// Stores `document.cookie` assignments from an HTTPS document into the jar.
 pub fn commit_cookies(cookies: &[String], page_url: &str, path: &Path) {
-    if cookies.is_empty() {
-        return;
-    }
+    if !cookies.is_empty() { with_jar(path, |j| apply_cookies(j, cookies, page_url)) }
+}
+
+fn apply_cookies(jar: &mut Jar, cookies: &[String], page_url: &str) {
     let Some((scheme, _authority, host)) = split_url(page_url) else {
         return;
     };
     if scheme != "https" || host.is_empty() {
         return;
     }
-    let existing_text = fs::read_to_string(path).unwrap_or_default();
-    let mut rows = parse_jar_text(&existing_text);
+    let mut rows = jar.rows.clone();
     let now = unix_now();
 
     for assignment in cookies {
@@ -1246,9 +1254,8 @@ pub fn commit_cookies(cookies: &[String], page_url: &str, path: &Path) {
         if domain.is_empty() || (domain != host && !host.ends_with(&format!(".{domain}"))) {
             continue;
         }
-        if rows.iter().any(|r| r.name == name && r.http_only) {
-            continue;
-        }
+        let limit = attrs.get("samesite").and_then(|v| limit_of(v));
+        if !attrs.contains_key("secure") && (limit == Some(3) || name.starts_with("__Secure-") || name.starts_with("__Host-")) { continue }
         if name.starts_with("__Host-")
             && (attrs.contains_key("domain")
                 || attrs.get("path").map(|s| s.as_str()) != Some("/"))
@@ -1260,6 +1267,9 @@ pub fn commit_cookies(cookies: &[String], page_url: &str, path: &Path) {
         if !cookie_path.starts_with('/') {
             cookie_path = default_path_of(page_url);
         }
+        // La cookie de servidor de otro sitio puede tener el mismo nombre.
+        if rows.iter().any(|r| r.http_only && r.name == name && r.domain == owner && r.path == cookie_path
+            && (r.expires == 0 || r.expires > now)) { continue }
         let mut expiry: Option<i64> = None;
         if let Some(ma) = attrs.get("max-age") {
             match ma.parse::<i64>().ok().and_then(|n| now.checked_add(n)) {
@@ -1288,7 +1298,7 @@ pub fn commit_cookies(cookies: &[String], page_url: &str, path: &Path) {
             value: value.to_owned(),
             http_only: false,
         };
-        set_limit(&row, attrs.get("samesite").and_then(|v| limit_of(v)));
+        set_limit(&row, limit);
         if let Some(slot) = rows
             .iter_mut()
             .find(|r| r.name == row.name && r.domain == row.domain && r.path == row.path)
@@ -1298,7 +1308,7 @@ pub fn commit_cookies(cookies: &[String], page_url: &str, path: &Path) {
             rows.push(row);
         }
     }
-    let _ = fs::write(path, serialize_jar(&rows));
+    jar.save(rows);
 }
 
 type Drawn = ([f32; 4], Vec<(u32, Vec<Vec<(f32, f32)>>)>);
@@ -1599,8 +1609,9 @@ mod tests {
         // Mientras tanto otra petición ha puesto `c` y ha cambiado `a`.
         let now = row("a", "2") + &row("b", "1") + &row("c", "1");
         let after = row("a", "1") + &format!("#HttpOnly_{}", row("d", "9"));
-        let text = merged(&now, &before, &after).unwrap();
-        let rows: Vec<_> = parse_jar_text(&text).iter().map(|r| (r.name.clone(), r.value.clone(), r.http_only)).collect();
+        let (now, before, after) = (parse_jar_text(&now), parse_jar_text(&before), parse_jar_text(&after));
+        let cookies = merged(&now, &before, &after).unwrap();
+        let rows: Vec<_> = cookies.iter().map(|r| (r.name.clone(), r.value.clone(), r.http_only)).collect();
         assert_eq!(rows, [("a".into(), "2".into(), false), ("c".into(), "1".into(), false), ("d".to_owned(), "9".to_owned(), true)]);
         assert!(merged(&now, &before, &before).is_none());
     }
@@ -1733,6 +1744,9 @@ mod tests {
             "sid=evil; Path=/".to_string(), // must not overwrite HttpOnly sid
             "httponly_try=x; HttpOnly".to_string(), // JS cannot set HttpOnly
             "__Host-bad=1; Domain=example.com; Path=/".to_string(), // __Host- forbids Domain
+            "__Host-missing=1; Path=/".to_string(),
+            "__Secure-missing=1".to_string(),
+            "cross=1; SameSite=None".to_string(),
             "evil_domain=1; Domain=evil.com".to_string(),
             "bad_val=\"quo;te\"".to_string(),
         ];
@@ -1743,6 +1757,9 @@ mod tests {
         assert!(text.contains("www.example.com\tFALSE\t/\tTRUE\t0\ttoken\tabc123"));
         assert!(!text.contains("evil.com"));
         assert!(!text.contains("httponly_try"));
+        assert!(!text.contains("__Host-") && !text.contains("__Secure-") && !text.contains("\tcross\t"));
+        commit_cookies(&["sid=propia".to_string()], "https://otra.example?u=/acceso/ir", &jar);
+        assert!(fs::read_to_string(&jar).unwrap().contains("otra.example\tFALSE\t/\tTRUE\t0\tsid\tpropia"));
 
         // Expiry without Path targets default directory only (RFC 6265).
         commit_cookies(

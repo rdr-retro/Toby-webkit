@@ -3205,4 +3205,67 @@ mod tests {
         assert_eq!(p.b.page_id, id);
         p.sees("espera");
     }
+
+    #[test]
+    #[ignore]
+    fn acceso_cookies_de_fetch_y_xhr_sin_recargar() {
+        let at = site(|path, cookies, _| match path {
+            "/" => ("200 OK", String::new(), r#"<!doctype html><p id=o>espera</p><script>
+                (async function(){
+                    var pasos = [];
+                    await fetch('/reto');
+                    pasos.push(document.cookie);
+                    await fetch('/sin', {credentials:'omit'});
+                    pasos.push(document.cookie);
+                    var x = new XMLHttpRequest();
+                    x.open('GET', '/actualiza', false);
+                    x.send();
+                    pasos.push(x.status, document.cookie);
+                    await fetch('/privada');
+                    pasos.push(document.cookie);
+                    await fetch('/salir');
+                    pasos.push(document.cookie);
+                    o.textContent = pasos.join('|')+'fin';
+                })();
+            </script>"#.into()),
+            "/reto" => ("200 OK", "Set-Cookie: paso=uno; Path=/; SameSite=Strict\r\nSet-Cookie: interna=si; HttpOnly; Path=/\r\n".into(), String::new()),
+            "/sin" if cookies.is_empty() => ("200 OK", "Set-Cookie: paso=omitida; Path=/\r\n".into(), String::new()),
+            "/actualiza" if cookies.contains("paso=uno") && cookies.contains("interna=si") =>
+                ("200 OK", "Set-Cookie: paso=dos; Path=/\r\n".into(), String::new()),
+            "/privada" => ("200 OK", "Set-Cookie: paso=dos; HttpOnly; Path=/\r\nSet-Cookie: estado=ok; Path=/\r\n".into(), String::new()),
+            "/salir" if cookies.contains("paso=dos") => ("200 OK", "Set-Cookie: estado=; Max-Age=0; Path=/\r\n".into(), String::new()),
+            _ => ("403 No", String::new(), String::new()),
+        });
+        let mut p = Person::new();
+        p.go(&format!("{at}/"), "paso=uno|paso=uno|200|paso=dos|estado=ok|fin");
+        android::forget_cookies();
+    }
+
+    #[test]
+    #[ignore]
+    fn acceso_cookies_del_script_se_aplican_en_el_acto() {
+        android::use_jar(&prepare_jar());
+        android::bring_cookies("#HttpOnly_cuenta.example\tFALSE\t/\tTRUE\t4102444800\tsesion\ttest\n");
+        // Documento local con origen HTTPS. No sale ninguna petición.
+        let url = "https://cuenta.example/inicio";
+        let html = r#"<!doctype html><title></title><script>
+            document.cookie='sesion=cambio; Path=/';
+            document.cookie='ajena=x; Domain=otro.example; Path=/';
+            document.cookie='paso=uno; Path=/cuenta/; Secure; SameSite=Strict';
+            var vistos=[document.cookie];
+            history.replaceState(null, '', '/cuenta');
+            vistos.push(document.cookie);
+            history.replaceState(null, '', '/cuenta/fin');
+            vistos.push(document.cookie);
+            document.cookie='paso=; Path=/cuenta/; Max-Age=0';
+            vistos.push(document.cookie);
+            document.title=vistos.join('|');
+        </script>"#;
+        let (page, _live) = web::open_live(html.into(), url.into(), (1000., 700.), Default::default()).unwrap();
+        assert_eq!(page.title, "||paso=uno|");
+        assert!(page.effects.cookies.is_empty(), "no se repite al entregar la página");
+        assert!(android::lasting_cookies().contains("\tsesion\ttest\n"));
+        assert_eq!(android::page_cookies("https://cuenta.example/cuenta/fin"), "");
+        android::forget_cookies();
+    }
 }
