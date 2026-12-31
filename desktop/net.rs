@@ -399,10 +399,10 @@ pub fn private_dir() -> &'static Path {
     })
 }
 fn make_private(dir: &Path) -> std::io::Result<()> {
-    let mut b = fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-    b.create(dir)
+    return std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(dir);
+    #[cfg(not(unix))]
+    fs::DirBuilder::new().create(dir)
 }
 /// Al salir no queda nada de la sesión.
 pub fn leave_nothing() { let _ = fs::remove_dir_all(private_dir()); }
@@ -480,7 +480,9 @@ pub fn exchange(ask: &NetAsk) -> Result<NetReply, String> {
     let asker = Asker { from: &ask.from, top: false, post: false };
     let before = if ask.cookies { JAR.lock().unwrap().as_ref().map(|j| (j.path.clone(), asker.jar(&j.rows))) } else { None };
     let mut cmd = Command::new("curl");
-    cmd.args(["-q", "-gsS", "-L", "--max-redirs", "8", "--proto", "=https,http", "--proto-redir", if ask.url.starts_with("https:") { "=https" } else { "=https,http" }, "--max-time", "25", "--max-filesize", MOST_BYTES, "-A", agent_now(), "-H", "Accept-Language: es-ES,es;q=0.9", "-H", "@-", "-D"]).arg(&heads);
+    cmd.args(["-q", "-gsS", "--max-redirs", "8", "--proto", "=https,http", "--proto-redir", if ask.url.starts_with("https:") { "=https" } else { "=https,http" }, "--max-time", "25", "--max-filesize", MOST_BYTES, "-A", agent_now(), "-H", "Accept-Language: es-ES,es;q=0.9", "-H", "@-", "-D"]).arg(&heads);
+    // En fetch y XHR es el motor el que revisa cada salto antes de enviarlo.
+    if ask.frame { cmd.args(["-L", "-H", "Sec-Fetch-Mode: navigate"]); }
     squeeze(&mut cmd);
     if let Some((_, text)) = &before {
         fs::write(&mine, text).map_err(|e| e.to_string())?;
@@ -488,7 +490,7 @@ pub fn exchange(ask: &NetAsk) -> Result<NetReply, String> {
     }
     if let Some(from) = referer(&ask.from, &ask.url) { cmd.arg("-e").arg(from); }
     let near = relation(Some(&ask.from), &ask.url);
-    for h in [format!("Sec-Fetch-Site: {near}"), format!("Sec-Fetch-Mode: {}", if ask.frame { "navigate" } else if near == "same-origin" { "same-origin" } else { "cors" }), format!("Sec-Fetch-Dest: {}", if ask.frame { "iframe" } else { "empty" })] { cmd.arg("-H").arg(h); }
+    for h in [format!("Sec-Fetch-Site: {near}"), format!("Sec-Fetch-Dest: {}", if ask.frame { "iframe" } else { "empty" })] { cmd.arg("-H").arg(h); }
     match (&ask.body, ask.method.as_str()) {
         (_, "HEAD") => { cmd.arg("-I"); }
         (Some(b), m) => {
@@ -1894,5 +1896,25 @@ mod tests {
     #[test]
     fn http_date_parses() {
         assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784111777));
+    }
+
+    /// Con `curl` de verdad: el salto lo da el motor, y la página lee el final.
+    #[test]
+    fn scripts_follow_redirections_through_the_real_network() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", server.local_addr().unwrap());
+        let work = std::thread::spawn(move || (0..2).map(|i| {
+            let (mut s, _) = server.accept().unwrap();
+            let mut got = vec![0; 8192];
+            let n = std::io::Read::read(&mut s, &mut got).unwrap();
+            let reply = if i == 0 { "HTTP/1.1 302 Found\r\nLocation: /fin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" } else { "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhola" };
+            s.write_all(reply.as_bytes()).unwrap();
+            String::from_utf8_lossy(&got[..n]).into_owned()
+        }).collect::<Vec<_>>());
+        let ask = NetAsk { method: "GET".into(), url: format!("{at}/ini"), headers: vec![], body: None, cookies: false, from: format!("{at}/p"), frame: false };
+        let r = crate::web::ecma::net::guarded(ask, 1, "cors").unwrap();
+        let seen = work.join().unwrap();
+        assert_eq!((r.status, &r.body[..], r.url), (200, &b"hola"[..], format!("{at}/fin")));
+        assert!(seen[1].starts_with("GET /fin ") && seen.iter().all(|s| s.matches("Sec-Fetch-Mode: cors").count() == 1), "{seen:?}");
     }
 }

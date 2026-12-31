@@ -557,7 +557,7 @@ impl Vm {
         let (g, s) = (self.has(d, k::get)?, self.has(d, k::set)?);
         if g || s {
             if has & (8 | W) != 0 { return self.type_error("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute") }
-            let mut part = |vm: &mut Vm, on: bool, key: Key| -> Res { if !on { return Ok(Empty) } let f = vm.get(&v, key)?; if !matches!(f, Undef) && !vm.callable(&f) { return vm.type_error("Getter must be a function") } Ok(f) };
+            let part = |vm: &mut Vm, on: bool, key: Key| -> Res { if !on { return Ok(Empty) } let f = vm.get(&v, key)?; if !matches!(f, Undef) && !vm.callable(&f) { return vm.type_error("Getter must be a function") } Ok(f) };
             let (a, b) = (part(self, g, k::get)?, part(self, s, k::set)?);
             val = Pair(Rc::new((a, b)));
             has |= 8;
@@ -752,12 +752,12 @@ impl Vm {
             Class::Native(f, _, _, ctor, realm) => {
                 let (f, realm) = (*f, *realm);
                 // `f.call(…)` y `f.apply(…)` no merecen una llamada aparte.
-                if newt.is_none() && f as usize == super::lib::fn_call as usize {
+                if newt.is_none() && f as usize == super::lib::fn_call as *const () as usize {
                     self.stack.remove(bottom);
                     if n == 0 { self.stack.push(Undef) }
                     return self.begin(n.max(1) - 1, None, stop);
                 }
-                if newt.is_none() && f as usize == super::lib::fn_apply as usize {
+                if newt.is_none() && f as usize == super::lib::fn_apply as *const () as usize {
                     let list = if n > 1 { self.stack[bottom + 3].clone() } else { Undef };
                     let args = self.list(&list)?;
                     let this = if n > 0 { self.stack[bottom + 2].clone() } else { Undef };

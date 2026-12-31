@@ -984,7 +984,7 @@ impl Writer {
                 let list = vm.is_array(&v);
                 self.out.push(if list { 91 } else { 123 });
                 let mut any = false;
-                let mut line = |w: &mut Self, any: bool| { if any { w.out.push(44) } if !w.gap.is_empty() { w.out.push(10); w.out.extend_from_slice(&w.pad.clone()) } };
+                let line = |w: &mut Self, any: bool| { if any { w.out.push(44) } if !w.gap.is_empty() { w.out.push(10); w.out.extend_from_slice(&w.pad.clone()) } };
                 if list {
                     let n = len_of(vm, &v)?;
                     for x in 0..n { line(self, any); any = true; let e = vm.at(&v, x)?; if !self.value(vm, &v, Key::at(x as u32), e)? { self.out.extend("null".encode_utf16()) } }
@@ -1271,7 +1271,7 @@ fn regexps(vm: &mut Vm, g: Id) {
     vm.getter(pr, "flags", |vm, c| { if let Obj(i) = c.this { if let Class::RegExp(r) = &vm.r(i).class { let mut f: Vec<char> = r.flags.text().chars().collect(); f.sort(); return Ok(js(&f.iter().collect::<String>())) } } Ok(js("")) }, None);
     macro_rules! flag { ($($n:literal $c:literal),*) => { $( vm.getter(pr, $n, |vm, c| { if matches!(c.this, Obj(i) if i == vm.proto(p::RegExp)) { return Ok(Undef) } let (_, r) = this_regex(vm, &c.this)?; Ok(Bool(r.flags.text().contains($c))) }, None); )* } }
     flag!("global" 'g', "ignoreCase" 'i', "multiline" 'm', "dotAll" 's', "unicode" 'u', "sticky" 'y', "hasIndices" 'd', "unicodeSets" 'v');
-    let mut sym = |vm: &mut Vm, key: Key, len: u8, f: Native| { let i = vm.native(key, len, f); vm.o(pr).props.put(key, Obj(i), WC) };
+    let sym = |vm: &mut Vm, key: Key, len: u8, f: Native| { let i = vm.native(key, len, f); vm.o(pr).props.put(key, Obj(i), WC) };
     sym(vm, k::match_, 1, |vm, c| {
         let s = vm.to_str(&c.a(vm, 0))?;
         let fl = vm.get(&c.this, k::flags)?;

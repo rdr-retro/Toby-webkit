@@ -146,6 +146,10 @@ Lo que pide Google a un navegador (guía de 2020): JavaScript, no ir incrustado 
 - `SameSite` (`Asker` y `LIMITS` en `net.rs`): quién pide decide qué cookies van. Dentro de un marco cuenta el marco y no la página de fuera: falta eso. HTTPS obligatorio, con `--hsts` de `curl`.
 - Falta: llaves de acceso (passkeys), y que la contraseña se pueda guardar.
 
+## Redirecciones de los scripts
+
+En `fetch` y XHR, `curl` no sigue los saltos: los da `guard_with` (`vm/ecma/net.rs`), que mira en cada uno el permiso (CORS), las cookies, el cifrado y qué claves se quitan. Los marcos sí los sigue `curl`. Falta: `redirect: 'error'` y `'manual'`.
+
 ## Avisos
 
 `desktop/notice.rs` hace la página que se ve cuando un sitio no se puede abrir.

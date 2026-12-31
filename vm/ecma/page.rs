@@ -169,7 +169,7 @@ pub struct Page {
     pub wishes: Vec<Wish>,
     live: bool,
     post: Option<Sender<Msg>>,
-    asks: VecDeque<(u32, NetAsk, u8, bool)>,
+    asks: VecDeque<(u32, NetAsk, u8, &'static str)>,
     calls: HashMap<u32, (Val, u16)>,
     flying: usize,
     view: (f32, f32),
@@ -454,9 +454,9 @@ fn host(vm: &mut Vm, h: Id) {
     on!("arrived", 1, |vm, c| { let n = need(vm, c, 0)?; arrived(vm, n)?; Ok(Undef) });
     on!("image", 1, |vm, c| { let n = need(vm, c, 0)?; let r = vm.realm; page(vm).tasks.push_back(Task::Image(n, r)); Ok(Undef) });
     on!("frameWindow", 1, |vm, c| { let n = need(vm, c, 0)?; frame_window(vm, n) });
-    on!("net", 7, |vm, c| { let (ask, creds, blind) = ask_of(vm, c)?; let f = c.a(vm, 6); let realm = vm.realm; let p = page(vm); p.next += 1; let id = p.next; p.calls.insert(id, (f, realm)); p.asks.push_back((id, ask, creds, blind)); Ok(Num(id as f64)) });
+    on!("net", 7, |vm, c| { let (ask, creds, mode) = ask_of(vm, c)?; let f = c.a(vm, 6); let realm = vm.realm; let p = page(vm); p.next += 1; let id = p.next; p.calls.insert(id, (f, realm)); p.asks.push_back((id, ask, creds, mode)); Ok(Num(id as f64)) });
     on!("netStop", 1, |vm, c| { let id = vm.to_num(&c.a(vm, 0))? as u32; let p = page(vm); p.calls.remove(&id); p.asks.retain(|a| a.0 != id); Ok(Undef) });
-    on!("netNow", 6, |vm, c| { let (ask, creds, blind) = ask_of(vm, c)?; let r = if page(vm).live { net::guarded(ask, creds, blind) } else { Err("sin red".into()) }; let a = reply_args(vm, r); Ok(vm.array(a)) });
+    on!("netNow", 6, |vm, c| { let (ask, creds, mode) = ask_of(vm, c)?; let r = if page(vm).live { net::guarded(ask, creds, mode) } else { Err("sin red".into()) }; let a = reply_args(vm, r); Ok(vm.array(a)) });
     on!("parseUrl", 2, |vm, c| { let s = vm.text(&c.a(vm, 0))?; let b = c.a(vm, 1); let b = if let Undef = b { None } else { Some(vm.text(&b)?) }; let Some(u) = Url::parse(&s, b.as_deref()) else { return Ok(Null) }; let o = vm.object(); for (k, v) in [("protocol", &u.scheme), ("username", &u.user), ("password", &u.pass), ("host", &u.host), ("pathname", &u.path), ("search", &u.query), ("hash", &u.hash)] { vm.put(o, k, js(v)) } let own = Bool(u.slashes); vm.put(o, "slashes", own); Ok(Obj(o)) });
     on!("joinUrl", 1, |vm, c| { let o = c.a(vm, 0); let mut g = |k: &str| -> Res<String> { let v = vm.prop(&o, k)?; vm.text(&v) }; let u = Url { scheme: g("protocol")?, user: g("username")?, pass: g("password")?, host: g("host")?, path: g("pathname")?, query: g("search")?, hash: g("hash")?, slashes: g("slashes")? == "true" }; Ok(js(&u.text())) });
     on!("utf8", 1, |vm, c| { let s = vm.to_str(&c.a(vm, 0))?; let b = match s.as_latin() { Some(b) if b.is_ascii() => b.to_vec(), _ => s.text().into_bytes() }; Ok(bytes_val(vm, b)) });
@@ -575,16 +575,21 @@ pub fn forget_stores() { if let Ok(mut b) = BASES.lock() { b.clear() } if let Ok
 
 fn scroll_y(vm: &mut Vm) -> f64 { let g = Obj(vm.realms[vm.realm as usize].global); vm.prop(&g, "scrollY").ok().and_then(|v| if let Num(n) = v { Some(n) } else { None }).unwrap_or(0.0) }
 
-fn ask_of(vm: &mut Vm, c: &Cx) -> Res<(NetAsk, u8, bool)> {
+fn ask_of(vm: &mut Vm, c: &Cx) -> Res<(NetAsk, u8, &'static str)> {
     let (method, url) = (vm.text(&c.a(vm, 0))?, vm.text(&c.a(vm, 1))?);
     let mut headers = vec![];
     for h in vm.list(&c.a(vm, 2))? { let (a, b) = (vm.at(&h, 0)?, vm.at(&h, 1)?); headers.push((vm.text(&a)?, vm.text(&b)?)) }
     let b = c.a(vm, 3);
     let body = if b.nullish() { None } else { Some(bytes_of(vm, &b)) };
     let creds = vm.to_num(&c.a(vm, 4))? as u8;
-    let blind = c.a(vm, 5).truth();
+    let mode = match vm.text(&c.a(vm, 5))?.as_str() {
+        "same-origin" => "same-origin",
+        "no-cors" => "no-cors",
+        "cors" => "cors",
+        _ => return vm.type_error("Invalid request mode"),
+    };
     let from = world(vm).url.clone();
-    Ok((NetAsk { method, url, headers, body, cookies: false, from, frame: false }, creds, blind))
+    Ok((NetAsk { method, url, headers, body, cookies: false, from, frame: false }, creds, mode))
 }
 fn reply_args(vm: &mut Vm, r: Result<NetReply, String>) -> Vec<Val> {
     match r {
@@ -1588,12 +1593,12 @@ fn keep(vm: &mut Vm, mut live: Live, log: Vec<String>, had: &str) {
         if trace { for l in lines { eprintln!("  [viva] {}", l.chars().take(6000).collect::<String>()) } }
         // Red pedida por los scripts.
         while page(vm).flying < MOST_FLYING {
-            let Some((id, ask, creds, blind)) = page(vm).asks.pop_front() else { break };
+            let Some((id, ask, creds, mode)) = page(vm).asks.pop_front() else { break };
             page(vm).flying += 1;
             let post = live.post.clone();
             let what = trace.then(|| format!("{} {}", ask.method, ask.url.chars().take(200).collect::<String>()));
             let seen = watching().then(|| format!("{} {}", ask.method, ask.url));
-            std::thread::spawn(move || { let r = net::guarded(ask, creds, blind); if let Some(w) = seen { let w = w.split(['?', '#']).next().unwrap_or("").to_owned(); diary("red", &format!("{} {w}", match &r { Ok(r) => r.status.to_string(), Err(e) => format!("FALLO ({e})") })) } if let Some(w) = what { eprintln!("  [red] {w}: {}", match &r { Ok(r) => format!("{} ({} bytes)", r.status, r.body.len()), Err(e) => e.clone() }) } let _ = post.send(Msg::Net(id, r)); });
+            std::thread::spawn(move || { let r = net::guarded(ask, creds, mode); if let Some(w) = seen { let w = w.split(['?', '#']).next().unwrap_or("").to_owned(); diary("red", &format!("{} {w}", match &r { Ok(r) => r.status.to_string(), Err(e) => format!("FALLO ({e})") })) } if let Some(w) = what { eprintln!("  [red] {w}: {}", match &r { Ok(r) => format!("{} ({} bytes)", r.status, r.body.len()), Err(e) => e.clone() }) } let _ = post.send(Msg::Net(id, r)); });
         }
         let now = clock(vm);
         let mut wait = page(vm).timers.iter().map(|t| (t.at - now).max(0.0)).fold(3_600_000.0f64, f64::min).ceil() as u64;

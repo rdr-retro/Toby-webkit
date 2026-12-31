@@ -8,7 +8,7 @@ use super::object::{Cx, Err};
 use super::value::{Id, Str, Val, Val::*};
 use super::vm::Vm;
 use crate::web::{css_box, css_values, svg};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
