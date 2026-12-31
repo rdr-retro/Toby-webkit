@@ -500,7 +500,22 @@ function rulesOf(t, s){ var l = [], d = 0, a = 0, q = ''; t = t.replace(/\/\*[^]
 function sheetOf(e){ if (!e.isConnected) return null; var s = kept(e, 'sheet', function(){ var s = new CSSStyleSheet(); s[F].owner = e; return s; }), t = e.textContent; if (s[F].text !== t) { s[F].text = t; s[F].rules = rulesOf(t, s); } return s; }
 
 // --- Foco, clics y teclado ---
-function focus(e, byScript){ var old = H.focus(); if (e === old || e && (e.disabled || !e.isConnected)) return; if (e && e.tabIndex < 0 && !e.hasAttribute('tabindex') && !e.isContentEditable) return; H.focus(e); if (old) { fire(old, new G.FocusEvent('blur', { relatedTarget: e, composed: true })); fire(old, new G.FocusEvent('focusout', { bubbles: true, relatedTarget: e, composed: true })); } if (e) { fire(e, new G.FocusEvent('focus', { relatedTarget: old, composed: true })); fire(e, new G.FocusEvent('focusin', { bubbles: true, relatedTarget: old, composed: true })); } if (byScript) H.focused(e); }
+var typed = null;
+// Al salir del campo o pulsar Intro, una sola vez aunque onchange mueva el foco.
+function commitChange(e){ if (e && typed === e) { typed = null; simple(e, 'change', true); } }
+function focus(e, byScript){
+  var old = H.focus();
+  if (e === old || e && (e.disabled || !e.isConnected)) return;
+  if (e && e.tabIndex < 0 && !e.hasAttribute('tabindex') && !e.isContentEditable) return;
+  if (old && old === typed) {
+    commitChange(old);
+    if (H.focus() !== old || e && (e.disabled || !e.isConnected)) return;
+  }
+  H.focus(e);
+  if (old) { fire(old, new G.FocusEvent('blur', { relatedTarget: e, composed: true })); fire(old, new G.FocusEvent('focusout', { bubbles: true, relatedTarget: e, composed: true })); }
+  if (e) { fire(e, new G.FocusEvent('focus', { relatedTarget: old, composed: true })); fire(e, new G.FocusEvent('focusin', { bubbles: true, relatedTarget: old, composed: true })); }
+  if (byScript) H.focused(e);
+}
 // Un clic. `at` es dónde ha pulsado la persona; sin él, lo hace un script.
 // Lo que cambia la persona no pasa por lo que un script haya puesto encima de la
 // propiedad: así una página que vigila sus campos nota la diferencia.
@@ -525,7 +540,6 @@ function click(e, at){
 var last = null;
 function pointer(e, t, at, b, extra){ var from = H.corner(); return fire(e, new (/^pointer/.test(t) ? PointerEvent : MouseEvent)(t, Object.assign({ bubbles: !/(enter|leave)$/.test(t), cancelable: true, composed: true, view: G, clientX: at[0], clientY: at[1], screenX: at[0] + from[0], screenY: at[1] + from[1], movementX: /move$/.test(t) && last ? at[0] - last[0] : 0, movementY: /move$/.test(t) && last ? at[1] - last[1] : 0, button: /move$/.test(t) && !/^mouse/.test(t) ? -1 : 0, buttons: b, detail: /^mouse(down|up)$/.test(t) ? 1 : 0, pointerId: 1, pointerType: 'mouse', isPrimary: true }, extra))); }
 function key(e, t, k){ var one = Array.from(k).length === 1, n = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35, PageUp: 33, PageDown: 34, ' ': 32 }[k] || (/^[a-z0-9]$/i.test(k) ? k.toUpperCase().charCodeAt(0) : one ? 229 : 0), code = k === ' ' ? 'Space' : /^[a-z]$/i.test(k) ? 'Key' + k.toUpperCase() : /^\d$/.test(k) ? 'Digit' + k : one ? '' : k, ch = t === 'keypress' ? k === 'Enter' ? 13 : k.codePointAt(0) : 0; return fire(e, new KeyboardEvent(t, { bubbles: true, cancelable: true, composed: true, view: G, key: k, code: code, keyCode: ch || n, charCode: ch, shiftKey: /^[A-Z]$/.test(k) })); }
-var typed = null;
 // Dentro de un marco, el formulario lo envía el propio marco y no la ventana.
 function leave(f, b){ b = b && b.closest ? b.closest('button,input') : null; if (f.method === 'dialog') { var d = f.closest('dialog'); if (d) d.close(b ? b.value : undefined); return false; } if (!H.framed()) return true; var d = new FormData(f, b && b.form === f ? b : undefined), t = b && b.getAttribute('formtarget') || f.target || '', u = b && b.getAttribute('formaction') ? b.formAction : f.action; if (f.method === 'post') { var p = payload(/multipart/.test(f.enctype) ? d : new URLSearchParams(d)); H.frameGo(u, t, p[0], p[1]); } else { u = new URL(u); u.search = new URLSearchParams(d); H.frameGo(u.href, t); } return false; }
 // Lo que hace la persona. Devuelve si el navegador puede hacer lo de siempre.
@@ -535,12 +549,12 @@ H.act = {
   // `held`: ya se contó que se pulsaba, cuando se pulsó.
   click(e, x, y, form, held){ if (!e) return true; var at = [x, y]; if (!held) H.act.down(e, x, y); H.act.up(e, x, y); var ok = click(e, at); return ok && (!form || H.act.send(form, e) && leave(form, e)); },
   send(f, b){ if (!f.noValidate && !f.checkValidity()) return false; b = b && b.closest && b.closest('button,input') || null; return fire(f, new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: b && b.form === f ? b : null })); },
-  enter(e, b, form){ var ok = !e || key(e, 'keydown', 'Enter') && key(e, 'keypress', 'Enter'); if (e) key(e, 'keyup', 'Enter'); if (!ok) return false; if (e && typed === e) { typed = null; simple(e, 'change', true); } if (b && !click(b, [0, 0])) return false; return !form || H.act.send(form, b) && leave(form, b); },
-  type(e, k, v){ if (!e) return true; key(e, 'keydown', k); if (Array.from(k).length === 1) key(e, 'keypress', k); var one = Array.from(k).length === 1, t = one ? 'insertText' : k === 'Backspace' ? 'deleteContentBackward' : k === 'Delete' ? 'deleteContentForward' : k === 'Enter' ? 'insertLineBreak' : 'insertFromPaste'; fire(e, new G.InputEvent('beforeinput', { bubbles: true, cancelable: true, composed: true, data: one ? k : null, inputType: t })); put(e, 'value', v); fire(e, new G.InputEvent('input', { bubbles: true, composed: true, data: one ? k : null, inputType: t })); key(e, 'keyup', k); typed = e; return true; },
+  enter(e, b, form){ var ok = !e || key(e, 'keydown', 'Enter') && key(e, 'keypress', 'Enter'); if (e) key(e, 'keyup', 'Enter'); if (!ok) return false; commitChange(e); if (b && !click(b, [0, 0])) return false; return !form || H.act.send(form, b) && leave(form, b); },
+  type(e, k, v){ if (!e) return true; key(e, 'keydown', k); if (Array.from(k).length === 1) key(e, 'keypress', k); var one = Array.from(k).length === 1, t = one ? 'insertText' : k === 'Backspace' ? 'deleteContentBackward' : k === 'Delete' ? 'deleteContentForward' : k === 'Enter' ? 'insertLineBreak' : 'insertFromPaste'; fire(e, new G.InputEvent('beforeinput', { bubbles: true, cancelable: true, composed: true, data: one ? k : null, inputType: t })); put(e, 'value', v); typed = e; fire(e, new G.InputEvent('input', { bubbles: true, composed: true, data: one ? k : null, inputType: t })); key(e, 'keyup', k); return true; },
   choose(e, n){ if (!e) return true; var l = optionsOf(e).filter(function(o){ return !o.disabled && !(o.parentElement && o.parentElement.localName === 'optgroup' && o.parentElement.disabled); }), o = l[n]; if (o) { if (e.multiple) o.selected = true; else e.selectedIndex = optionsOf(e).indexOf(o); } simple(e, 'input', true); simple(e, 'change', true); return true; },
   key(e, k){ e = e || H.focus() || document.body; var ok = key(e, 'keydown', k); key(e, 'keyup', k); if (ok && k === 'Escape') { var p = pops.filter(function(p){ return popKind(p) !== 'manual' && p.isConnected; }).pop(); if (p) popDown(p); else if (modals.length) modals[modals.length - 1].requestClose(); } return ok; },
   focus(e){ if (e) focus(e); return true; },
-  blur(){ var t = typed; typed = null; if (t) simple(t, 'change', true); focus(null); return true; },
+  blur(){ focus(null); return true; },
   hover(e, x, y, b){ hover(e, [x, y], b); return true; },
   resize(w, h){ G.innerWidth = G.outerWidth = w; G.innerHeight = G.outerHeight = h; simple(G, 'resize'); queries.forEach(function(q){ q.check(); }); return true; },
   scroll(y){ if (G.scrollY !== y) { G.scrollY = G.pageYOffset = y; fire(document, new Event('scroll', { bubbles: true })); H.look(); } return true; }

@@ -2102,6 +2102,30 @@ mod tests {
         for u in ["about:inicio", "file:///etc/passwd", "javascript:alert(1)", "data:text/html,x", "-h", "https://e.org/ x", ""] { assert!(outside(u).is_none(), "{u}") }
     }
 
+    /// La página puede preparar el envío al salir del campo, antes de perder el foco.
+    #[test]
+    fn typed_field_changes_once_before_blur_and_submit() {
+        let html = "<!doctype html><form id=f method=post action=/paso>\
+            <input id=q name=q><input type=hidden id=h name=h><button id=va>Siguiente</button></form>\
+            <script>var q=document.getElementById('q'),h=document.getElementById('h');\
+            q.oninput=function(){if(q.value==='x')document.getElementById('va').focus()};\
+            q.onchange=function(){h.value+='c'};q.onblur=function(){h.value+='b'};\
+            document.getElementById('f').onsubmit=function(){h.value+='s'}</script>";
+        for (how, value, events) in [
+            ("clic", "ab", "cbs"), ("tabulador", "ab", "cbs"), ("intro", "ab", "cs"),
+            ("script", "x", "cbs"), ("sin escribir", "", "bs"),
+        ] {
+            let (mut b, rx) = alive(html);
+            press(&mut b, "q");
+            typing(&mut b, value);
+            if how == "tabulador" { b.field_key(Key::Tab, false, false, false, None); }
+            if how == "intro" { b.field_key(Key::Return, false, false, false, None); } else { press(&mut b, "va") }
+            until(&mut b, how, |b| b.current_url.ends_with("/paso"));
+            let body = rx.try_recv().unwrap().1.body.unwrap().1;
+            assert_eq!(String::from_utf8(body).unwrap(), format!("q={value}&h={events}"), "{how}");
+        }
+    }
+
     /// Lo que rellena la página justo antes de enviar tiene que ir en el envío.
     #[test]
     fn what_the_page_fills_in_before_sending_is_sent() {
