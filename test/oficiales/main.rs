@@ -36,7 +36,7 @@ fn one(root:&str,path:&str,strict:bool,inc:&mut std::collections::HashMap<String
   let src=std::fs::read_to_string(path).map_err(|e|e.to_string())?;
   let a=src.find("/*---").unwrap_or(0);let b=src.find("---*/").unwrap_or(0);let m=&src[a..b].replace('\r',"\n");
   let flags=field(m,"flags");
-  let mut vm=Vm::new(); host(&mut vm); vm.until=Instant::now()+Duration::from_secs(8);
+  let mut vm=Vm::new(); host(&mut vm); vm.until=Instant::now()+Duration::from_secs(8); if let Some(n)=std::env::var("TORTURA").ok().and_then(|n|n.parse().ok()){vm.heap.least=n;vm.heap.limit=n}
   OUT.with(|o|o.borrow_mut().clear());
   let isasync=flags.contains(&"async");
   let raw=flags.contains(&"raw");

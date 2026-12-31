@@ -97,7 +97,7 @@ impl Vm {
     /// Sin ninguno: los pone quien lo use.
     pub fn new_bare() -> Self {
         let mut heap = Heap::default();
-        heap.limit = 60_000;
+        (heap.limit, heap.least) = (60_000, 200_000);
         Vm { heap, names: Names::new(), stack: Vec::with_capacity(4096), frames: Vec::with_capacity(1024), realms: vec![], vacant: vec![], kind_names: ["undefined", "object", "boolean", "number", "string", "symbol", "bigint", "function"].map(|k| (k, js(k))).to_vec(), realm: 0, jobs: VecDeque::new(), steps: u64::MAX, until: Instant::now() + Duration::from_secs(3600), held: vec![], nest: 0, last_match: None, data: Box::new(()), extra_roots: None, lost: vec![], files: Default::default(), importer: None, named: None, empty: Str::latin(b""), raw: false, zone: super::lib::madrid, zone_name: "Europe/Madrid", missing: MISSING.get_or_init(|| std::env::var_os("TOBY_REGISTRO").is_some_and(|v| v == "faltas") || super::page::watching()).then(Default::default), seed: 0 }
     }
 
@@ -1371,7 +1371,9 @@ impl Vm {
     }
 
     fn run(&mut self) -> Res {
-        let mut fuel = 1024u32;
+        // Cada cuánto se mira el reloj y la memoria.
+        let tank = if self.heap.least < 200_000 { 1u32 } else { 1024 };
+        let mut fuel = tank;
         // Lo que sujetan quienes han llamado aquí. Lo que se sujete después es de
         // instrucciones ya acabadas: en la próxima pausa se puede soltar.
         let floor = self.held.len();
@@ -1391,7 +1393,7 @@ impl Vm {
             macro_rules! pop { () => { self.take() } }
             macro_rules! push { ($v:expr) => {{ let v = $v; self.drop_in(v) }} }
             macro_rules! scope { ($h:expr) => {{ let mut s = here.unwrap_or(0); for _ in 0..$h { s = self.heap.scopes[s as usize].up.unwrap_or(0) } s as usize }} }
-            macro_rules! call { ($n:expr, $newt:expr) => {{ save!(); match self.begin($n, $newt, false) { Ok(true) => { fuel = fuel.saturating_sub(4); if fuel == 0 { fuel = 1024; if let Err(e) = self.tick(floor) { fail!(e) } } continue 'frame } Ok(false) => {} Err(e) => fail!(e) } }} }
+            macro_rules! call { ($n:expr, $newt:expr) => {{ save!(); match self.begin($n, $newt, false) { Ok(true) => { fuel = fuel.saturating_sub(4); if fuel == 0 { fuel = tank; if let Err(e) = self.tick(floor) { fail!(e) } } continue 'frame } Ok(false) => {} Err(e) => fail!(e) } }} }
             loop {
                 let op = &ops[pc];
                 pc += 1;
@@ -1703,8 +1705,8 @@ impl Vm {
                     Op::JmpNotUndef(t) => if !matches!(self.stack[self.stack.len() - 1], Undef) { pc = *t as usize },
                     Op::JmpNull(t) => { let top = self.stack.len() - 1; if self.stack[top].nullish() { self.fit(top, Undef); pc = *t as usize } }
                     Op::JmpNullPop(t) => if self.stack[self.stack.len() - 1].nullish() { self.stack.pop(); pc = *t as usize },
-                    Op::Loop(t) => { pc = *t as usize; fuel -= 1; if fuel == 0 { fuel = 1024; save!(); if let Err(e) = self.tick(floor) { fail!(e) } } }
-                    Op::Call(n) => { if self.dash(*n as usize, pc) { fuel = fuel.saturating_sub(4); if fuel == 0 { fuel = 1024; if let Err(e) = self.tick(floor) { fail_new!(e) } } continue 'frame } call!(*n as usize, None) }
+                    Op::Loop(t) => { pc = *t as usize; fuel -= 1; if fuel == 0 { fuel = tank; save!(); if let Err(e) = self.tick(floor) { fail!(e) } } }
+                    Op::Call(n) => { if self.dash(*n as usize, pc) { fuel = fuel.saturating_sub(4); if fuel == 0 { fuel = tank; if let Err(e) = self.tick(floor) { fail_new!(e) } } continue 'frame } call!(*n as usize, None) }
                     Op::CallArr => { let v = pop!(); let n = self.spill(v); call!(n, None) }
                     Op::New(n) => { let n = *n as usize; let at = self.stack.len() - n; self.stack.insert(at, Empty); let f = self.stack[at - 1].clone(); if !self.is_ctor(&f) { save!(); let t = self.quick_text(&f); let e = self.error(p::TypeError, &format!("{t} is not a constructor")); fail!(Err::Throw(e)) } call!(n, Some(f)) }
                     Op::NewArr => { let v = pop!(); let f = self.stack[self.stack.len() - 1].clone(); if !self.is_ctor(&f) { save!(); let t = self.quick_text(&f); let e = self.error(p::TypeError, &format!("{t} is not a constructor")); fail!(Err::Throw(e)) } push!(Empty); let n = self.spill(v); call!(n, Some(f)) }

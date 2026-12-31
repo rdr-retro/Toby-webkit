@@ -163,6 +163,9 @@ pub struct Heap {
     pub fresh: usize,
     pub limit: usize,
     pub count: usize,
+    /// Lo menos que se deja crear entre dos limpiezas. Las pruebas lo bajan para
+    /// que salte cualquier cosa que se tire estando en uso.
+    pub least: usize,
 }
 
 impl Heap {
@@ -268,6 +271,6 @@ impl Heap {
         if self.scopes.capacity() > last * 4 + 100_000 { self.scopes.shrink_to(last * 2); self.smarks.shrink_to(last * 2) }
         for i in (0..last).rev() { if !self.smarks[i] { self.scopes[i].vars.clear(); self.scopes[i].up = None; self.sfree.push(i as Id) } }
         self.fresh = 0;
-        self.limit = (self.count * 2).max(200_000);
+        self.limit = if self.least < 200_000 { self.least } else { (self.count * 2).max(self.least) };
     }
 }
