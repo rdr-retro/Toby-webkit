@@ -21,6 +21,7 @@
 //!
 //! CLI:
 //!   asteroid-desktop [URL]
+//!   asteroid-desktop --google
 //!   asteroid-desktop --screenshot out.png [--size WxH] [--wait MS] [URL]
 //!   asteroid-desktop --self-test
 
@@ -1062,6 +1063,8 @@ impl Browser {
 }
 
 struct Cli {
+    /// Acceso interactivo con el perfil habitual y sin registro de la página.
+    google: bool,
     screenshot: Option<PathBuf>,
     size: (u32, u32),
     wait_ms: u64,
@@ -1075,8 +1078,9 @@ struct Cli {
     url: String,
 }
 
-fn parse_cli() -> Result<Cli, String> {
+fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<Cli, String> {
     let mut cli = Cli {
+        google: false,
         screenshot: None,
         size: (1120, 760),
         wait_ms: 3500,
@@ -1087,10 +1091,16 @@ fn parse_cli() -> Result<Cli, String> {
         typed: None,
         url: DEFAULT_URL.to_owned(),
     };
-    let mut args = std::env::args().skip(1).peekable();
     let mut url_set = false;
+    let mut first = true;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--google" => {
+                if !first || args.next().is_some() { return Err("Usa --google sin más opciones para entrar a mano en la ventana de Toby".into()) }
+                cli.google = true;
+                cli.url = chrome::GOOGLE_ACCOUNT.to_owned();
+                return Ok(cli);
+            }
             "--screenshot" => {
                 let p = args.next().ok_or("--screenshot requiere una ruta PNG")?;
                 cli.screenshot = Some(PathBuf::from(p));
@@ -1115,7 +1125,7 @@ fn parse_cli() -> Result<Cli, String> {
             "--self-test" => cli.self_test = true,
             "-h" | "--help" => {
                 println!(
-                    "asteroid-desktop [URL]\n  --screenshot out.png [--size WxH] [--wait MS] [--viva] [URL]\n  --self-test"
+                    "asteroid-desktop [URL]\n  --google    Abrir la cuenta de Google en Toby, con su nombre propio y sin registro\n  --screenshot out.png [--size WxH] [--wait MS] [--viva] [URL]\n  --self-test"
                 );
                 std::process::exit(0);
             }
@@ -1130,6 +1140,7 @@ fn parse_cli() -> Result<Cli, String> {
                 url_set = true;
             }
         }
+        first = false;
     }
     Ok(cli)
 }
@@ -1164,6 +1175,8 @@ fn run_headless_screenshot(
     let jar = prepare_jar();
     let fonts = FontBook::new();
     let vp = page_room(size, chrome::TOP_PAD);
+    // Solo cambian si se escribe en ella, y eso es cosa de las pruebas.
+    #[cfg_attr(not(feature = "pruebas"), allow(unused_mut))]
     let (mut page, mut final_url) = android::load(url, &jar, vp, |_, _| {})?;
     let mut filled = Fields::new(&page.sending, &page.controls);
     #[cfg(not(feature = "pruebas"))]
@@ -1533,7 +1546,6 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
         actual_size,
     );
     browser.marks = marks::Marks::load();
-    web::use_own_name(marks::own_name_kept());
     android::use_jar(&jar);
     if let Some(d) = vault::folder() { android::remember_strict(d.join("https")) }
     vault::start();
@@ -1762,14 +1774,21 @@ fn main() {
 }
 
 fn start() -> i32 {
-    let cli = match parse_cli() {
+    let cli = match parse_cli(std::env::args().skip(1)) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Error: {e}");
             return 2;
         }
     };
-    web::use_own_name(marks::own_name_kept());
+    if cli.google {
+        // Antes de arrancar los hilos. El registro normal incluye lo tecleado.
+        std::env::remove_var("TOBY_REGISTRO");
+        std::env::remove_var("TOBY_ACCESO");
+    }
+    // El nombre se aplica a toda la ventana, sin excepciones por dominio ni
+    // cambios en la preferencia que se guardó en Ajustes.
+    web::use_own_name(cli.google || marks::own_name_kept());
     // Sin nadie delante, las páginas tienen que saberlo.
     web::live::driven(cli.screenshot.is_some() || cli.bench);
     if cli.self_test {
@@ -3031,6 +3050,18 @@ mod tests {
         let (_, url2, _) = req_rx.try_recv().unwrap();
         assert_eq!(url2.url, chrome::SETTINGS_URL);
         assert_eq!(b.addr.text, chrome::SETTINGS_URL);
+    }
+
+    #[test]
+    fn google_opens_the_account_in_the_interactive_browser_only() {
+        let parse = |args: &[&str]| parse_cli(args.iter().map(|s| s.to_string()));
+        let c = parse(&["--google"]).unwrap();
+        assert!(c.google && !c.bench && !c.self_test && c.screenshot.is_none());
+        assert_eq!(c.url, "https://accounts.google.com/");
+        assert!(parse(&["--google", "--screenshot", "x.png"]).is_err());
+        assert!(parse(&["--banco", "--google"]).is_err());
+        assert!(parse(&["--google", "https://example.org/"]).is_err());
+        assert!(!parse(&[]).unwrap().google);
     }
 
     #[test]

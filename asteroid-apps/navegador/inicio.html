@@ -17,6 +17,9 @@ form svg{flex:none}
 input{flex:1;min-width:0;height:44px;margin:0 8px;padding:0 6px;border:0;outline:0;background:none;color:inherit;font:inherit;font-size:17px}
 button{width:44px;height:44px;border:0;border-radius:12px;background:#e07b1f;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0}
 button:hover{background:#c9660f}
+.cuenta{margin:28px 0 0;text-align:center;font-size:14px}
+.cuenta a{display:inline-block;padding:10px 14px;color:#234d93;text-decoration:none;border-radius:12px}
+.cuenta a:hover,.cuenta a:focus{background:#e8eef8;text-decoration:underline}
 nav{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:22px 8px}
 nav a{display:block;padding:8px 2px;border-radius:12px;color:inherit;text-decoration:none;text-align:center}
 nav a:hover{background:#ececf1}
@@ -65,6 +68,7 @@ nav u{width:32px;height:32px;border-radius:10px;font-size:16px}
 <button aria-label="Buscar"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 10h13M11 4.5l5.5 5.5-5.5 5.5"/></svg></button>
 </form>
 <nav aria-label="Accesos directos">{{accesos}}</nav>
+<p class="cuenta"><a href="{{cuenta}}">Iniciar sesión en Google</a><a href="https://mail.google.com/">Gmail</a></p>
 </main>
 </body>
 </html>

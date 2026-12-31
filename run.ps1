@@ -1,6 +1,7 @@
 param(
     [string]$Url = 'https://www.google.com/',
-    [switch]$Release
+    [switch]$Release,
+    [switch]$Google
 )
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath $PSScriptRoot
@@ -13,7 +14,7 @@ try {
 
     $exeNombre = if ($IsWindows -or $env:OS -eq 'Windows_NT') { 'asteroid-desktop.exe' } else { 'asteroid-desktop' }
     $exe = Join-Path (Join-Path 'target' $perfil) $exeNombre
-    & $exe $Url
+    if ($Google) { & $exe --google } else { & $exe $Url }
     if ($LASTEXITCODE -ne 0) { throw 'La interfaz termino con error.' }
 } finally {
     Pop-Location

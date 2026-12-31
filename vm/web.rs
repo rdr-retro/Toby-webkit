@@ -55,7 +55,10 @@ pub(crate) fn own_name() -> bool { OWN_NAME.load(std::sync::atomic::Ordering::Re
 pub(crate) fn use_own_name(on: bool) { OWN_NAME.store(on, std::sync::atomic::Ordering::Relaxed) }
 pub(crate) fn user_agent(viewport: (f32, f32)) -> &'static str { name_for(own_name(), viewport.0 <= 600.) }
 fn name_for(own: bool, narrow: bool) -> &'static str {
-    match (own, narrow) { (true, true) => OWN_MOBILE, (true, false) => OWN_DESKTOP, (false, true) => UA_MOBILE, (false, false) => UA_DESKTOP }
+    if own {
+        // Estrechar la ventana de escritorio no cambia de sistema operativo.
+        if cfg!(any(target_os = "android", feature = "embed")) { OWN_MOBILE } else { OWN_DESKTOP }
+    } else if narrow { UA_MOBILE } else { UA_DESKTOP }
 }
 
 #[derive(Debug, Clone)]
@@ -89,7 +92,7 @@ pub(crate) struct FontFace { pub family: String, pub weight: (u16, u16), pub ita
 
 
 #[derive(Debug, Clone)]
-struct Element {
+pub(crate) struct Element {
     handle: Option<String>,
     tag: String,
     attrs: Vec<(String, String)>,
@@ -97,7 +100,7 @@ struct Element {
 }
 
 #[derive(Debug, Clone)]
-enum Node {
+pub(crate) enum Node {
     Text(String),
     /// Compartido: lo que no cambia de un dibujo a otro no se copia.
     Element(std::sync::Arc<Element>),
@@ -5239,6 +5242,7 @@ mod tests {
         for narrow in [false, true] {
             let ua = name_for(true, narrow);
             assert!(ua.ends_with("TobyNav/2.0") && !["Chrome", "Safari", "AppleWebKit", "Gecko"].iter().any(|n| ua.contains(n)), "{ua}");
+            assert_eq!(ua.contains("Android"), cfg!(any(target_os = "android", feature = "embed")));
         }
     }
 

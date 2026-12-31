@@ -22,6 +22,7 @@ use std::time::Instant;
 use tiny_skia::{Path, PathBuilder};
 
 pub const HOME_URL: &str = "about:inicio";
+pub const GOOGLE_ACCOUNT: &str = "https://accounts.google.com/";
 pub const SETTINGS_URL: &str = "about:ajustes";
 pub const ADDRESS_HINT: &str = "Buscar o escribir una dirección";
 
@@ -186,7 +187,7 @@ fn home_html(marks: &[(String, String)]) -> String {
         let tone = TONES[host.bytes().fold(7usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)) % TONES.len()];
         format!("<a href=\"{}\" title=\"{1}\"><i><u style=\"background:{tone}\">{letter}</u></i><span>{1}</span></a>", safe(url), safe(name))
     }).collect();
-    INICIO_HTML.replace("{{toby}}", logo).replace("{{accesos}}", &tiles)
+    INICIO_HTML.replace("{{toby}}", logo).replace("{{cuenta}}", GOOGLE_ACCOUNT).replace("{{accesos}}", &tiles)
 }
 
 const DRAWER_W: f32 = 240.0;
@@ -1974,7 +1975,10 @@ mod tests {
         let marks = vec![("https://e.org/a?b=1&c=\"2".to_owned(), "Ñu <b>".to_owned()), ("https://www.github.com/yo".to_owned(), "Mi sitio".to_owned())];
         let h = home_html(&marks);
         assert!(h.contains("href=\"https://e.org/a?b=1&amp;c=&quot;2\"") && h.contains("Ñu &lt;b>") && h.contains(">Ñ</u>"));
-        assert_eq!(h.matches("<a href=").count(), PLACES.len());
+        assert_eq!(h.matches("<i><u ").count(), PLACES.len());
+        let full = home_html(&vec![marks[0].clone(); HOME_TILES]);
+        assert!(full.contains(&format!("href=\"{GOOGLE_ACCOUNT}\">Iniciar sesión en Google")));
+        assert!(full.contains("href=\"https://mail.google.com/\">Gmail"));
         assert!(!h.contains("https://github.com/\""), "ya está entre los marcadores");
         assert!(h.contains("src=\"data:image/png;base64,iVBOR") && !h.contains("{{"));
         assert!(h.find("Mi sitio") < h.find("Wikipedia"));

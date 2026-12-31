@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Compila y abre Toby nav en Linux o macOS.
 #   ./run.sh                     abre la portada
+#   ./run.sh --google            abre la cuenta de Google en la ventana de Toby
 #   ./run.sh https://rust-lang.org/
 #   ./run.sh --prueba            pasa todas las pruebas
 #   ./run.sh --foto pagina.png https://example.com/   guarda una captura sin abrir ventana

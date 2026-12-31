@@ -145,6 +145,7 @@ pub fn start(files: &str, key: Option<Vec<u8>>, url: &str, w: i32, h: i32, scale
     let url = if url.is_empty() { crate::chrome::HOME_URL.to_owned() } else { url.to_owned() };
     let work = move || {
         crate::android::sweep();
+        crate::web::use_own_name(crate::marks::own_name_kept());
         if let Err(e) = crate::run_window(url, size) { note(&e) }
         crate::android::leave_nothing();
     };
