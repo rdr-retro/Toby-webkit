@@ -788,11 +788,11 @@ fn draw_tools(canvas: &mut Canvas, bar: &Bar, progress: f32, win_w: f32, mouse: 
                 if bar.star == Some(true) { canvas.fill_svg_group(&[STAR.to_vec()], k, ox, oy, BLUE) }
             }
             _ => {
-                // Almost a full turn, and the head of the arrow at its end.
-                let turn: Vec<(f32, f32)> = (0..=40).map(|n| { let a = (-50.0 - 290.0 * n as f32 / 40.0).to_radians(); (12.0 + 8.5 * a.cos(), 12.0 + 8.5 * a.sin()) }).collect();
-                let start = turn[0];
+                // Casi una vuelta entera, y la punta donde acaba: una esquina
+                // recta, con las dos alas iguales y sin montarse en el arco.
+                let turn: Vec<(f32, f32)> = (0..=48).map(|n| { let a = (-28.0 - 304.0 * n as f32 / 48.0).to_radians(); (12.0 + 8.3 * a.cos(), 12.0 + 8.3 * a.sin()) }).collect();
                 line(&turn, false);
-                line(&[(start.0 + 1.2, start.1 - 5.6), (start.0 + 0.4, start.1 + 0.2), (start.0 - 5.4, start.1 + 0.6)], false);
+                line(&[(20.6, 3.0), (20.6, 8.9), (14.7, 8.9)], false);
             }
         }
         if let Some(p) = pb.finish() {
