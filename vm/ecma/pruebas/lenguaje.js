@@ -104,6 +104,16 @@ t('textos', "return 'abc'.at(-1)+'abc'.slice(-2)+'abc'.substring(2,0)+'abc'.subs
 t('textos 2', "return '😀'.length+'😀'.codePointAt(0)+String.fromCodePoint(128512)+'a-b-c'.split('-',2).join()+'abc'.replace('b','$&$&')+'x'.concat(1,2)+escape('ñ ')+unescape('%F1')+encodeURIComponent('ñ&/')+decodeURIComponent('%C3%B1')+'é'.normalize('NFD').length", '128514😀a,babbcx12%F1%20ñ%C3%B1%26%2Fñ2');
 t('raw', 'return String.raw`a\\n${1}`', 'a\\n1');
 t('eval', "var x=5;function f(){var x=7;return eval('x+1')+(0,eval)('typeof x')+eval('var q=3;q')}return f()", '8undefined3');
+t('eval estrena en su función', "eval('var a=1;function f(){return a+1}');a++;return a+f()+typeof (0,eval)('typeof a')", '5string');
+t('eval y lo que hay dentro', "function f(){var g=()=>x;eval('var x=1');{eval('var y=x+1')}return g()+y}return f()+typeof x", '3undefined');
+t('eval no pisa lo de fuera', "var x='fuera';function f(){eval('var x=1');x=2;return x}return f()+x", '2fuera');
+t('eval se puede borrar', "eval('var x=1');var a=delete x;return a+typeof x", 'trueundefined');
+t('eval y el nombre propio', "return (function f(){eval('var f=1');return f})()", 1);
+t('eval estricto', "function f(){'use strict';eval('var x=1');return typeof x}return f()+eval('\"use strict\";var z=1;z')+typeof z", 'undefined1undefined');
+t('eval que choca', "let x=1;try{eval('var x=2')}catch(e){return e.name+x}", 'SyntaxError1');
+t('eval en los parámetros', "function f(a=eval('var z=1'),b=z){return b}var r;try{(function(a=eval('var arguments')){})()}catch(e){r=e.name}return f()+r", '1SyntaxError');
+t('eval sin this', "eval('var h=function(){return this}');return h()===globalThis", 'true');
+t('new.target en eval', "try{eval('new.target')}catch(e){return e.name}", 'undefined');
 t('eval let', "let a=1;return eval('let a=2;a')+a+eval('(()=>a)()')", 4);
 t('with', "var o={a:1,f(){return this.a}};var r;with(o){a=5;r=f()+a;var fn=()=>a}return r+o.a+fn()", 20);
 t('this', "return (function(){return typeof this})()+(function(){'use strict';return typeof this})()+(function(){return typeof this}).call(5)+(function(){'use strict';return typeof this}).call(5)", 'objectundefinedobjectnumber');

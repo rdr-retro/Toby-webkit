@@ -1,0 +1,15 @@
+[package]
+name = "oficiales"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "oficiales"
+path = "main.rs"
+
+[workspace]
+
+[profile.release]
+debug = 0
+opt-level = 2

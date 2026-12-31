@@ -862,12 +862,14 @@ impl Vm {
         self.held.pop();
         r
     }
+    fn twice(&mut self, n: Key) -> Err { let t = self.names.text(n); Err::Throw(self.error(p::SyntaxError, &format!("Identifier '{t}' has already been declared"))) }
     fn direct_eval(&mut self, src: &Val, view: Rc<Vec<View>>) -> Res {
         let Str(s) = src else { return Ok(src.clone()) };
         let src = s.text();
         let text: Rc<str> = Rc::from(&src[..]);
         let (strict, scope, this, newt, home) = self.frames.last().map(|f| (f.code.strict, f.scope, f.this.clone(), f.newt.clone(), f.home)).unwrap_or((false, None, Undef, Undef, None));
         let prog = match super::parse::program(&text, &mut self.names, strict) { Ok(p) => p, Err(e) => return Err(self.syntax(e, &src)) };
+        if prog.target && !view.iter().any(|v| v.is_function()) { return Err(self.syntax((0, "new.target expression is not allowed here".into()), &src)) }
         let mut code = super::compile::compile(&prog, text, &mut self.names, Mode::Eval(view));
         if let Some(c) = Rc::get_mut(&mut code) { c.arrow = true }
         let f = self.closure(code, scope);
@@ -1454,6 +1456,33 @@ impl Vm {
                     Op::InitGlob(n) => { let v = pop!(); if let Some(s) = self.realms[self.realm as usize].lex.get_mut(n) { s.0 = v } else { let g = self.realms[self.realm as usize].global; self.o(g).props.put(*n, v, WEC) } }
                     Op::DeclVar(n) => { save!(); let g = self.realms[self.realm as usize].global; if !ok!(self.has(g, *n)) { self.o(g).props.put(*n, Undef, W | E) } }
                     Op::DeclFn(n) => { save!(); let v = pop!(); let g = self.realms[self.realm as usize].global; let old = self.r(g).props.get(*n).map(|p| p.flags); if old.is_some_and(|f| f & C == 0) { ok!(self.set(&Obj(g), *n, v, false)) } else { self.o(g).props.put(*n, v, W | E) } }
+                    Op::EvalVar(n) => {
+                        save!();
+                        let r = &self.realms[self.realm as usize];
+                        let g = r.global;
+                        if r.lex.contains_key(n) { let e = self.twice(*n); fail!(e) }
+                        if self.r(g).props.get(*n).is_none() {
+                            if self.r(g).fixed { let t = self.names.text(*n); let e = self.error(p::TypeError, &format!("Cannot declare global variable '{t}'")); fail!(Err::Throw(e)) }
+                            self.o(g).props.put(*n, Undef, WEC)
+                        }
+                    }
+                    Op::EvalFn(n) => {
+                        save!();
+                        let v = pop!();
+                        let r = &self.realms[self.realm as usize];
+                        let g = r.global;
+                        if r.lex.contains_key(n) { let e = self.twice(*n); fail!(e) }
+                        let old = self.r(g).props.get(*n).map(|p| (p.flags, matches!(p.val, Pair(_))));
+                        let bad = match old { None => self.r(g).fixed, Some((f, pair)) => f & C == 0 && (pair || f & (W | E) != W | E) };
+                        if bad { let t = self.names.text(*n); let e = self.error(p::TypeError, &format!("Cannot declare global function '{t}'")); fail!(Err::Throw(e)) }
+                        if old.is_some_and(|f| f.0 & C == 0) { ok!(self.set(&Obj(g), *n, v, false)) } else { self.o(g).props.put(*n, v, WEC) }
+                    }
+                    Op::EvalLoc(h, n) => {
+                        let s = scope!(*h);
+                        let o = match self.heap.scopes[s].vars[0] { Obj(o) => o, _ => { save!(); let o = self.alloc(None, Class::Plain); self.heap.scopes[s].vars[0] = Obj(o); o } };
+                        if self.r(o).props.get(*n).is_none() { self.o(o).props.put(*n, Undef, WEC) }
+                    }
+                    Op::Twice(n) => { save!(); let e = self.twice(*n); fail!(e) }
                     Op::DeclLex(n, c) => {
                         let r = &mut self.realms[self.realm as usize];
                         if r.lex.contains_key(n) { save!(); let t = self.names.text(*n); let e = self.error(p::SyntaxError, &format!("Identifier '{t}' has already been declared")); fail!(Err::Throw(e)) }
@@ -1853,6 +1882,7 @@ impl Vm {
                         match self.leave(v) { Ok(Some(v)) => return Ok(v), Ok(None) => continue 'frame, Err(e) => return Err(e) }
                     }
                     Op::BadConst(n) => { save!(); let e = if *n == k::empty { self.error(p::SyntaxError, "Invalid left-hand side in assignment") } else { self.error(p::TypeError, "Assignment to constant variable.") }; fail!(Err::Throw(e)) }
+                    Op::HasWith(_) if matches!(self.stack[self.stack.len() - 1], Undef) => push!(Bool(false)),
                     Op::HasWith(n) => { save!(); let o = self.stack[self.stack.len() - 1].clone(); let o = ok!(self.to_object(&o)); let mut r = ok!(self.has(o, *n)); if r { let u = ok!(self.get(&Obj(o), k::unscopables)); if let Obj(_) = u { r = !ok!(self.get(&u, *n)).truth() } } push!(Bool(r)) }
                     Op::Import => { save!(); let v = pop!(); let v = match self.importer { Some(f) => ok!(f(self, v)), None => { let p = self.promise(); let e = self.error(p::TypeError, "Failed to fetch dynamically imported module"); self.settle(p, false, e); Obj(p) } }; push!(v) }
                 }

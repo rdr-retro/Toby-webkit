@@ -20,6 +20,8 @@ pub enum Op {
     GetVar(u16, u16), SetVar(u16, u16), GetVarT(u16, u16, Key), CheckVar(u16, u16, Key),
     GetGlob(Key, Cell<u32>), TypeGlob(Key), SetGlob(Key, Cell<u32>), InitGlob(Key),
     DeclVar(Key), DeclFn(Key), DeclLex(Key, bool),
+    /// Lo que estrena un `eval`: fuera de todo, o en la función que lo llama.
+    EvalVar(Key), EvalFn(Key), EvalLoc(u16, Key), Twice(Key),
     PushScope(u16), PopScope, CopyScope,
     This, NewTarget, Callee, ImportMeta, Arguments, Rest(u16), HomeCtor,
     GetProp(Key, Cell<u16>), GetMethod(Key, Cell<u16>), SetProp(Key, Cell<u16>), GetIdx, GetIdxMethod, SetIdx, DelProp(Key), DelIdx,
@@ -105,14 +107,25 @@ pub struct Code {
 }
 
 /// Un bloque con variables fuera de la pila, visto desde un `eval`.
-pub struct View { pub names: Vec<(Key, u16, How)>, pub with: bool }
+pub struct View { pub names: Vec<(Key, u16, How)>, pub with: bool, kind: Kind, params: bool }
+
+/// Qué es un bloque para quien declara con `var`. `Grows` guarda lo que los
+/// `eval` le añaden a la función de dentro: un objeto, como en un `with`.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind { Block, Func, Arrow, Grows }
+
+/// Dónde queda un `var`.
+enum Home { Own(usize, u16), Grows(u16), Global, Clash }
 
 #[derive(Clone, Copy)]
 enum Place { Loc(u16), Heap(u16) }
 
 struct Var { place: Place, how: How, ready: bool, patch: Option<usize> }
 
-struct Sc { vars: QuickMap<Key, Var>, heap: bool, func: usize, with: bool, switch: bool, order: Vec<(Key, u16, How)> }
+struct Sc { vars: QuickMap<Key, Var>, heap: bool, func: usize, with: bool, switch: bool, order: Vec<(Key, u16, How)>, kind: Kind, /** Se están dando los valores de los parámetros. */ params: bool }
+
+/// Un bloque vacío con el mismo sitio en la cadena que otro.
+fn top_like(s: &Sc) -> Sc { Sc { vars: Default::default(), heap: s.heap, func: s.func, with: false, switch: false, order: vec![], kind: Kind::Block, params: false } }
 
 enum Ctl<'a> {
     Loop { labels: Vec<Key>, breaks: Vec<usize>, nexts: Vec<usize>, looping: bool },
@@ -137,16 +150,18 @@ pub fn compile(p: &super::parse::Program, src: Rc<str>, names: &mut Names, mode:
     if let Mode::Eval(view) = &mode {
         for v in view.iter() {
             let vars = v.names.iter().map(|(n, i, how)| (*n, Var { place: Place::Heap(*i), how: *how, ready: false, patch: None })).collect();
-            c.scopes.push(Sc { vars, heap: true, func: usize::MAX, with: v.with, switch: false, order: vec![] });
+            c.scopes.push(Sc { vars, heap: true, func: usize::MAX, with: v.with, switch: false, order: vec![], kind: v.kind, params: v.params });
         }
     }
     c.begin(false, false, false);
     let done = c.slot();
     if let Some(f) = c.fcs.last_mut() { f.done = Some(done) }
-    let nested = matches!(&mode, Mode::Eval(v) if !v.is_empty());
-    if nested {
-        // Lo que declara un eval se queda en él.
+    if eval && p.strict {
+        // Lo que declara un eval estricto se queda en él.
         c.enter(&p.scope, true);
+        if let Some(s) = c.scopes.last_mut() { s.kind = Kind::Func }
+    } else if eval {
+        c.eval_names(p);
     } else {
         for d in &p.scope.decls {
             match d.how {
@@ -157,12 +172,11 @@ pub fn compile(p: &super::parse::Program, src: Rc<str>, names: &mut Names, mode:
             }
         }
     }
-    c.functions(&p.body);
+    if eval && !p.strict { c.eval_functions(&p.body) } else { c.functions(&p.body) }
     for s in &p.body { c.stmt(s) }
-    if nested { c.leave() }
+    if eval { c.leave() }
     c.op(Op::GetLoc(done));
     c.op(Op::Ret);
-    let _ = eval;
     let f = c.finish();
     Rc::new(Code { name: k::empty, strict: p.strict, ..f })
 }
@@ -171,6 +185,9 @@ pub fn compile_fn(f: &Rc<Func>, src: Rc<str>, names: &mut Names) -> Rc<Code> {
     let mut c = Compiler { names, scopes: vec![], fcs: vec![], src, hidden: false, module: false };
     c.function(f)
 }
+
+impl View { /// Aquí empieza una función con su propio `new.target`.
+    pub fn is_function(&self) -> bool { self.kind == Kind::Func } }
 
 impl<'a> Compiler<'a> {
     fn begin(&mut self, is_async: bool, gen: bool, derived: bool) {
@@ -209,7 +226,7 @@ impl<'a> Compiler<'a> {
         let func = self.fcs.len();
         let heap = s.decls.iter().filter(|d| d.caught).count();
         if heap > 0 { self.op(Op::PushScope(heap as u16)) }
-        let mut sc = Sc { vars: Default::default(), heap: heap > 0, func, with: false, switch: false, order: vec![] };
+        let mut sc = Sc { vars: Default::default(), heap: heap > 0, func, with: false, switch: false, order: vec![], kind: Kind::Block, params: false };
         let mut next = 0;
         for d in &s.decls {
             let ready = matches!(d.how, How::Var | How::Fn | How::Param | How::Catch | How::Hidden);
@@ -234,10 +251,10 @@ impl<'a> Compiler<'a> {
         self.fc().free -= locals;
     }
     /// Dónde vive un nombre: variable, saltos hasta su bloque, y los `with` de por medio.
-    fn find(&self, n: Key) -> (Option<(usize, u16)>, Vec<u16>) {
+    fn find(&self, n: Key) -> (Option<(usize, u16)>, Vec<(u16, bool)>) {
         let (mut hops, mut withs) = (0, vec![]);
         for (i, s) in self.scopes.iter().enumerate().rev() {
-            if s.with && n != k::with_ && n != k::this { withs.push(hops) }
+            if s.with && n != k::with_ && n != k::this { withs.push((hops, s.kind == Kind::Grows)) }
             if s.vars.contains_key(&n) { return (Some((i, hops)), withs) }
             if s.heap { hops += 1 }
         }
@@ -250,12 +267,12 @@ impl<'a> Compiler<'a> {
     fn get(&mut self, n: Key, at: u32, kind: u8) {
         let (found, withs) = self.find(n);
         let mut ends = vec![];
-        for h in withs {
+        for (h, grows) in withs {
             self.op(Op::GetVar(h, 0));
             self.op(Op::HasWith(n));
             let no = self.jump(Op::JmpF);
             // Una función importada no recibe `this`.
-            match kind { 2 if self.module => { self.op_at(Op::GetProp(n, Cell::new(0)), at); self.op(Op::Undef) } 2 => self.op_at(Op::GetMethod(n, Cell::new(0)), at), _ => self.op_at(Op::GetProp(n, Cell::new(0)), at) }
+            match kind { 2 if self.module || grows => { self.op_at(Op::GetProp(n, Cell::new(0)), at); self.op(Op::Undef) } 2 => self.op_at(Op::GetMethod(n, Cell::new(0)), at), _ => self.op_at(Op::GetProp(n, Cell::new(0)), at) }
             ends.push(self.jump(Op::Jmp));
             self.land(no);
             self.op(Op::Pop);
@@ -288,7 +305,7 @@ impl<'a> Compiler<'a> {
         let (found, withs) = self.find(n);
         let mut ends = vec![];
         if !init {
-            for h in withs {
+            for (h, _) in withs {
                 self.op(Op::GetVar(h, 0));
                 self.op(Op::HasWith(n));
                 let no = self.jump(Op::JmpF);
@@ -318,6 +335,60 @@ impl<'a> Compiler<'a> {
         for e in ends { self.land(e) }
     }
 
+    // --- Lo que declara un `eval` -----------------------------------------
+
+    /// La función (o el mundo) a la que va a parar un `var`.
+    fn home(&self, n: Key) -> Home {
+        let mut hops = 0;
+        for (i, s) in self.scopes.iter().enumerate().rev() {
+            let how = s.vars.get(&n).map(|v| v.how);
+            let fixed = matches!(how, Some(How::Let | How::Const | How::Class));
+            match s.kind {
+                Kind::Grows => return Home::Grows(hops),
+                Kind::Block => if fixed || how == Some(How::Fn) { return Home::Clash },
+                // En los valores de los parámetros, el cuerpo aún no existe.
+                Kind::Func | Kind::Arrow if s.params => if how == Some(How::Param) || n == k::arguments && s.kind == Kind::Func { return Home::Clash },
+                Kind::Func | Kind::Arrow => match how {
+                    _ if fixed => return Home::Clash,
+                    None => {}
+                    Some(How::Hidden) if n != k::arguments => {}
+                    _ => return Home::Own(i, hops),
+                },
+            }
+            if s.heap { hops += 1 }
+        }
+        Home::Global
+    }
+    /// Guarda lo de arriba de la pila donde iría un `var`, sin mirar los bloques.
+    fn put_home(&mut self, n: Key, fresh: bool) {
+        match self.home(n) {
+            Home::Own(i, h) => match self.scopes[i].vars[&n].place { Place::Loc(l) => self.op(Op::SetLoc(l)), Place::Heap(x) => self.op(Op::SetVar(h, x)) },
+            Home::Grows(h) => { self.op(Op::GetVar(h, 0)); self.op(Op::Swap); self.op(Op::SetProp(n, Cell::new(0))); self.op(Op::Pop) }
+            Home::Global => self.op(if fresh { Op::EvalFn(n) } else { Op::SetGlob(n, Cell::new(0)) }),
+            Home::Clash => self.op(Op::Pop),
+        }
+    }
+    fn eval_names(&mut self, p: &super::parse::Program) {
+        let (vars, own): (Vec<&Decl>, Vec<&Decl>) = p.scope.decls.iter().partition(|d| matches!(d.how, How::Var | How::Fn));
+        // Primero lo que no puede ser: si algo choca, no se declara nada.
+        for d in &vars { if let Home::Clash = self.home(d.name) { self.op(Op::Twice(d.name)) } }
+        for d in &vars {
+            match self.home(d.name) {
+                Home::Grows(h) => self.op(Op::EvalLoc(h, d.name)),
+                Home::Global if d.how == How::Var => self.op(Op::EvalVar(d.name)),
+                _ => {}
+            }
+        }
+        self.enter(&Scope { decls: own.into_iter().cloned().collect(), eval: p.scope.eval, grows: false }, true);
+    }
+    fn eval_functions(&mut self, body: &'a [Stmt]) {
+        for s in body {
+            let mut s = s;
+            while let Stmt::Label(_, i) = s { s = i }
+            if let Stmt::Fn(n, f, _) = s { self.closure(f); self.put_home(*n, true) }
+        }
+    }
+
     // --- Funciones --------------------------------------------------------
 
     fn function(&mut self, f: &'a Rc<Func>) -> Rc<Code> {
@@ -325,14 +396,29 @@ impl<'a> Compiler<'a> {
         // Los parámetros sencillos se quedan donde los deja la llamada.
         let n = f.params.len() as u16;
         for _ in 0..n { self.slot(); }
-        let heap = f.scope.decls.iter().filter(|d| d.caught).count();
+        if f.scope.grows {
+            // El nombre propio va detrás: un `eval` puede declarar otro igual.
+            self.op(Op::PushScope(1 + f.own_name as u16));
+            self.op(Op::Undef);
+            self.op(Op::SetVar(0, 0));
+            self.fc().ctl.push(Ctl::Scope);
+            let mut vars: QuickMap<Key, Var> = Default::default();
+            if f.own_name {
+                self.op(Op::Callee);
+                self.op(Op::SetVar(0, 1));
+                vars.insert(f.name, Var { place: Place::Heap(1), how: How::Hidden, ready: true, patch: None });
+            }
+            self.scopes.push(Sc { vars, heap: true, func: self.fcs.len(), with: true, switch: false, order: vec![], kind: Kind::Grows, params: false });
+        }
+        let aside = |d: &Decl| f.scope.grows && f.own_name && d.how == How::Hidden && d.name == f.name;
+        let heap = f.scope.decls.iter().filter(|d| d.caught && !aside(d)).count();
         if heap > 0 { self.op(Op::PushScope(heap as u16)); self.fc().ctl.push(Ctl::Scope) }
-        let mut sc = Sc { vars: Default::default(), heap: heap > 0, func: self.fcs.len(), with: false, switch: false, order: vec![] };
+        let mut sc = Sc { vars: Default::default(), heap: heap > 0, func: self.fcs.len(), with: false, switch: false, order: vec![], kind: if f.arrow { Kind::Arrow } else { Kind::Func }, params: f.params.iter().any(|(p, d)| d.is_some() || !matches!(p, Pat::To(_))) || matches!(f.rest, Some(Pat::Array(..) | Pat::Object(..))) };
         let mut next = 0u16;
         let mut plain: QuickMap<Key, u16> = Default::default();
         for (i, (p, _)) in f.params.iter().enumerate() { if let Pat::To(Expr::Name(n, _)) = p { plain.insert(*n, i as u16); } }
         let mut late = vec![];
-        for d in &f.scope.decls {
+        for d in f.scope.decls.iter().filter(|d| !aside(d)) {
             let ready = !matches!(d.how, How::Let | How::Const | How::Class) && d.name != k::this;
             let (place, mut patch) = if d.caught { next += 1; (Place::Heap(next - 1), None) }
                 else if let Some(i) = plain.get(&d.name) { (Place::Loc(*i), None) }
@@ -346,7 +432,7 @@ impl<'a> Compiler<'a> {
         for o in late { self.op(Op::Undef); self.op(o) }
         self.scopes.push(sc);
         if f.uses_args && f.scope.decls.iter().any(|d| d.name == k::arguments && d.how == How::Hidden) { self.op(Op::Arguments); self.put(k::arguments, 0, true) }
-        if f.own_name { self.op(Op::Callee); self.put(f.name, 0, true) }
+        if f.own_name && !f.scope.grows { self.op(Op::Callee); self.put(f.name, 0, true) }
         for (i, (p, d)) in f.params.iter().enumerate() {
             let i = i as u16;
             if let Some(d) = d {
@@ -366,11 +452,13 @@ impl<'a> Compiler<'a> {
             }
         }
         if let Some(r) = &f.rest { self.op(Op::Rest(n)); self.store(r, true) }
+        if let Some(s) = self.scopes.last_mut() { s.params = false }
         if f.gen { self.op(Op::Start) }
         self.functions(&f.body);
         for s in &f.body { self.stmt(s) }
         self.finish_return(f.ctor);
         self.scopes.pop();
+        if f.scope.grows { self.scopes.pop(); }
         let code = self.finish();
         let length = f.params.iter().take_while(|p| p.1.is_none()).count() as u16;
         Rc::new(Code { name: f.name, params: n, length, strict: f.strict, arrow: f.arrow, is_async: f.is_async, gen: f.gen, method: f.method, ctor: f.ctor, keep_args: f.uses_args || f.rest.is_some() || f.scope.eval, simple: !(f.uses_args || f.rest.is_some() || f.scope.eval || f.is_async || f.gen || f.ctor.is_some()), span: f.span, ..code })
@@ -427,11 +515,10 @@ impl<'a> Compiler<'a> {
                 // Al pasar por aquí, la función del bloque sale fuera.
                 self.get(*n, 0, 0);
                 let top = self.scopes.pop().expect("bloque");
-                let hop = top.heap as u16;
-                match self.find(*n).0 {
-                    None => self.op(Op::SetGlob(*n, Cell::new(0))),
-                    Some((i, h)) => match self.scopes[i].vars[n].place { Place::Loc(l) => self.op(Op::SetLoc(l)), Place::Heap(x) => self.op(Op::SetVar(h + hop, x)) },
-                }
+                // Se deja un hueco: el bloque sigue abierto al correr.
+                self.scopes.push(top_like(&top));
+                self.put_home(*n, false);
+                self.scopes.pop();
                 self.scopes.push(top);
             },
             Stmt::Class(n, c) => { self.class(c); self.put(*n, 0, true) }
@@ -954,7 +1041,7 @@ impl<'a> Compiler<'a> {
             e => self.expr(e),
         }
     }
-    fn view(&self) -> Rc<Vec<View>> { Rc::new(self.scopes.iter().filter(|s| s.heap).map(|s| View { names: if s.order.is_empty() { s.vars.iter().filter_map(|(n, v)| if let Place::Heap(i) = v.place { Some((*n, i, v.how)) } else { None }).collect() } else { s.order.clone() }, with: s.with }).collect()) }
+    fn view(&self) -> Rc<Vec<View>> { Rc::new(self.scopes.iter().filter(|s| s.heap).map(|s| View { names: if s.order.is_empty() { s.vars.iter().filter_map(|(n, v)| if let Place::Heap(i) = v.place { Some((*n, i, v.how)) } else { None }).collect() } else { s.order.clone() }, with: s.with, kind: s.kind, params: s.params }).collect()) }
 
     fn delete(&mut self, e: &'a Expr) {
         match e {
@@ -971,7 +1058,21 @@ impl<'a> Compiler<'a> {
                 match &**p { Prop::Key(n) => self.op(Op::DelProp(*n)), Prop::Computed(e) => { self.expr(e); self.op(Op::DelIdx) } _ => {} }
                 for j in out { self.land(j) }
             }
-            Expr::Name(n, _) => { if self.find(*n).0.is_some() { self.op(Op::False) } else { self.op(Op::Undef); self.op(Op::DelProp(*n)) } }
+            Expr::Name(n, _) => {
+                let (found, withs) = self.find(*n);
+                let mut ends = vec![];
+                for (h, _) in withs {
+                    self.op(Op::GetVar(h, 0));
+                    self.op(Op::HasWith(*n));
+                    let no = self.jump(Op::JmpF);
+                    self.op(Op::DelProp(*n));
+                    ends.push(self.jump(Op::Jmp));
+                    self.land(no);
+                    self.op(Op::Pop);
+                }
+                if found.is_some() { self.op(Op::False) } else { self.op(Op::Undef); self.op(Op::DelProp(*n)) }
+                for e in ends { self.land(e) }
+            }
             e => { self.effect(e); self.op(Op::True) }
         }
     }

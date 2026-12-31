@@ -21,7 +21,7 @@ words! { var "var" let_ "let" const_ "const" function "function" class "class" e
     null "null" true_ "true" false_ "false" async_ "async" await_ "await" yield_ "yield" of "of" get "get" set "set" static_ "static" with "with" debugger "debugger" import "import" export "export" enum_ "enum" target "target" meta "meta" constructor "constructor" proto "__proto__" as_ "as" from "from" arguments "arguments" }
 
 #[derive(Default)]
-struct Sc { func: bool, arrow: bool, decls: Vec<Decl>, by: QuickMap<Key, usize>, refs: Vec<(Key, bool)>, eval: bool, args: bool }
+struct Sc { func: bool, arrow: bool, decls: Vec<Decl>, by: QuickMap<Key, usize>, refs: Vec<(Key, bool)>, eval: bool, args: bool, grows: bool }
 
 pub struct Parser<'a> {
     lx: Lexer<'a>,
@@ -42,9 +42,10 @@ pub struct Parser<'a> {
     pub derived: bool,
     /// Solo al leer un módulo: lo que hay que cambiar en su texto.
     notes: Option<Box<module::Notes>>,
+    target: bool,
 }
 
-pub struct Program { pub body: Vec<Stmt>, pub scope: Scope, pub strict: bool }
+pub struct Program { pub body: Vec<Stmt>, pub scope: Scope, pub strict: bool, /** Usa `new.target` fuera de sus funciones. */ pub target: bool }
 
 pub fn program(src: &str, names: &mut Names, strict: bool) -> Res<Program> {
     let mut p = Parser::new(src, names)?;
@@ -53,8 +54,8 @@ pub fn program(src: &str, names: &mut Names, strict: bool) -> Res<Program> {
     p.directives();
     let mut body = vec![];
     while p.t != Tok::End { body.push(p.stmt()?) }
-    let strict = p.strict;
-    Ok(Program { body, scope: p.close(None).0, strict })
+    let (strict, target) = (p.strict, p.target);
+    Ok(Program { body, scope: p.close(None).0, strict, target })
 }
 
 /// `new Function(a, b, cuerpo)`.
@@ -76,7 +77,7 @@ const DEEPEST: u32 = 1500;
 impl<'a> Parser<'a> {
     fn new(src: &'a str, names: &'a mut Names) -> Res<Self> {
         let w = Words::new(names);
-        let mut p = Parser { lx: Lexer::new(src), names, w, t: Tok::End, pos: 0, end: 0, nl: false, scopes: vec![], in_async: false, in_gen: false, strict: false, no_in: false, depth: 0, derived: false, notes: None };
+        let mut p = Parser { lx: Lexer::new(src), names, w, t: Tok::End, pos: 0, end: 0, nl: false, scopes: vec![], in_async: false, in_gen: false, strict: false, no_in: false, depth: 0, derived: false, notes: None, target: false };
         p.next()?;
         Ok(p)
     }
@@ -121,6 +122,12 @@ impl<'a> Parser<'a> {
     // --- Nombres --------------------------------------------------------
 
     fn open(&mut self, func: bool, arrow: bool) { self.scopes.push(Sc { func, arrow, ..Sc::default() }) }
+    /// Aquí se llama a `eval`: ve todos los nombres y, si no es código estricto,
+    /// lo que declare con `var` se queda en la función que lo llama.
+    fn has_eval(&mut self) {
+        if let Some(s) = self.scopes.last_mut() { s.eval = true }
+        if !self.strict { if let Some(s) = self.scopes.iter_mut().rev().find(|s| s.func) { s.grows = true } }
+    }
     fn uses(&mut self, k: Key) { if let Some(s) = self.scopes.last_mut() { s.refs.push((k, false)) } }
     fn put(s: &mut Sc, name: Key, how: How) {
         if let Some(i) = s.by.get(&name) { if matches!(how, How::Fn) && s.decls[*i].how == How::Var { s.decls[*i].how = How::Fn } return }
@@ -166,7 +173,7 @@ impl<'a> Parser<'a> {
         }
         if s.eval { for d in &mut s.decls { d.caught = true } }
         if let Some(up) = up { up.refs.extend(rest); up.eval |= s.eval }
-        (Scope { decls: s.decls, eval: s.eval }, s.args, named)
+        (Scope { decls: s.decls, eval: s.eval, grows: s.grows }, s.args, named)
     }
 
     // --- Sentencias -----------------------------------------------------
@@ -257,7 +264,7 @@ impl<'a> Parser<'a> {
             let mut catch = None;
             if self.eat_kw(self.w.catch)? {
                 self.open(false, false);
-                let to = if self.eat(P::LParen)? { let p = self.binding(How::Catch)?; self.need(P::RParen)?; Some(p) } else { None };
+                let to = if self.eat(P::LParen)? { let how = if matches!(self.t, Tok::Word(..)) { How::Catch } else { How::Let }; let p = self.binding(how)?; self.need(P::RParen)?; Some(p) } else { None };
                 let b = self.braces()?;
                 catch = Some((to, Box::new(b), self.close(None).0));
             }
@@ -515,7 +522,9 @@ impl<'a> Parser<'a> {
         self.need(P::Arrow)?;
         let moved = self.scopes.last_mut().map(|s| s.refs.split_off(mark)).unwrap_or_default();
         self.open(true, true);
+        let evals = moved.iter().any(|r| r.0 == k::eval);
         if let Some(s) = self.scopes.last_mut() { s.refs = moved }
+        if evals { self.has_eval() }
         let mut params = vec![];
         for e in items {
             let (p, d) = match e { Expr::Assign(p, d, _) => (*p, Some(*d)), e => (self.pattern(e)?, None) };
@@ -844,7 +853,7 @@ impl<'a> Parser<'a> {
                         continue;
                     }
                     let a = self.args()?;
-                    if let Expr::Name(k::eval, _) = &e { if let Some(s) = self.scopes.last_mut() { s.eval = true } }
+                    if let Expr::Name(k::eval, _) = &e { self.has_eval() }
                     Expr::Call(Box::new(e), a, false, at)
                 }
                 Tok::Tmpl(..) => self.tagged(e, from)?,
@@ -898,7 +907,7 @@ impl<'a> Parser<'a> {
     fn new_expr(&mut self) -> Res<Expr> {
         let at = self.pos as u32;
         self.next()?;
-        if self.eat(P::Dot)? { return if self.eat_kw(self.w.target)? { Ok(Expr::NewTarget) } else { self.bad() } }
+        if self.eat(P::Dot)? { return if self.eat_kw(self.w.target)? { if !self.scopes.iter().any(|s| s.func && !s.arrow) { self.target = true } Ok(Expr::NewTarget) } else { self.bad() } }
         let mut e = if self.kw(self.w.new) { self.new_expr()? } else { self.primary()? };
         loop {
             let p = self.pos as u32;

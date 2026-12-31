@@ -49,6 +49,17 @@ Lo que hizo un script antes de fallar se queda hecho, como en cualquier navegado
 
 Pendiente: un módulo no ve las funciones de otro que lo pide a él hasta que ese se ejecuta.
 
+### `eval`
+
+Lo que declara un `eval` con `var` o `function` se queda en la función que lo llama (`Kind::Grows` y `home` en `compile.rs`): un objeto que se mira como el de un `with`. Solo lo llevan las funciones que lo usan. Falta: cuerpo y parámetros con ámbitos separados. Ladybird contó en enero de 2025 que Google les daba «este navegador no es seguro» porque su script no acababa, por un fallo con `eval`. En Toby ese script sí acababa: que esto lo arregle está por comprobar.
+
+### Pruebas oficiales
+
+`test/oficiales/` pasa test262 (licencia BSD, no se sube: se descarga en `/dev/shm/t262`). 31 de diciembre de 2026: 67.926 de 78.502 (86,5 %); un tercio de los fallos son errores de sintaxis que Toby no avisa. Siempre con tope de memoria: sin él, una sola prueba se comió 4 GB y cerró la sesión.
+
+    cd test/oficiales && CARGO_TARGET_DIR=/dev/shm/toby-oficiales cargo build --release
+    systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 python3 mide.py eval-code
+
 ## Páginas vivas
 
 `web::open_live` abre la página en su hilo y devuelve una `OpenPage`: se le mandan sucesos (`live::Act`) y responde con la página cambiada (`live::Update`), con si deja hacer lo de siempre (seguir el enlace, enviar) y con lo que pide ella (`live::Wish`: foco, desplazarse, copiar). La ventana le cuenta dónde ha quedado cada elemento, el desplazamiento y el paso del ratón. Lo de otros sitios solo se lee con su permiso (CORS). Al salir de la página su hilo se para.

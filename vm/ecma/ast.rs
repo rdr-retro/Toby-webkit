@@ -72,7 +72,7 @@ pub struct Decl { pub name: Key, pub how: How, pub caught: bool }
 /// Nombres que nacen en un bloque o función. `caught`: los usa una función de
 /// dentro, así que tienen que vivir fuera de la pila.
 #[derive(Debug, Default)]
-pub struct Scope { pub decls: Vec<Decl>, pub eval: bool }
+pub struct Scope { pub decls: Vec<Decl>, pub eval: bool, /** Tiene dentro un `eval` que puede estrenarle variables. */ pub grows: bool }
 
 #[derive(Debug)]
 pub struct Func {
