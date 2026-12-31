@@ -460,6 +460,51 @@ fn host(vm: &mut Vm, h: Id) {
         };
         Ok(match out { Some(d) => bytes_val(vm, d), None => Null })
     });
+    on!("extras", 0, |vm, _| { let code = vm.load(include_str!("nuevas.js"), "nuevas", Mode::Lib)?; vm.run_code(code, None, None) });
+    on!("bases", 0, |vm, _| { let code = vm.load(include_str!("basedatos.js"), "basedatos", Mode::Lib)?; vm.run_code(code, None, None) });
+    on!("base", 5, |vm, c| {
+        let what = vm.text(&c.a(vm, 0))?;
+        let place = world(vm).origin.clone();
+        // Quien no tiene sitio propio no tiene dónde guardar.
+        let free = !world(vm).opaque && place != "null" && !place.is_empty();
+        if what == "allowed" { return Ok(Bool(free)) }
+        if !free { return Ok(Null) }
+        let key = vm.text(&c.a(vm, 1))?;
+        let mut all = BASES.lock().unwrap_or_else(|e| e.into_inner());
+        let b = all.entry(place).or_default();
+        match what.as_str() {
+            "get" => { let v = b.rows.get(&key).cloned(); drop(all); Ok(v.map_or(Null, |v| js(&v))) }
+            // Da lo que había. Nada quita la fila; si no cabe, falso.
+            "put" => {
+                let v = c.a(vm, 2);
+                let old = if let Null = v { b.rows.remove(&key) } else {
+                    let v = vm.text(&v)?;
+                    if b.size + key.len() + v.len() > MOST_BASE { return Ok(Bool(false)) }
+                    b.size += key.len() + v.len();
+                    b.rows.insert(key.clone(), v)
+                };
+                if let Some(o) = &old { b.size = b.size.saturating_sub(key.len() + o.len()) }
+                drop(all);
+                Ok(old.map_or(Null, |v| js(&v)))
+            }
+            _ => {
+                let (to, most, back) = (vm.text(&c.a(vm, 2))?, vm.to_num(&c.a(vm, 3))?, c.a(vm, 4).truth());
+                if key >= to { return Ok(vm.array(vec![])) }
+                let most = if most < 0.0 { usize::MAX } else { most as usize };
+                let found = b.rows.range(key..to).map(|(k, v)| (k.clone(), v.clone()));
+                let list: Vec<(String, String)> = if back { found.rev().take(most).collect() } else { found.take(most).collect() };
+                drop(all);
+                let held = vm.held.len();
+                let mut out = vec![];
+                for (k, v) in list { let x = vm.array(vec![js(&k), js(&v)]); vm.held.push(x.clone()); out.push(x) }
+                let out = vm.array(out);
+                vm.held.truncate(held);
+                Ok(out)
+            }
+        }
+    });
+    on!("pack", 2, |vm, c| { let (f, v) = (vm.text(&c.a(vm, 0))?, c.a(vm, 1)); let b = bytes_of(vm, &v); Ok(bytes_val(vm, super::pack::pack(&f, &b))) });
+    on!("unpack", 2, |vm, c| { let (f, v) = (vm.text(&c.a(vm, 0))?, c.a(vm, 1)); let b = bytes_of(vm, &v); Ok(super::pack::unpack(&f, &b).map_or(Null, |b| bytes_val(vm, b))) });
     on!("digest", 2, |vm, c| { let (a, v) = (vm.text(&c.a(vm, 0))?, c.a(vm, 1)); let b = bytes_of(vm, &v); Ok(match digest(&a, &b) { Some(d) => bytes_val(vm, d), None => Null }) });
     // Un símbolo interno, el mismo en todos los documentos.
     on!("shared", 1, |vm, c| { let k = vm.text(&c.a(vm, 0))?; if let Some(s) = page(vm).shared.get(&k) { return Ok(s.clone()) } let s = Val::Sym(vm.names.symbol(Str::new(&k))); page(vm).shared.insert(k, s.clone()); Ok(s) });
@@ -479,17 +524,31 @@ fn host(vm: &mut Vm, h: Id) {
     });
     on!("portSend", 3, |vm, c| { let to = vm.to_num(&c.a(vm, 0))? as u64; let (v, l) = (c.a(vm, 1), vm.list(&c.a(vm, 2))?); let me = vm.realm; let Some((a, b)) = page(vm).ports.get(&to).copied() else { return Ok(Undef) }; let other = if a == me { b } else { a }; if page(vm).worlds[other as usize].dead { return Ok(Undef) } deliver(vm, other, &v, l, |vm, v, l| { let f = helper(vm, other, "portGive")?; vm.call(&f, &Undef, &[Num(to as f64), v, l]) })?; Ok(Undef) });
 }
+/// Lo de `indexedDB` de cada sitio: textos en orden, y cuánto ocupan.
+#[derive(Default)]
+struct Base { rows: std::collections::BTreeMap<String, String>, size: usize }
+static BASES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Base>>> = std::sync::LazyLock::new(Default::default);
+const MOST_BASE: usize = 64 << 20;
+/// Lo más que se guarda de un sitio al cerrar.
+const KEPT_BASE: usize = 8 << 20;
+/// Delante del nombre de un sitio, en lo que se guarda: es de `indexedDB`.
+const BASE_MARK: &str = "indexedDB ";
+
 /// Lo guardado con `localStorage`: dura lo que dure el navegador abierto.
 type Stores = HashMap<(String, u8), Vec<(String, String)>>;
 static STORES: std::sync::Mutex<Option<Stores>> = std::sync::Mutex::new(None);
 /// Lo de `localStorage` de cada sitio, para guardarlo. Lo de `sessionStorage` no.
 pub fn lasting_stores() -> Vec<(String, Vec<(String, String)>)> {
     let mut l: Vec<_> = STORES.lock().ok().and_then(|s| s.as_ref().map(|s| s.iter().filter(|((o, k), l)| *k == 0 && !l.is_empty() && o.starts_with("http")).map(|((o, _), l)| (o.clone(), l.clone())).collect())).unwrap_or_default();
+    if let Ok(b) = BASES.lock() { l.extend(b.iter().filter(|(o, b)| o.starts_with("http") && !b.rows.is_empty() && b.size <= KEPT_BASE).map(|(o, b)| (format!("{BASE_MARK}{o}"), b.rows.iter().map(|(k, v)| (k.clone(), v.clone())).collect()))) }
     l.sort();
     l
 }
-pub fn bring_stores(list: Vec<(String, Vec<(String, String)>)>) { if let Ok(mut s) = STORES.lock() { let s = s.get_or_insert_default(); for (o, l) in list { s.entry((o, 0)).or_insert(l); } } }
-pub fn forget_stores() { if let Ok(mut s) = STORES.lock() { *s = None } }
+pub fn bring_stores(list: Vec<(String, Vec<(String, String)>)>) {
+    let (bases, list): (Vec<_>, Vec<_>) = list.into_iter().partition(|(o, _)| o.starts_with(BASE_MARK));
+    if let Ok(mut b) = BASES.lock() { for (o, l) in bases { let e = b.entry(o[BASE_MARK.len()..].to_owned()).or_default(); if e.rows.is_empty() { e.size = l.iter().map(|(k, v)| k.len() + v.len()).sum(); e.rows = l.into_iter().collect() } } }
+    if let Ok(mut s) = STORES.lock() { let s = s.get_or_insert_default(); for (o, l) in list { s.entry((o, 0)).or_insert(l); } } }
+pub fn forget_stores() { if let Ok(mut b) = BASES.lock() { b.clear() } if let Ok(mut s) = STORES.lock() { *s = None } }
 
 fn scroll_y(vm: &mut Vm) -> f64 { let g = Obj(vm.realms[vm.realm as usize].global); vm.prop(&g, "scrollY").ok().and_then(|v| if let Num(n) = v { Some(n) } else { None }).unwrap_or(0.0) }
 
@@ -1913,6 +1972,15 @@ mod tests {
         // Se dibuja dentro de su caja, con su propio nombre para los sucesos.
         let at = page.visuals.iter().position(|v| matches!(&**v, crate::web::Visual::Box { tag, .. } if tag == "iframe")).unwrap();
         assert!(page.visuals[at..].iter().any(|v| matches!(&**v, crate::web::Visual::Text(_, t) if t == "marco")));
+    }
+
+    #[test]
+    fn what_a_page_keeps_comes_back_after_closing() {
+        let rows = vec![("d\0b".to_owned(), "{}".to_owned()), ("r\0b\0s\0n8".to_owned(), "[1,[]]".to_owned())];
+        bring_stores(vec![("https://guarda.example".into(), vec![("a".into(), "1".into())]), (format!("{BASE_MARK}https://guarda.example"), rows.clone())]);
+        let kept = lasting_stores();
+        assert!(kept.contains(&(format!("{BASE_MARK}https://guarda.example"), rows)) && kept.contains(&("https://guarda.example".into(), vec![("a".into(), "1".into())])));
+        assert!(BASES.lock().unwrap()["https://guarda.example"].size > 10);
     }
 
     #[test]

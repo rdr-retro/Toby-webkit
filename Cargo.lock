@@ -64,6 +64,7 @@ dependencies = [
  "ab_glyph",
  "brotli-decompressor",
  "image",
+ "miniz_oxide 0.9.1",
  "tiny-skia",
  "ttf-parser",
 ]

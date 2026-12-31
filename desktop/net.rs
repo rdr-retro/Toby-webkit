@@ -17,10 +17,28 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod cache;
 pub use cache::warm;
 
+/// Donde se recuerda qué sitios exigen HTTPS. `curl` lo lee y lo pone al día.
+static STRICT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+pub fn remember_strict(file: PathBuf) {
+    if let Some(d) = file.parent() { let _ = fs::create_dir_all(d); }
+    let _ = STRICT.set(file);
+}
+pub fn forget_strict() { if let Some(f) = STRICT.get() { let _ = fs::remove_file(f); } }
+
 /// Pide las respuestas comprimidas, si este `curl` sabe abrirlas.
 fn squeeze(cmd: &mut Command) {
-    static KNOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *KNOWS.get_or_init(|| { let mut c = Command::new("curl"); c.arg("--version").stdin(Stdio::null()).stderr(Stdio::null()); no_window(&mut c); c.output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("libz")) }) { cmd.arg("--compressed"); }
+    // Lo que sabe este `curl`: el de algunos teléfonos viene recortado.
+    static KNOWS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (packed, strict) = *KNOWS.get_or_init(|| {
+        let mut c = Command::new("curl");
+        c.arg("--version").stdin(Stdio::null()).stderr(Stdio::null());
+        no_window(&mut c);
+        let said = c.output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        (said.contains("libz"), said.contains("HSTS"))
+    });
+    if packed { cmd.arg("--compressed"); }
+    // Sitios que han pedido ir siempre por HTTPS (`Strict-Transport-Security`).
+    if let Some(f) = STRICT.get().filter(|_| strict) { cmd.arg("--hsts").arg(f); }
 }
 
 pub struct Response {
@@ -272,6 +290,49 @@ fn relation(from: Option<&str>, to: &str) -> &'static str {
     if own(from).is_some() && own(from) == own(to) { "same-site" } else { "cross-site" }
 }
 
+/// `a.b.ejemplo.com` y `ejemplo.com` son el mismo sitio.
+fn site_of(host: &str) -> String {
+    let host = host.trim_start_matches('.').to_ascii_lowercase();
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() < 2 || parts.iter().all(|p| p.parse::<u8>().is_ok()) { return host.clone() }
+    let n = if parts.len() > 2 && parts[parts.len() - 1].len() == 2 && matches!(parts[parts.len() - 2], "co" | "com" | "org" | "net" | "gov" | "gob" | "edu" | "ac" | "or" | "ne") { 3 } else { 2 };
+    parts[parts.len() - n..].join(".")
+}
+
+/// `SameSite` de cada cookie (dominio, camino y nombre): 1 `Lax`, 2 `Strict` y
+/// 3 `None`. La que no lo dice cuenta como `Lax`, pero va en los formularios.
+type Limits = HashMap<(String, String, String), u8>;
+static LIMITS: std::sync::LazyLock<std::sync::Mutex<Limits>> = std::sync::LazyLock::new(Default::default);
+fn limits() -> std::sync::MutexGuard<'static, Limits> { LIMITS.lock().unwrap_or_else(|e| e.into_inner()) }
+fn limit_name(r: &CookieRow) -> (String, String, String) { (r.domain.trim_start_matches('.').to_ascii_lowercase(), r.path.clone(), r.name.clone()) }
+fn limit_of(v: &str) -> Option<u8> { match v.trim().to_ascii_lowercase().as_str() { "lax" => Some(1), "strict" => Some(2), "none" => Some(3), _ => None } }
+fn set_limit(r: &CookieRow, v: Option<u8>) { let mut l = limits(); match v { Some(v) => { l.insert(limit_name(r), v); } None => { l.remove(&limit_name(r)); } } }
+/// Lee en las cabeceras de una respuesta qué límite trae cada cookie nueva.
+fn note_limits(heads: &str, rows: &[CookieRow]) {
+    for line in heads.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        if !k.trim().eq_ignore_ascii_case("set-cookie") { continue }
+        let mut parts = v.split(';').map(str::trim);
+        let Some((name, value)) = parts.next().and_then(|p| p.split_once('=')) else { continue };
+        let limit = parts.filter_map(|p| p.split_once('=')).find(|p| p.0.trim().eq_ignore_ascii_case("samesite")).and_then(|p| limit_of(p.1));
+        for r in rows.iter().filter(|r| r.name == name.trim() && r.value == value.trim()) { set_limit(r, limit) }
+    }
+}
+/// Quién pide algo: la página de la que sale, si es ir a otra página, y si envía.
+#[derive(Clone, Copy)]
+struct Asker<'a> { from: &'a str, top: bool, post: bool }
+impl Asker<'_> {
+    /// Si una cookie puede ir en su petición. Lo que pide la persona las lleva
+    /// todas; lo que pide otro sitio, solo las que dejan.
+    fn may(&self, r: &CookieRow) -> bool {
+        if self.from.is_empty() || self.from.starts_with("about:") { return true }
+        let near = split_url(self.from).is_some_and(|(_, _, host)| site_of(&host) == site_of(&r.domain));
+        near || match limits().get(&limit_name(r)) { Some(3) => r.secure, Some(2) => false, Some(_) => self.top && !self.post, None => self.top }
+    }
+    fn jar(&self, text: &str) -> String { serialize_refs(&parse_jar_text(text).iter().filter(|r| self.may(r)).collect::<Vec<_>>()) }
+}
+fn unique() -> u64 { static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+
 fn default_path_of(url: &str) -> String {
     if let Some(sep) = url.find("://") {
         let rest = &url[sep + 3..];
@@ -400,13 +461,13 @@ pub fn store_cookies(url: &str, cookies: &[String]) {
 /// Hace una petición de un script. Varias pueden ir a la vez, así que cada una
 /// escribe sus cookies aparte y luego se juntan.
 pub fn exchange(ask: &NetAsk) -> Result<NetReply, String> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if !valid(&ask.url) { return Err("URL no admitida".into()) }
     let jar = if ask.cookies { JAR.lock().unwrap().clone() } else { None };
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let n = unique();
     let own = |what: &str| private_dir().join(format!("{n}-{what}"));
     let (heads, sent, mine) = (own("cabeceras"), own("cuerpo"), own("cookies"));
-    let before = jar.as_ref().map(|p| fs::read_to_string(p).unwrap_or_default());
+    let asker = Asker { from: &ask.from, top: false, post: false };
+    let before = jar.as_ref().map(|p| asker.jar(&fs::read_to_string(p).unwrap_or_default()));
     let mut cmd = Command::new("curl");
     cmd.args(["-q", "-gsS", "-L", "--max-redirs", "8", "--proto", "=https,http", "--proto-redir", if ask.url.starts_with("https:") { "=https" } else { "=https,http" }, "--max-time", "25", "--max-filesize", MOST_BYTES, "-A", agent_now(), "-H", "Accept-Language: es-ES,es;q=0.9", "-H", "@-", "-D"]).arg(&heads);
     squeeze(&mut cmd);
@@ -453,7 +514,11 @@ pub fn exchange(ask: &NetAsk) -> Result<NetReply, String> {
         Ok(NetReply { status, message, url, headers, body })
     };
     let got = { let mut run = run; run() };
-    if let (Some(before), Ok(_)) = (&before, &got) { merge_cookies(before, &fs::read_to_string(&mine).unwrap_or_default()) }
+    if let (Some(before), Ok(_)) = (&before, &got) {
+        let after = fs::read_to_string(&mine).unwrap_or_default();
+        note_limits(&String::from_utf8_lossy(&fs::read(&heads).unwrap_or_default()), &parse_jar_text(&after));
+        merge_cookies(before, &after)
+    }
     for f in [&heads, &sent, &mine] { let _ = fs::remove_file(f); }
     got
 }
@@ -463,10 +528,18 @@ pub fn lasting_cookies() -> String {
     let jar = JAR.lock().unwrap();
     let now = unix_now();
     let rows = parse_jar_text(&jar.as_ref().and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default());
-    serialize_refs(&rows.iter().filter(|r| r.expires > now).collect::<Vec<_>>())
+    let mut text = serialize_refs(&rows.iter().filter(|r| r.expires > now).collect::<Vec<_>>());
+    // Hasta dónde puede viajar cada una, en líneas que `curl` se salta.
+    let all = limits();
+    for r in rows.iter().filter(|r| r.expires > now) { if let Some(v) = all.get(&limit_name(r)) { text += &format!("#SameSite\t{}\t{}\t{}\t{v}\n", r.domain, r.path, r.name) } }
+    text
 }
 /// Devuelve a su sitio las de la última vez. Las que ya se tengan mandan.
 pub fn bring_cookies(text: &str) {
+    for l in text.lines().filter_map(|l| l.strip_prefix("#SameSite\t")) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if let ([d, p, n, v], mut all) = (&f[..], limits()) { if let Ok(v @ 1..=3) = v.parse() { all.entry((d.trim_start_matches('.').to_ascii_lowercase(), p.to_string(), n.to_string())).or_insert(v); } }
+    }
     let jar = JAR.lock().unwrap();
     let Some(path) = jar.as_ref() else { return };
     let mut rows = parse_jar_text(&fs::read_to_string(path).unwrap_or_default());
@@ -474,7 +547,7 @@ pub fn bring_cookies(text: &str) {
     for r in parse_jar_text(text) { if r.expires > now && !rows.iter().any(|o| o.name == r.name && o.domain == r.domain && o.path == r.path) { rows.push(r) } }
     let _ = fs::write(path, serialize_jar(&rows));
 }
-pub fn forget_cookies() { if let Some(p) = JAR.lock().unwrap().as_ref() { let _ = fs::write(p, serialize_jar(&[])); } }
+pub fn forget_cookies() { limits().clear(); if let Some(p) = JAR.lock().unwrap().as_ref() { let _ = fs::write(p, serialize_jar(&[])); } }
 
 /// Pasa a las cookies de todos lo que ha cambiado en las de una petición.
 fn merge_cookies(before: &str, after: &str) {
@@ -655,7 +728,7 @@ pub fn load_with(
     let mut from = ask.from.clone();
     let mut body = ask.body.clone();
     for _hop in 0..6 {
-        let got = transfer(&current, Some(jar), body.take().as_ref(), false, true, referer(&from, &current));
+        let got = transfer(&current, Some(jar), body.take().as_ref(), false, true, referer(&from, &current), &from);
         // Lo que no se puede abrir también tiene su página: dice qué ha pasado.
         let told = |html: String, url: String| Ok((web::render_viewport(&html, &url, 1.0, false, viewport), url, None));
         let (raw, status, final_url, mime) = match got { Ok(g) => g, Err(e) => { web::live::diary("página", &format!("NO SE ABRE {current} : {e}")); return told(crate::notice::unreachable(&current, &e), current) } };
@@ -721,6 +794,7 @@ pub fn transfer(
     image: bool,
     save: bool,
     referer: Option<String>,
+    from: &str,
 ) -> Result<(Vec<u8>, String, String, String), String> {
     if !image && url.starts_with("data:") {
         return transfer_data_url(url);
@@ -730,25 +804,41 @@ pub fn transfer(
     }
     // Una imagen o una fuente sin cookies puede estar ya aquí.
     if image && jar.is_none() && body.is_none() {
-        let k = cache::get(url, || carry(url, None, None, true, false, referer).map(|(raw, status, target, mime, rule)| cache::kept(status.parse().unwrap_or(0), mime, target, raw, &rule)))?;
+        let k = cache::get(url, || carry(url, None, None, true, false, referer, "").map(|(raw, status, target, mime, rule)| cache::kept(status.parse().unwrap_or(0), mime, target, raw, &rule)))?;
         return Ok((k.body.to_vec(), k.status.to_string(), k.url, k.mime));
     }
-    let Some(sent) = body else { return carry(url, jar, None, image, save, referer).map(|(a, b, c, d, _)| (a, b, c, d)) };
+    let Some(sent) = body else { return carry(url, jar, None, image, save, referer, from).map(|(a, b, c, d, _)| (a, b, c, d)) };
     // Tras enviar un formulario se sigue a mano: lo siguiente suele ser una
     // petición normal, sin el contenido ni sus cabeceras.
     let mut at = url.to_owned();
     for _ in 0..8 {
-        let (raw, status, next, mime, _) = carry(&at, jar, Some(sent), image, save, referer.clone())?;
+        let (raw, status, next, mime, _) = carry(&at, jar, Some(sent), image, save, referer.clone(), from)?;
         if next.is_empty() || !status.starts_with('3') { return Ok((raw, status, at, mime)) }
         if !valid(&next) || at.starts_with("https:") && !next.starts_with("https:") { return Err("Redirección no válida".into()) }
-        if !matches!(status.as_str(), "307" | "308") { return carry(&next, jar, None, image, save, referer).map(|(a, b, c, d, _)| (a, b, c, d)) }
+        if !matches!(status.as_str(), "307" | "308") { return carry(&next, jar, None, image, save, referer, from).map(|(a, b, c, d, _)| (a, b, c, d)) }
         at = next;
     }
     Err("Demasiadas redirecciones".into())
 }
 
 type Carried = (Vec<u8>, String, String, String, String);
-fn carry(url: &str, jar: Option<&Path>, body: Option<&(String, Vec<u8>)>, image: bool, save: bool, referer: Option<String>) -> Result<Carried, String> {
+fn carry(url: &str, jar: Option<&Path>, body: Option<&(String, Vec<u8>)>, image: bool, save: bool, referer: Option<String>, from: &str) -> Result<Carried, String> {
+    let asker = Asker { from, top: true, post: body.is_some() };
+    let n = unique();
+    let (mine, heads) = (private_dir().join(format!("{n}-ida")), private_dir().join(format!("{n}-vuelta")));
+    let before = jar.map(|j| asker.jar(&fs::read_to_string(j).unwrap_or_default()));
+    let out = carry_with(url, before.as_deref().map(|b| (b, mine.as_path(), heads.as_path())), body, image, save, referer);
+    if let (Some(before), Some(j), true, Ok(_)) = (&before, jar, save, &out) {
+        let after = fs::read_to_string(&mine).unwrap_or_default();
+        note_limits(&String::from_utf8_lossy(&fs::read(&heads).unwrap_or_default()), &parse_jar_text(&after));
+        let _one = JAR.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(text) = merged(&fs::read_to_string(j).unwrap_or_default(), before, &after) { let _ = fs::write(j, text); }
+    }
+    for f in [&mine, &heads] { let _ = fs::remove_file(f); }
+    out
+}
+/// `jar`: las cookies que van, dónde ponerlas y dónde dejar las cabeceras.
+fn carry_with(url: &str, jar: Option<(&str, &Path, &Path)>, body: Option<&(String, Vec<u8>)>, image: bool, save: bool, referer: Option<String>) -> Result<Carried, String> {
     let mut cmd = Command::new("curl");
     cmd.args([
         "-q",
@@ -767,8 +857,9 @@ fn carry(url: &str, jar: Option<&Path>, body: Option<&(String, Vec<u8>)>, image:
         "Accept-Language: es-ES,es;q=0.9",
     ]);
     squeeze(&mut cmd);
-    if let Some(j) = jar {
-        cmd.arg("-b").arg(j);
+    if let Some((text, mine, heads)) = jar {
+        fs::write(mine, text).map_err(|e| e.to_string())?;
+        cmd.arg("-b").arg(mine).arg("-D").arg(heads);
     }
     if image {
         cmd.args([
@@ -781,8 +872,8 @@ fn carry(url: &str, jar: Option<&Path>, body: Option<&(String, Vec<u8>)>, image:
         ]);
     }
     if save {
-        if let Some(j) = jar {
-            cmd.arg("-c").arg(j);
+        if let Some((_, mine, _)) = jar {
+            cmd.arg("-c").arg(mine);
         }
     }
     // Con un envío se da a dónde manda ir; sin él, dónde se ha acabado.
@@ -1194,6 +1285,7 @@ pub fn commit_cookies(cookies: &[String], page_url: &str, path: &Path) {
             value: value.to_owned(),
             http_only: false,
         };
+        set_limit(&row, attrs.get("samesite").and_then(|v| limit_of(v)));
         if let Some(slot) = rows
             .iter_mut()
             .find(|r| r.name == row.name && r.domain == row.domain && r.path == row.path)
@@ -1325,7 +1417,7 @@ pub fn letters(family: u16, px: f32, bold: bool, italic: bool, mono: bool, text:
 pub fn photo(url: &str) -> Option<(u32, u32, Vec<u8>)> {
     let img = if url.starts_with("data:") { decode_inline_image(url)? } else {
         if !valid(url) { return None }
-        let (raw, status, _, _) = transfer(url, None, None, true, false, None).ok()?;
+        let (raw, status, _, _) = transfer(url, None, None, true, false, None, "").ok()?;
         if status != "200" { return None }
         decode_image(&raw)?
     };
@@ -1339,7 +1431,7 @@ pub fn fetch_font(url: &str) -> Option<Vec<u8>> {
     if let Some(d) = kept_font(url) { return Some(d.to_vec()) }
     let raw = if let Some((_, b)) = url.strip_prefix("data:").and_then(|u| u.split_once(";base64,")) { base64_decode(b).ok()? } else {
         if !valid(url) { return None }
-        let (raw, status, _, _) = transfer(url, None, None, true, false, None).ok()?;
+        let (raw, status, _, _) = transfer(url, None, None, true, false, None, "").ok()?;
         if status != "200" { return None }
         raw
     };
@@ -1415,7 +1507,7 @@ pub fn fetch_images_async(
                 scope.spawn(move || while let Some((key, same_origin)) = { let next = queue.lock().ok().and_then(|mut q| q.next()); next } {
                     let jar_ref = if same_origin { tmp_jar.as_deref() } else { None };
                     for attempt in 0..2 {
-                        match transfer(&key, jar_ref, None, true, false, None) {
+                        match transfer(&key, jar_ref, None, true, false, None, "") {
                             Ok((raw, status, _, _)) => {
                                 if status == "200" {
                                     if let Some(image) = decode_image(&raw) {
@@ -1484,11 +1576,11 @@ mod tests {
         });
         let jar = private_dir().join("permiso.txt");
         fs::write(&jar, "# Netscape HTTP Cookie File\n").unwrap();
-        let (raw, status, end, _) = transfer(&format!("{home}/paso"), Some(&jar), Some(&("application/x-www-form-urlencoded".into(), b"a=1".to_vec())), false, true, Some(format!("{home}/paso"))).unwrap();
+        let (raw, status, end, _) = transfer(&format!("{home}/paso"), Some(&jar), Some(&("application/x-www-form-urlencoded".into(), b"a=1".to_vec())), false, true, Some(format!("{home}/paso")), &home).unwrap();
         assert_eq!((raw.as_slice(), status.as_str(), end), (b"si".as_slice(), "200", format!("{home}/busca?q=1")));
         assert_eq!(*seen.lock().unwrap(), ["POST /paso HTTP/1.1 origin=true permiso=false a=1", "GET /busca?q=1 HTTP/1.1 origin=false permiso=true "]);
         // Y vale para la siguiente visita.
-        assert_eq!(transfer(&format!("{home}/busca"), Some(&jar), None, false, true, None).unwrap().0, b"si");
+        assert_eq!(transfer(&format!("{home}/busca"), Some(&jar), None, false, true, None, "").unwrap().0, b"si");
         let _ = fs::remove_file(&jar);
     }
 
@@ -1615,7 +1707,7 @@ mod tests {
     #[test]
     fn data_url_html() {
         let (raw, status, _, mime) =
-            transfer("data:text/html,%3Ch1%3EHola%3C/h1%3E", None, None, false, true, None).unwrap();
+            transfer("data:text/html,%3Ch1%3EHola%3C/h1%3E", None, None, false, true, None, "").unwrap();
         assert_eq!(status, "200");
         assert!(mime.starts_with("text/html"));
         assert_eq!(String::from_utf8(raw).unwrap(), "<h1>Hola</h1>");
@@ -1678,6 +1770,24 @@ mod tests {
         // Estirado, el borde se repartiría entre varios puntos.
         assert_eq!((big.pixel(19, 20).unwrap().alpha(), big.pixel(20, 20).unwrap().alpha()), (255, 0));
         assert!(redraw(&RgbaImage::new(4, 4), 40, 40).is_none(), "una foto se estira como siempre");
+    }
+
+    #[test]
+    fn cookies_only_travel_as_far_as_their_site_says() {
+        let row = |name: &str, secure: bool| CookieRow { domain: ".banco.example".into(), flag: true, path: "/".into(), secure, expires: 0, name: name.into(), value: "v".into(), http_only: true };
+        let rows = [row("estricta", true), row("laxa", true), row("abierta", true), row("sin", true), row("floja", false)];
+        note_limits("HTTP/2 200\r\nset-cookie: estricta=v; Path=/; SameSite=Strict\r\nSet-Cookie: laxa=v; samesite=LAX; Secure\r\nset-cookie: abierta=v; SameSite=None; Secure\r\nset-cookie: sin=v\r\nset-cookie: floja=v; SameSite=None", &rows);
+        let go = |from: &str, top: bool, post: bool| rows.iter().filter(|r| Asker { from, top, post }.may(r)).map(|r| r.name.as_str()).collect::<Vec<_>>().join(" ");
+        let all = "estricta laxa abierta sin floja";
+        assert_eq!((go("", true, false), go("https://www.banco.example/a", false, true)), (all.into(), all.into()), "la persona, o el propio sitio");
+        assert_eq!(go("https://malo.example/", true, false), "laxa abierta sin", "un enlace desde fuera");
+        assert_eq!(go("https://malo.example/", true, true), "abierta sin", "un formulario desde fuera");
+        assert_eq!(go("https://malo.example/", false, false), "abierta", "una petición escondida desde fuera");
+        // Lo mismo tras cerrar y volver a abrir.
+        for r in &rows { set_limit(r, None) }
+        bring_cookies("#SameSite\t.banco.example\t/\testricta\t2\n#SameSite\tmal\n");
+        assert_eq!(go("https://malo.example/", true, false), "laxa abierta sin floja");
+        assert_eq!((site_of("a.b.tienda.co.uk"), site_of(".tienda.co.uk"), site_of("127.0.0.1")), ("tienda.co.uk".into(), "tienda.co.uk".into(), "127.0.0.1".into()));
     }
 
     #[test]

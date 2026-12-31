@@ -5,6 +5,7 @@ pub mod big;
 pub mod canvas;
 pub mod compile;
 pub mod crypt;
+pub mod pack;
 pub mod lex;
 pub mod lib;
 pub mod loader;

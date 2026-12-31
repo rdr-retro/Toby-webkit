@@ -110,7 +110,7 @@ fn unpack(mut d: &[u8]) -> Option<Kept> {
     Some((cookies, sites))
 }
 
-fn folder() -> Option<PathBuf> {
+pub fn folder() -> Option<PathBuf> {
     #[cfg(feature = "embed")]
     return crate::phone::place().map(|d| d.join("toby-nav"));
     #[cfg(not(feature = "embed"))]
@@ -196,6 +196,7 @@ pub fn save() {
 /// Sale de todos los sitios: no queda nada, ni aquí ni en el disco.
 pub fn forget() {
     crate::android::forget_cookies();
+    crate::android::forget_strict();
     crate::web::live::forget_stores();
     if let Some(p) = folder().map(|d| d.join("sesion")) { let _ = fs::remove_file(p); }
     if let Some(v) = VAULT.lock().unwrap().as_mut() { v.last.clear() }

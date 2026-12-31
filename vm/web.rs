@@ -1223,6 +1223,63 @@ fn drawing(el: &Element, fill: Option<u32>, text: u32, size: f32) -> std::sync::
     out
 }
 
+/// Un dibujo con lo que trae `<use>` puesto en su sitio; nada si no usa ninguno.
+/// Se busca en toda la página: es normal guardar los iconos juntos, aparte.
+fn reused(svg: &Element, root: &Element) -> Option<Element> {
+    fn has(e: &Element, depth: usize) -> bool { depth < 24 && e.children.iter().any(|c| matches!(c, Node::Element(c) if c.tag == "use" || has(c, depth + 1))) }
+    fn find<'a>(e: &'a Element, id: &str, depth: usize) -> Option<&'a Element> {
+        if e.attr("id") == Some(id) { return Some(e) }
+        if depth > 200 { return None }
+        e.children.iter().find_map(|c| if let Node::Element(c) = c { find(c, id, depth + 1) } else { None })
+    }
+    fn frame(e: &Element) -> Option<[f32; 4]> {
+        let v: Vec<f32> = e.attr("viewbox").or(e.attr("viewBox"))?.split([' ', ',']).filter_map(|v| v.parse().ok()).collect();
+        if let [x, y, w, h] = v[..] { (w > 0. && h > 0.).then_some([x, y, w, h]) } else { None }
+    }
+    fn fill(e: &Element, root: &Element, room: Option<[f32; 4]>, depth: usize, left: &mut usize) -> Element {
+        let mut out = e.clone();
+        for c in &mut out.children {
+            let Node::Element(k) = c else { continue };
+            if k.tag != "use" { if has(k, 0) { *c = Node::el(fill(k, root, room, depth, left)) } continue }
+            let Some(from) = k.attr("href").or(k.attr("xlink:href")).and_then(|h| h.trim().strip_prefix('#')).filter(|_| depth < 6 && *left > 0).and_then(|id| find(root, id, 0)) else { continue };
+            *left -= 1;
+            let n = |a: &str| k.attr(a).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
+            let mut turn = format!("{} translate({} {})", k.attr("transform").unwrap_or(""), n("x").unwrap_or(0.), n("y").unwrap_or(0.));
+            let mut body = fill(from, root, room, depth + 1, left);
+            if matches!(body.tag.as_str(), "symbol" | "svg") {
+                // Encaja su marco en el hueco, sin deformarlo y en el centro.
+                if let Some(v) = frame(&body) {
+                    let (w, h) = (n("width").or(room.map(|r| r[2])).unwrap_or(v[2]), n("height").or(room.map(|r| r[3])).unwrap_or(v[3]));
+                    let k = (w / v[2]).min(h / v[3]);
+                    turn += &format!(" translate({} {}) scale({k}) translate({} {})", (w - v[2] * k) / 2., (h - v[3] * k) / 2., -v[0], -v[1]);
+                }
+                body.tag = "g".into();
+            }
+            body.attrs.retain(|a| a.0 != "id");
+            let mut g = (**k).clone();
+            g.tag = "g".into();
+            g.attrs.retain(|a| !matches!(a.0.as_str(), "href" | "xlink:href" | "x" | "y" | "width" | "height" | "transform"));
+            g.attrs.insert(0, ("transform".into(), turn));
+            g.children = vec![Node::el(body)];
+            *c = Node::el(g);
+        }
+        out
+    }
+    if !has(svg, 0) { return None }
+    let mut room = frame(svg);
+    let mut own = None;
+    if room.is_none() {
+        // Sin marco propio, el del icono: así se ajusta a lo que mida la caja.
+        let one: Vec<&std::sync::Arc<Element>> = svg.children.iter().filter_map(|c| if let Node::Element(c) = c { Some(c) } else { None }).filter(|c| !matches!(c.tag.as_str(), "title" | "desc")).collect();
+        if let [k] = one[..] {
+            if k.tag == "use" && k.attr("width").is_none() { own = k.attr("href").or(k.attr("xlink:href")).and_then(|h| h.trim().strip_prefix('#')).and_then(|id| find(root, id, 0)).and_then(frame) }
+        }
+        room = own.map(|v| [0., 0., v[2], v[3]]);
+    }
+    let mut out = fill(svg, root, room, 0, &mut 300);
+    if let Some(v) = own { out.attrs.insert(0, ("viewbox".into(), format!("0 0 {} {}", v[2], v[3]))) }
+    Some(out)
+}
 /// Si un dibujo lleva textos.
 fn lettering(el: &Element, depth: usize) -> bool { depth < 24 && el.children.iter().any(|c| matches!(c, Node::Element(c) if c.tag == "text" || lettering(c, depth + 1))) }
 /// Un dibujo con lo que las hojas de estilo dicen de sus partes, escrito en
@@ -1898,7 +1955,15 @@ fn render_fresh<'a>(
                     std::sync::Arc::new(s)
                 })
             } else { None };
-            let dressed = if el.tag == "svg" && (rules.inks() || lettering(el, 0)) { dress(el, path, &style.vars, rules, 0) } else { None };
+            let whole = if el.tag == "svg" { reused(el, path[0]) } else { None };
+            let dressed = if el.tag == "svg" && (rules.inks() || lettering(el, 0)) {
+                match &whole {
+                    // Lo traído con `<use>` se viste donde se usa.
+                    Some(w) => { let mut way = path[..path.len() - 1].to_vec(); way.push(w); dress(w, &mut way, &style.vars, rules, 0) }
+                    None => dress(el, path, &style.vars, rules, 0),
+                }
+            } else { None };
+            let dressed = dressed.or(whole);
             let mut made = Visual::element(
                 dressed.as_ref().unwrap_or(el),
                 path.len() - 1 - builder.boxless,

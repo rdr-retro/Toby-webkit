@@ -1518,6 +1518,7 @@ fn run_window(start_url: String, size: (u32, u32)) -> Result<(), String> {
     browser.marks = marks::Marks::load();
     web::use_own_name(marks::own_name_kept());
     android::use_jar(&jar);
+    if let Some(d) = vault::folder() { android::remember_strict(d.join("https")) }
     vault::start();
     browser.navigate(&start_url, true, Some(&win));
 
@@ -2269,6 +2270,40 @@ mod tests {
         b.open(android::Ask { url: chrome::NAME_URL.into(), from: "https://e.org/".into(), ..Default::default() }, true, None);
         assert!(!web::own_name(), "una página no puede cambiarlo");
         assert_eq!(b.current_url, chrome::SETTINGS_URL);
+    }
+
+    #[test]
+    fn pages_are_told_when_transitions_and_animations_end() {
+        let (mut b, _rx) = alive("<style>@keyframes k{to{opacity:1}}.t{transition:opacity 60ms ease,transform .05s}.o{opacity:.2;transform:scale(2)}.a{animation:k 40ms 2}</style><div id=c><p id=t class=t>x</p></div><p id=o></p><script>\
+            var n=[];function say(e){n.push(e.type+':'+(e.propertyName||e.animationName)+':'+e.elapsedTime);o.textContent=n.slice().sort().join(' ')}\
+            c.addEventListener('transitionend',say);t.addEventListener('webkitAnimationEnd',say);t.ontransitionstart=function(){};\
+            t.classList.add('o');setTimeout(function(){t.className='a'},200)</script>");
+        until(&mut b, "los avisos", |b| says(b, "animationend:k:0.08 transitionend:opacity:0.06 transitionend:transform:0.05"));
+    }
+
+    #[test]
+    fn data_is_packed_and_unpacked_and_permissions_tell_the_truth() {
+        let (mut b, _rx) = alive("<p id=o></p><script>(async function(){var r=[];for(var f of ['gzip','deflate','deflate-raw']){var s=new Blob(['hola '.repeat(400)]).stream().pipeThrough(new CompressionStream(f));var z=new Uint8Array(await new Response(s).arrayBuffer());var t=await new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream(f))).text();r.push(z.length<100,t.length)}\
+            try{await new Response(new Blob(['no']).stream().pipeThrough(new DecompressionStream('gzip'))).text()}catch(e){r.push(e.name)}\
+            r.push((await navigator.permissions.query({name:'geolocation'})).state);try{await navigator.permissions.query({name:'volar'})}catch(e){r.push(e.name)}\
+            var a=document.body.animate({opacity:[0,1]},50);r.push(a.playState);await a.finished;r.push(a.playState);o.textContent=r.join()})()</script>");
+        until(&mut b, "comprimir", |b| says(b, "true,2000,true,2000,true,2000,TypeError,denied,TypeError,running,finished"));
+    }
+
+    #[test]
+    fn icons_kept_apart_are_drawn_where_they_are_used() {
+        let mut b = alive("<body style='margin:0'><svg style='display:none'><symbol id=s viewBox='0 0 10 10'><path fill=#f00 d='M0 0h5v10H0z'/></symbol><g id=g><rect width=4 height=4 fill=#00f /></g></svg>\
+            <svg style='width:40px;height:40px;display:block'><use href='#s'/></svg><svg width=40 height=40 viewBox='0 0 40 40' style='display:block'><use xlink:href='#g' x=20 y=20 transform='scale(1.5)'/></svg><svg width=20 height=20><use href='#nada'/></svg>").0;
+        let c = b.render_page();
+        let at = |x: usize, y: usize| { let i = ((y + chrome::TOP_PAD as usize) * c.width() as usize + x) * 4; let p = &c.pixmap.data()[i..i + 3]; (p[0], p[1], p[2]) };
+        assert_eq!((at(10, 20), at(30, 20)), ((255, 0, 0), (255, 255, 255)), "llena su caja");
+        assert_eq!((at(33, 40 + 33), at(28, 40 + 28)), ((0, 0, 255), (255, 255, 255)), "movido y escalado");
+    }
+
+    #[test]
+    fn pages_have_their_own_database() {
+        let (mut b, _rx) = alive(include_str!("../vm/ecma/pruebas/basedatos.html"));
+        until(&mut b, "la base de datos", |b| says(b, "0>2|1|10|ConstraintError|5|3|false|2|BAE|2|1|30:9 30:1 25:2 -1:10|4|2|2|ReadOnlyError|-1|1|-1|1|true|nueva0|AbortError"));
     }
 
     #[test]

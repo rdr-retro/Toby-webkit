@@ -671,7 +671,8 @@ pub fn wrap(vm: &mut Vm, n: N) -> Val {
     let nd = d.dom.n(n);
     if let Some(i) = nd.wrap { return Obj(i) }
     let (name, kind, svg) = (nd.name.clone(), nd.kind, nd.svg);
-    let proto = if kind == ELEMENT { d.protos[r].get(&name).copied().filter(|_| !svg || &*name == "svg").or_else(|| d.bases[r][if svg { 2 } else if name.contains('-') { 1 } else { 0 }]) } else { d.bases[r][kind as usize] };
+    let drawn = if svg && &*name != "svg" { let k = d.dom.atom(&format!("svg:{name}")); d.protos[r].get(&k).copied() } else { None };
+    let proto = if kind == ELEMENT { drawn.or(d.protos[r].get(&name).copied().filter(|_| !svg || &*name == "svg")).or_else(|| d.bases[r][if svg { 2 } else if name.contains('-') { 1 } else { 0 }]) } else { d.bases[r][kind as usize] };
     let i = vm.heap.add(Object { proto, class: Class::Host(1, n), props: Props::default(), fixed: false, lazy: false, frozen: false });
     dom(vm).m(n).wrap = Some(i);
     Obj(i)

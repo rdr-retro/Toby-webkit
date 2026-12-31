@@ -103,9 +103,13 @@ El teclado de la pantalla solo sale si la persona ha tocado (`tapped`), y al sal
 
 ## Que un sitio se fíe
 
-Lo que pide Google a un navegador (guía de 2020): JavaScript, no ir incrustado en otra app, no automatizar, decir quién es y no tocar la conexión. Por eso pulsar y escribir desde la línea de órdenes solo existe con `--features pruebas`, y `navigator.webdriver` dice la verdad cuando no hay nadie delante. Falta: `SameSite`, HSTS, CSP entera, llaves de acceso, y ver qué echa en falta su página de acceso. Eso lo apunta `TOBY_ACCESO=1` como `[falta]`, `[atrapado]` y `[fallo]`, sin nada de lo que se escribe. Si rechazan a Toby, no se disfraza: se les escribe.
+Lo que pide Google a un navegador (guía de 2020): JavaScript, no ir incrustado en otra app, no automatizar, decir quién es y no tocar la conexión. Por eso pulsar y escribir desde la línea de órdenes solo existe con `--features pruebas`, y `navigator.webdriver` dice la verdad cuando no hay nadie delante. Falta: CSP entera, llaves de acceso (hace falta una llave de seguridad de verdad; no se anuncian sin poder cumplirlas), y ver qué echa en falta su página de acceso. Eso lo apunta `TOBY_ACCESO=1` como `[falta]`, `[atrapado]` y `[fallo]`, sin nada de lo que se escribe. Si rechazan a Toby, no se disfraza: se les escribe.
 
 31 de diciembre de 2026, primer intento de Raúl: el campo no recibía el clic (en una caja flexible, `z-index` vale aunque no haya posición: `Geometry.lifted`). Con eso se pulsa «Siguiente», su script acaba y responde «No se ha podido iniciar sesión». Su página comprueba si el navegador es el que dice (`window.chrome`, `userAgentData`, `Navigator.gpu`, `BluetoothRemoteGATTService`, `StorageBucket`…) y si lo maneja un programa. Que diga Chrome sin serlo puede ser la causa, pero no está demostrado. No se fingen esas piezas. Las que sí tiene sentido hacer de verdad: `PublicKeyCredential`, `CompressionStream`, `cookieStore`, `Permissions`, `Animation`, `SVGUseElement`.
+
+## Piezas que se cargan aparte
+
+`nuevas.js` y `basedatos.js` solo se leen si una página las nombra. La primera: avisos de transiciones y animaciones (Toby enseña el final, pero cuenta el tiempo), `Element.animate`, `CompressionStream` (`pack.rs`), `Permissions` y `cookieStore`. La segunda: IndexedDB, con sus filas en `BASES` (`page.rs`), aparte por sitio, hasta 64 MB y cifradas con la sesión hasta 8 MB. `<use>` se resuelve en `reused` (`web.rs`); falta traerlo de otro fichero. Siguen sin estar: `WebAssembly`, `WebGL`, *service workers*, audio.
 
 ## Con qué nombre se presenta
 
@@ -128,7 +132,8 @@ Lo que pide Google a un navegador (guía de 2020): JavaScript, no ir incrustado 
 - **No abrir en pruebas automáticas páginas que incrustan a Google** (LinkedIn, Netflix, Spotify con reCAPTCHA…): también es llamar a Google.
 - **Recordar la sesión**: `vault.rs`. Se borra todo desde Ajustes.
 - Pruebas: `cargo test -- --ignored acceso --test-threads=1` (un sitio y un proveedor de verdad en este equipo) y `--ignored almacen` (almacén de claves real).
-- Falta: `SameSite` en las cookies, llaves de acceso (passkeys), y que la contraseña se pueda guardar.
+- `SameSite` (`Asker` y `LIMITS` en `net.rs`): quién pide decide qué cookies van. Dentro de un marco cuenta el marco y no la página de fuera: falta eso. HTTPS obligatorio, con `--hsts` de `curl`.
+- Falta: llaves de acceso (passkeys), y que la contraseña se pueda guardar.
 
 ## Avisos
 
